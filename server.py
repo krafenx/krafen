@@ -57,6 +57,8 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
+import config
+
 try:
     from cryptography.hazmat.primitives import serialization as _crypto_ser
     from py_vapid import Vapid as _VapidCls
@@ -83,47 +85,160 @@ except Exception:
     _PILImage = _PILDraw = _PILFilter = _PILFont = _PILOps = None
     _PIL_AVAILABLE = False
 
-ROOT = Path(__file__).resolve().parent
+ROOT = config.ROOT
+ENV_FILE_PATH = config.ENV_FILE_PATH
+load_dotenv = config.load_dotenv
+MSK_TZ = config.MSK_TZ
+DEFAULT_PROFILE = config.DEFAULT_PROFILE
+PROFILES = config.PROFILES
+
+_SETTINGS: config.Settings = config.load_settings(ROOT, ENV_FILE_PATH)
 _DOTENV_VALUES: dict[str, str] = {}
+DATA_DIR: Path = _SETTINGS.data_dir
+DB_PATH: Path = _SETTINGS.db_path
+AUTH_DB_PATH: Path = _SETTINGS.auth_db_path
+ANALYTICS_DB_PATH: Path = _SETTINGS.analytics_db_path
+HEADLESS_LOG_PATH: Path = _SETTINGS.headless_log_path
+SEED_SQL_PATH: Path = _SETTINGS.seed_sql_path
+_SERVER_STARTED_AT = time.time()
+THUMB_CACHE_DIR: Path = _SETTINGS.thumb_cache_dir
+CHAT_CACHE_DIR: Path = _SETTINGS.chat_cache_dir
+IMG_CACHE_DIR: Path = _SETTINGS.img_cache_dir
+RECORD_DIR: Path = _SETTINGS.record_dir
+PORT: int = _SETTINGS.port
+HOST: str = _SETTINGS.host
+PUBLIC_ORIGIN: str = _SETTINGS.public_origin
+ADMIN_PASSWORD: str = _SETTINGS.admin_password
+_ADMIN_PASSWORD_IS_PLACEHOLDER: bool = _SETTINGS.admin_password_is_placeholder
+SECURE_COOKIES_MODE: str = _SETTINGS.secure_cookies_mode
+TRUST_PROXY_MODE: str = _SETTINGS.trust_proxy_mode
+TWITCH_CHANNEL: str = _SETTINGS.twitch_channel
+RECORDER_CHANNEL: str = _SETTINGS.recorder_channel
+VAPID_SUBJECT: str = _SETTINGS.vapid_subject
+TWITCH_CLIENT_ID: str = _SETTINGS.twitch_client_id
+TWITCH_CLIENT_SECRET: str = _SETTINGS.twitch_client_secret
+IGDB_CLIENT_ID: str = _SETTINGS.igdb_client_id
+IGDB_CLIENT_SECRET: str = _SETTINGS.igdb_client_secret
+IGDB_ACCESS_TOKEN: str = _SETTINGS.igdb_access_token
+LASTFM_API_KEY: str = _SETTINGS.lastfm_api_key
+LASTFM_USER: str = _SETTINGS.lastfm_user
+TMDB_ACCESS_TOKEN: str = _SETTINGS.tmdb_access_token
+TMDB_API_KEY: str = _SETTINGS.tmdb_api_key
+SPOTIFY_CLIENT_ID: str = _SETTINGS.spotify_client_id
+SPOTIFY_CLIENT_SECRET: str = _SETTINGS.spotify_client_secret
+DISCORD_INVITE_CODE: str = _SETTINGS.discord_invite_code
+GDRIVE_FOLDER_ID: str = _SETTINGS.gdrive_folder_id
+GDRIVE_API_KEY: str = _SETTINGS.gdrive_api_key
+TELEGRAM_BOT_TOKEN: str = _SETTINGS.telegram_bot_token
+TELEGRAM_ADMIN_CHAT_ID: str = _SETTINGS.telegram_admin_chat_id
+ALERT_MIN_FREE_GB: float = _SETTINGS.alert_min_free_gb
+RECORDER_TOKEN: str = _SETTINGS.recorder_token
+TG_BACKUP_DAILY: bool = _SETTINGS.tg_backup_daily
+ALLOW_E2B_PREVIEW: bool = _SETTINGS.allow_e2b_preview
+AUTO_UPDATE_MODE: str = _SETTINGS.auto_update_mode
+AUTO_UPDATE_REPO: str = _SETTINGS.auto_update_repo
+AUTO_UPDATE_BRANCH: str = _SETTINGS.auto_update_branch
+AUTO_UPDATE_INTERVAL: int = _SETTINGS.auto_update_interval
+UPDATE_SHA_PATH: Path = _SETTINGS.update_sha_path
+PID_FILE_PATH: Path = _SETTINGS.pid_file_path
+_UPDATE_LOCK = threading.Lock()
+SESSION_COOKIE: str = _SETTINGS.session_cookie
+SPOTIFY_STATE_COOKIE: str = _SETTINGS.spotify_state_cookie
+SESSION_TTL_SECONDS: int = _SETTINGS.session_ttl_seconds
+SESSION_RENEW_AFTER_SECONDS: int = _SETTINGS.session_renew_after_seconds
+PROFILE_PASSWORDS: dict[str, str] = dict(_SETTINGS.profile_passwords)
+IPINFO_TOKEN: str = _SETTINGS.ipinfo_token
+IPINFO_DB_PATH: Path = _SETTINGS.ipinfo_db_path
+SECRET_KEY: str = ""
 
 
-def load_dotenv(env_file: Path) -> None:
-    """Читает локальный .env без внешних зависимостей, не перезаписывая уже заданные переменные."""
-    if not env_file.is_file():
-        return
-    try:
-        raw = env_file.read_bytes()
-    except OSError:
-        return
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        text_content = raw.decode("utf-16", errors="ignore")
-    else:
-        text_content = raw.decode("utf-8-sig", errors="ignore")
-        if "\x00" in text_content:
-            text_content = text_content.replace("\x00", "")
-    for raw_line in text_content.splitlines():
-        line = raw_line.strip().lstrip("\ufeff")
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[7:].strip()
-        if "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        key = key.strip()
-        val = val.strip()
-        if not key:
-            continue
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
-            val = val[1:-1]
-        elif " #" in val:
-            val = val.split(" #", 1)[0].strip()
-        _DOTENV_VALUES[key] = val
-        os.environ.setdefault(key, val)
+def _apply_settings(settings: config.Settings) -> None:
+    global _SETTINGS, _DOTENV_VALUES
+    global DATA_DIR, DB_PATH, AUTH_DB_PATH, ANALYTICS_DB_PATH, HEADLESS_LOG_PATH, SEED_SQL_PATH
+    global THUMB_CACHE_DIR, CHAT_CACHE_DIR, IMG_CACHE_DIR, RECORD_DIR
+    global PORT, HOST, PUBLIC_ORIGIN, ADMIN_PASSWORD, _ADMIN_PASSWORD_IS_PLACEHOLDER
+    global SECURE_COOKIES_MODE, TRUST_PROXY_MODE
+    global TWITCH_CHANNEL, RECORDER_CHANNEL, VAPID_SUBJECT
+    global TWITCH_CLIENT_ID, TWITCH_CLIENT_SECRET, IGDB_CLIENT_ID, IGDB_CLIENT_SECRET, IGDB_ACCESS_TOKEN
+    global LASTFM_API_KEY, LASTFM_USER, TMDB_ACCESS_TOKEN, TMDB_API_KEY
+    global SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET, DISCORD_INVITE_CODE
+    global GDRIVE_FOLDER_ID, GDRIVE_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_ADMIN_CHAT_ID
+    global ALERT_MIN_FREE_GB, RECORDER_TOKEN, TG_BACKUP_DAILY, ALLOW_E2B_PREVIEW
+    global AUTO_UPDATE_MODE, AUTO_UPDATE_REPO, AUTO_UPDATE_BRANCH, AUTO_UPDATE_INTERVAL
+    global UPDATE_SHA_PATH, PID_FILE_PATH
+    global SESSION_COOKIE, SPOTIFY_STATE_COOKIE, SESSION_TTL_SECONDS, SESSION_RENEW_AFTER_SECONDS
+    global PROFILE_PASSWORDS, IPINFO_TOKEN, IPINFO_DB_PATH
+
+    _SETTINGS = settings
+    _DOTENV_VALUES = dict(settings.dotenv_values)
+    DATA_DIR = settings.data_dir
+    DB_PATH = settings.db_path
+    AUTH_DB_PATH = settings.auth_db_path
+    ANALYTICS_DB_PATH = settings.analytics_db_path
+    HEADLESS_LOG_PATH = settings.headless_log_path
+    SEED_SQL_PATH = settings.seed_sql_path
+    THUMB_CACHE_DIR = settings.thumb_cache_dir
+    CHAT_CACHE_DIR = settings.chat_cache_dir
+    IMG_CACHE_DIR = settings.img_cache_dir
+    RECORD_DIR = settings.record_dir
+    PORT = settings.port
+    HOST = settings.host
+    PUBLIC_ORIGIN = settings.public_origin
+    ADMIN_PASSWORD = settings.admin_password
+    _ADMIN_PASSWORD_IS_PLACEHOLDER = settings.admin_password_is_placeholder
+    SECURE_COOKIES_MODE = settings.secure_cookies_mode
+    TRUST_PROXY_MODE = settings.trust_proxy_mode
+    TWITCH_CHANNEL = settings.twitch_channel
+    RECORDER_CHANNEL = settings.recorder_channel
+    VAPID_SUBJECT = settings.vapid_subject
+    TWITCH_CLIENT_ID = settings.twitch_client_id
+    TWITCH_CLIENT_SECRET = settings.twitch_client_secret
+    IGDB_CLIENT_ID = settings.igdb_client_id
+    IGDB_CLIENT_SECRET = settings.igdb_client_secret
+    IGDB_ACCESS_TOKEN = settings.igdb_access_token
+    LASTFM_API_KEY = settings.lastfm_api_key
+    LASTFM_USER = settings.lastfm_user
+    TMDB_ACCESS_TOKEN = settings.tmdb_access_token
+    TMDB_API_KEY = settings.tmdb_api_key
+    SPOTIFY_CLIENT_ID = settings.spotify_client_id
+    SPOTIFY_CLIENT_SECRET = settings.spotify_client_secret
+    DISCORD_INVITE_CODE = settings.discord_invite_code
+    GDRIVE_FOLDER_ID = settings.gdrive_folder_id
+    GDRIVE_API_KEY = settings.gdrive_api_key
+    TELEGRAM_BOT_TOKEN = settings.telegram_bot_token
+    TELEGRAM_ADMIN_CHAT_ID = settings.telegram_admin_chat_id
+    ALERT_MIN_FREE_GB = settings.alert_min_free_gb
+    RECORDER_TOKEN = settings.recorder_token
+    TG_BACKUP_DAILY = settings.tg_backup_daily
+    ALLOW_E2B_PREVIEW = settings.allow_e2b_preview
+    AUTO_UPDATE_MODE = settings.auto_update_mode
+    AUTO_UPDATE_REPO = settings.auto_update_repo
+    AUTO_UPDATE_BRANCH = settings.auto_update_branch
+    AUTO_UPDATE_INTERVAL = settings.auto_update_interval
+    UPDATE_SHA_PATH = settings.update_sha_path
+    PID_FILE_PATH = settings.pid_file_path
+    SESSION_COOKIE = settings.session_cookie
+    SPOTIFY_STATE_COOKIE = settings.spotify_state_cookie
+    SESSION_TTL_SECONDS = settings.session_ttl_seconds
+    SESSION_RENEW_AFTER_SECONDS = settings.session_renew_after_seconds
+    PROFILE_PASSWORDS = dict(settings.profile_passwords)
+    IPINFO_TOKEN = settings.ipinfo_token
+    IPINFO_DB_PATH = settings.ipinfo_db_path
 
 
-ENV_FILE_PATH = ROOT / ".env"
-load_dotenv(ENV_FILE_PATH)
+_apply_settings(_SETTINGS)
+
+
+def reload_runtime_settings() -> config.Settings:
+    """Перечитывает конфигурацию из `.env` и `os.environ` без инициализации БД."""
+    global SECRET_KEY, _storage_initialized
+    prev_data_dir = DATA_DIR
+    new_settings = config.load_settings(ROOT, ENV_FILE_PATH)
+    _apply_settings(new_settings)
+    if new_settings.data_dir != prev_data_dir:
+        SECRET_KEY = ""
+        _storage_initialized = False
+    return new_settings
 
 
 def sync_env_file() -> bool:
@@ -151,127 +266,14 @@ def sync_env_file() -> bool:
     return result.changed
 
 
-if sync_env_file():
-    # Дозагружаем .env, чтобы новые параметры действовали уже в этом запуске.
-    # load_dotenv не перезаписывает ранее заданные переменные.
-    load_dotenv(ENV_FILE_PATH)
-
-
-def _resolve_root_path(raw_value: str | Path) -> Path:
-    p = Path(raw_value)
-    return p if p.is_absolute() else (ROOT / p).resolve()
-
-
-DATA_DIR = _resolve_root_path(os.environ.get("DATA_DIR", ROOT / "data"))
-DB_PATH = DATA_DIR / "krafen.db"
-AUTH_DB_PATH = DATA_DIR / "auth.db"
-ANALYTICS_DB_PATH = DATA_DIR / "analytics.db"
-HEADLESS_LOG_PATH = DATA_DIR / "server.log"
-SEED_SQL_PATH = DATA_DIR / "seed.sql"
-_SERVER_STARTED_AT = time.time()
-THUMB_CACHE_DIR = DATA_DIR / "vod_thumbs"
-CHAT_CACHE_DIR = DATA_DIR / "vod_chats"
-IMG_CACHE_DIR = DATA_DIR / "img_cache"
-RECORD_DIR = _resolve_root_path(os.environ.get("RECORD_DIR", ROOT / "vods"))
-PORT = int(os.environ.get("PORT", "8080"))
-HOST = os.environ.get("HOST", "0.0.0.0")
-PUBLIC_ORIGIN = os.environ.get("PUBLIC_ORIGIN", "").strip().rstrip("/")
-
-_RAW_ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
-_WEAK_PLACEHOLDER_PASSWORDS = {"change-me", "changeme"}
-ADMIN_PASSWORD = "" if _RAW_ADMIN_PASSWORD.strip().lower() in _WEAK_PLACEHOLDER_PASSWORDS else _RAW_ADMIN_PASSWORD
-_ADMIN_PASSWORD_IS_PLACEHOLDER = bool(_RAW_ADMIN_PASSWORD and not ADMIN_PASSWORD)
-SECURE_COOKIES_MODE = os.environ.get("SECURE_COOKIES", "auto").strip().lower()
-TRUST_PROXY_MODE = os.environ.get("TRUST_PROXY_HEADERS", "auto").strip().lower()
-
-TWITCH_CHANNEL = os.environ.get("TWITCH_CHANNEL", "krafen")
-RECORDER_CHANNEL = (os.environ.get("RECORDER_CHANNEL") or "danonsha").strip() or "danonsha"
-VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "mailto:admin@krafen.me").strip() or "mailto:admin@krafen.me"
-TWITCH_CLIENT_ID = os.environ.get("TWITCH_CLIENT_ID", "")
-TWITCH_CLIENT_SECRET = os.environ.get("TWITCH_CLIENT_SECRET", "")
-IGDB_CLIENT_ID = os.environ.get("IGDB_CLIENT_ID", "") or TWITCH_CLIENT_ID
-IGDB_CLIENT_SECRET = os.environ.get("IGDB_CLIENT_SECRET", "") or TWITCH_CLIENT_SECRET
-IGDB_ACCESS_TOKEN = os.environ.get("IGDB_ACCESS_TOKEN", "")
-
-LASTFM_API_KEY = os.environ.get("LASTFM_API_KEY", "")
-LASTFM_USER = os.environ.get("LASTFM_USER", "krafen")
-TMDB_ACCESS_TOKEN = os.environ.get("TMDB_ACCESS_TOKEN", "")
-TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "")
-SPOTIFY_CLIENT_ID = os.environ.get("SPOTIFY_CLIENT_ID", "")
-SPOTIFY_CLIENT_SECRET = os.environ.get("SPOTIFY_CLIENT_SECRET", "")
-DISCORD_INVITE_CODE = os.environ.get("DISCORD_INVITE_CODE", "kGdxDzxtmK")
-GDRIVE_FOLDER_ID = os.environ.get("GDRIVE_FOLDER_ID", "1e417_q9s6SjcZHyqMYzbVs8OHqfY5Ifk").strip()
-GDRIVE_API_KEY = os.environ.get("GDRIVE_API_KEY", "").strip()
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_ADMIN_CHAT_ID = os.environ.get("TELEGRAM_ADMIN_CHAT_ID", "").strip()
-try:
-    ALERT_MIN_FREE_GB = max(0.2, float(os.environ.get("ALERT_MIN_FREE_GB", "2.0") or "2.0"))
-except ValueError:
-    ALERT_MIN_FREE_GB = 2.0
-RECORDER_TOKEN = os.environ.get("RECORDER_TOKEN", "").strip()
-MSK_TZ = timezone(timedelta(hours=3))
-TG_BACKUP_DAILY = os.environ.get("TG_BACKUP_DAILY", "0").strip().lower() in {"1", "true", "yes", "on"}
-ALLOW_E2B_PREVIEW = os.environ.get("ALLOW_E2B_PREVIEW", "0").strip().lower() in {"1", "true", "yes", "on"}
-
-AUTO_UPDATE_MODE = os.environ.get("AUTO_UPDATE", "auto").strip().lower()
-AUTO_UPDATE_REPO = os.environ.get("AUTO_UPDATE_REPO", "krafenx/krafen").strip().strip("/")
-AUTO_UPDATE_BRANCH = os.environ.get("AUTO_UPDATE_BRANCH", "main").strip() or "main"
-try:
-    AUTO_UPDATE_INTERVAL = max(0, int(os.environ.get("AUTO_UPDATE_INTERVAL", "0") or "0"))
-except ValueError:
-    AUTO_UPDATE_INTERVAL = 0
-UPDATE_SHA_PATH = DATA_DIR / ".update_sha"
-_UPDATE_LOCK = threading.Lock()
-
-SESSION_COOKIE = "kf_admin_session"
-SPOTIFY_STATE_COOKIE = "kf_spotify_oauth"
-# Сессии живут как в соцсетях: 30 дней по умолчанию, срок продлевается при активности.
-try:
-    _SESSION_TTL_DAYS = max(1, min(365, int(os.environ.get("SESSION_TTL_DAYS", "30") or "30")))
-except ValueError:
-    _SESSION_TTL_DAYS = 30
-SESSION_TTL_SECONDS = _SESSION_TTL_DAYS * 24 * 60 * 60
-# Продлеваем не чаще раза в сутки, чтобы не переписывать cookie на каждый запрос.
-SESSION_RENEW_AFTER_SECONDS = 24 * 60 * 60
-
 # ----------------------------- профили -----------------------------
 # Профиль = владелец набора коллекций (watchlist/gamelist/setup/wishlist).
 # "krafen" — основной, существующие данные принадлежат ему; "danonsha" — личный
 # профиль в /danonsha/ со своим входом и своим оформлением.
-DEFAULT_PROFILE = "krafen"
-
-PROFILES: dict[str, dict[str, Any]] = {
-    "krafen": {
-        "display_name": "krafen",
-        "base_path": "",
-        "password_env": "ADMIN_PASSWORD",
-        "cookie": "kf_admin_session",
-        "store_scope": True,
-    },
-    "danonsha": {
-        "display_name": "danonsha",
-        "base_path": "/danonsha",
-        "password_env": "ADMIN_PASSWORD_DANONSHA",
-        "cookie": "kf_danonsha_session",
-        "store_scope": False,
-    },
-}
-
-# Пароли профилей берутся только из окружения (.env / переменные процесса).
-def _load_profile_password(spec: dict[str, Any]) -> str:
-    raw = os.environ.get(spec["password_env"], "")
-    if not raw:
-        return ""
-    if raw.strip().lower() in _WEAK_PLACEHOLDER_PASSWORDS:
-        return ""
-    return raw
-
-
-PROFILE_PASSWORDS: dict[str, str] = {name: _load_profile_password(spec) for name, spec in PROFILES.items()}
 
 
 def profile_spec(profile: str | None) -> dict[str, Any]:
-    return PROFILES.get(profile or DEFAULT_PROFILE, PROFILES[DEFAULT_PROFILE])
+    return config.profile_spec(profile)
 
 
 def profile_enabled(profile: str) -> bool:
@@ -280,68 +282,38 @@ def profile_enabled(profile: str) -> bool:
 
 def profile_scope(profile: str) -> str:
     """Пространство имён для кэша; основной профиль сохраняет прежние ключи."""
-    spec = profile_spec(profile)
-    return profile if (not spec["store_scope"] or profile != DEFAULT_PROFILE) else ""
+    return config.profile_scope(profile)
 
 
 def collection_key(profile: str, name: str) -> str:
-    scope = profile_scope(profile)
-    return f"{scope}:{name}" if scope else name
+    return config.collection_key(profile, name)
 
 
-TMDB_BASE = "https://api.themoviedb.org"
-TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w342"
-SHIKIMORI_BASE = "https://shikimori.one"
-IGDB_BASE = "https://api.igdb.com/v4"
-TWITCH_TOKEN_URL = "https://id.twitch.tv/oauth2/token"
-LASTFM_API_BASE = "https://ws.audioscrobbler.com/2.0/"
-SPOTIFY_API_BASE = "https://api.spotify.com/v1"
-SPOTIFY_AUTH_URL = "https://accounts.spotify.com/authorize"
-SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
-DISCORD_INVITE_BASE = "https://discord.com/api/invites"
-
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-RECORD_DIR.mkdir(parents=True, exist_ok=True)
+TMDB_BASE = config.TMDB_BASE
+TMDB_IMAGE_BASE = config.TMDB_IMAGE_BASE
+SHIKIMORI_BASE = config.SHIKIMORI_BASE
+IGDB_BASE = config.IGDB_BASE
+TWITCH_TOKEN_URL = config.TWITCH_TOKEN_URL
+LASTFM_API_BASE = config.LASTFM_API_BASE
+SPOTIFY_API_BASE = config.SPOTIFY_API_BASE
+SPOTIFY_AUTH_URL = config.SPOTIFY_AUTH_URL
+SPOTIFY_TOKEN_URL = config.SPOTIFY_TOKEN_URL
+DISCORD_INVITE_BASE = config.DISCORD_INVITE_BASE
 
 _UPDATE_SKIP_TOP_DIRS = {".git", ".github", ".venv", "venv", "__pycache__", "vods"}
 _MAX_UPDATE_ZIP_BYTES = 64 * 1024 * 1024
 
 
 def _is_pterodactyl_env() -> bool:
-    return bool(
-        os.environ.get("P_SERVER_UUID")
-        or os.environ.get("P_SERVER_LOCATION")
-        or str(ROOT).startswith("/home/container")
-    )
+    return config.is_pterodactyl_env(ROOT)
 
 
 def is_auto_update_enabled() -> bool:
-    # 1. Приоритет у собственной переменной KRAFEN_AUTO_UPDATE (из .env или окружения),
-    #    которая не конфликтует с системной AUTO_UPDATE=0 панели Pterodactyl.
-    explicit_kf = (_DOTENV_VALUES.get("KRAFEN_AUTO_UPDATE") or os.environ.get("KRAFEN_AUTO_UPDATE") or "").strip().lower()
-    if explicit_kf in {"0", "false", "no", "off"}:
-        return False
-    if explicit_kf in {"1", "true", "yes", "on"}:
-        return True
-
-    # 2. Если пользователь явно прописал AUTO_UPDATE именно в своём локальном .env — учитываем его.
-    dotenv_au = (_DOTENV_VALUES.get("AUTO_UPDATE") or "").strip().lower()
-    if dotenv_au in {"0", "false", "no", "off"}:
-        return False
-    if dotenv_au in {"1", "true", "yes", "on"}:
-        return True
-
-    # 3. В контейнере Pterodactyl (H1Cloud и др.) сама панель выставляет системный AUTO_UPDATE=0 —
-    #    игнорируем его и включаем встроенное автообновление по умолчанию (даже если остался .git).
-    if _is_pterodactyl_env():
-        return True
-
-    # 4. Вне Pterodactyl: уважаем системную AUTO_UPDATE, а в режиме auto включаем, если нет .git.
-    if AUTO_UPDATE_MODE in {"0", "false", "no", "off"}:
-        return False
-    if AUTO_UPDATE_MODE in {"1", "true", "yes", "on"}:
-        return True
-    return not (ROOT / ".git").exists()
+    return config.is_auto_update_enabled(
+        dotenv_values=_DOTENV_VALUES,
+        auto_update_mode=AUTO_UPDATE_MODE,
+        root=ROOT,
+    )
 
 
 def _is_protected_update_path(rel_posix: str, target: Path) -> bool:
@@ -370,11 +342,7 @@ def _is_protected_update_path(rel_posix: str, target: Path) -> bool:
 
 
 def _resolve_github_token() -> str:
-    for key in ("GITHUB_TOKEN", "GH_TOKEN", "ACCESS_TOKEN", "GIT_ACCESS_TOKEN"):
-        val = (_DOTENV_VALUES.get(key) or os.environ.get(key) or "").strip()
-        if val:
-            return val
-    return ""
+    return config.resolve_github_token(_DOTENV_VALUES)
 
 
 def _fetch_remote_branch_sha() -> tuple[str, str]:
@@ -594,7 +562,6 @@ _ACTIVE_REC_PROC: subprocess.Popen | None = None
 _WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 _AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _AUTOSTART_REG_NAME = "KrafenServer"
-PID_FILE_PATH = DATA_DIR / "server.pid"
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 _CLI_MGMT_FLAGS = {
     "--install-autostart": "install",
@@ -1095,25 +1062,53 @@ def _disable_cloudflare_ech_cli(extra_args: list[str]) -> int:
     return 1
 
 
-if __name__ == "__main__":
-    with contextlib.suppress(OSError):
-        os.chdir(ROOT)
-    _configure_stdio_utf8()
-    if "--disable-cf-ech" in sys.argv[1:]:
-        _idx = sys.argv.index("--disable-cf-ech")
-        raise SystemExit(_disable_cloudflare_ech_cli(sys.argv[_idx + 1 :]))
-    for _fast_flag in ("--stop", "--status", "--uninstall-autostart"):
-        if _fast_flag in sys.argv[1:]:
-            raise SystemExit(_manage_autostart_cli(_CLI_MGMT_FLAGS[_fast_flag]))
-    _maybe_run_startup_auto_update()
-    for _upd_flag in ("--install-autostart", "--restart"):
-        if _upd_flag in sys.argv[1:]:
-            raise SystemExit(_manage_autostart_cli(_CLI_MGMT_FLAGS[_upd_flag]))
+_storage_init_lock = threading.RLock()
+_storage_initialized = False
+_env_sync_done = False
+
+
+def ensure_directories() -> None:
+    """Создаёт рабочие каталоги хранения и записей."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    RECORD_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def init_storage(*, force: bool = False) -> None:
+    """Явно создаёт каталоги, инициализирует SQLite-базы и ключ сессий."""
+    global _storage_initialized
+    with _storage_init_lock:
+        if _storage_initialized and not force:
+            return
+        ensure_directories()
+        init_auth_db()
+        ensure_secret_key()
+        init_db()
+        init_analytics_db()
+        _storage_initialized = True
+
+
+def ensure_storage_initialized() -> None:
+    """Потокобезопасный идемпотентный барьер готовности хранилища."""
+    if _storage_initialized:
+        return
+    init_storage(force=False)
+
+
+def init_infrastructure(*, sync_env: bool = True) -> None:
+    """Явная инициализация инфраструктуры перед стартом приложения."""
+    global _env_sync_done
+    with _storage_init_lock:
+        if sync_env and not _env_sync_done:
+            _env_sync_done = True
+            if sync_env_file():
+                reload_runtime_settings()
+    init_storage(force=False)
 
 
 @contextlib.asynccontextmanager
 async def _app_lifespan(_app: FastAPI):
     await asyncio.to_thread(_maybe_run_startup_auto_update)
+    await asyncio.to_thread(init_infrastructure)
     await asyncio.to_thread(_ipinfo_get_reader)
     if sys.platform == "win32":
         loop = asyncio.get_running_loop()
@@ -1147,72 +1142,31 @@ async def _app_lifespan(_app: FastAPI):
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=_app_lifespan)
 
-VALID_TYPES = {"anime", "movie", "series"}
-VALID_STATUSES = {"watched", "planned", "dropped"}
-VALID_GAME_STATUSES = {"completed", "playing", "dropped", "wishlist", "paused"}
-VALID_SETUP_SECTIONS = {"pc", "gear"}
-VALID_SETUP_ICONS = {
-    "cpu", "gpu", "ram", "board", "ssd", "hdd", "cooler", "psu", "case",
-    "audio", "headphones", "monitor", "keyboard", "mouse", "mic", "chair", "other",
-}
-VALID_WISH_CATEGORIES = {"hardware", "peripheral", "other"}
-VALID_WISH_STATUSES = {"want", "saving", "bought"}
-VALID_CURRENCIES = {"RUB", "USD", "EUR"}
-VALID_WISH_PRIORITIES = {1, 2, 3}
-ITEM_ID_PATTERN = re.compile(r"^[A-Za-z0-9:_-]{1,120}$")
+
+def init_app(*, sync_env: bool = True) -> FastAPI:
+    """Явно инициализирует инфраструктуру и возвращает экземпляр FastAPI."""
+    init_infrastructure(sync_env=sync_env)
+    return app
+
+
+VALID_TYPES = config.VALID_TYPES
+VALID_STATUSES = config.VALID_STATUSES
+VALID_GAME_STATUSES = config.VALID_GAME_STATUSES
+VALID_SETUP_SECTIONS = config.VALID_SETUP_SECTIONS
+VALID_SETUP_ICONS = config.VALID_SETUP_ICONS
+VALID_WISH_CATEGORIES = config.VALID_WISH_CATEGORIES
+VALID_WISH_STATUSES = config.VALID_WISH_STATUSES
+VALID_CURRENCIES = config.VALID_CURRENCIES
+VALID_WISH_PRIORITIES = config.VALID_WISH_PRIORITIES
+ITEM_ID_PATTERN = config.ITEM_ID_PATTERN
 
 # Расширения коллекций: теги, избранное, оценки и рецензии watchlist
-MAX_TAGS = 12
-MAX_TAG_LEN = 28
-MAX_WATCHLIST_RATING = 10
+MAX_TAGS = config.MAX_TAGS
+MAX_TAG_LEN = config.MAX_TAG_LEN
+MAX_WATCHLIST_RATING = config.MAX_WATCHLIST_RATING
 
-MIME = {
-    ".html": "text/html; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-    ".js": "text/javascript; charset=utf-8",
-    ".xml": "application/xml; charset=utf-8",
-    ".txt": "text/plain; charset=utf-8",
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".svg": "image/svg+xml",
-    ".ico": "image/x-icon",
-    ".mp4": "video/mp4",
-    ".webm": "video/webm",
-    ".mkv": "video/x-matroska",
-    ".mov": "video/quicktime",
-    ".jsonl": "application/x-ndjson; charset=utf-8",
-    ".webmanifest": "application/manifest+json; charset=utf-8",
-    ".json": "application/json; charset=utf-8",
-}
-
-LIST_SPECS = {
-    "watchlist": {
-        "legacy_file": "watchlist.json",
-        "normalizer": "watchlist",
-        "max_items": 500,
-        "cache_ttl": 300,
-    },
-    "gamelist": {
-        "legacy_file": "gamelist.json",
-        "normalizer": "gamelist",
-        "max_items": 500,
-        "cache_ttl": 300,
-    },
-    "setup": {
-        "legacy_file": "setup.json",
-        "normalizer": "setup",
-        "max_items": 120,
-        "cache_ttl": 300,
-    },
-    "wishlist": {
-        "legacy_file": "wishlist.json",
-        "normalizer": "wishlist",
-        "max_items": 500,
-        "cache_ttl": 300,
-    },
-}
+MIME = config.MIME
+LIST_SPECS = config.LIST_SPECS
 
 _db_lock = threading.Lock()
 _list_cache_lock = threading.Lock()
@@ -1702,9 +1656,6 @@ def init_auth_db() -> None:
                     pass
 
 
-init_auth_db()
-
-
 def resolve_secret_key() -> str:
     env_secret = os.environ.get("SECRET_KEY", "").strip()
     if env_secret:
@@ -1717,7 +1668,19 @@ def resolve_secret_key() -> str:
     return generated
 
 
-SECRET_KEY = resolve_secret_key()
+def ensure_secret_key() -> str:
+    global SECRET_KEY
+    if SECRET_KEY:
+        return SECRET_KEY
+    SECRET_KEY = resolve_secret_key()
+    return SECRET_KEY
+
+
+def get_secret_key() -> str:
+    if SECRET_KEY:
+        return SECRET_KEY
+    ensure_storage_initialized()
+    return ensure_secret_key()
 
 
 def read_list(name: str, use_cache: bool = True, owner: str = DEFAULT_PROFILE) -> dict[str, Any]:
@@ -1835,12 +1798,13 @@ def b64url_decode(value: str) -> bytes:
 
 
 def _session_hmac_key(profile: str = DEFAULT_PROFILE) -> bytes:
+    secret_key = get_secret_key()
     password = PROFILE_PASSWORDS.get(profile, ADMIN_PASSWORD)
     pwd_fp = hashlib.sha256(password.encode("utf-8")).hexdigest() if password else ""
     # Для основного профиля ключ остаётся прежним, чтобы уже выданные cookie не слетели.
     if profile == DEFAULT_PROFILE:
-        return f"{SECRET_KEY}:{pwd_fp}".encode("utf-8")
-    return f"{SECRET_KEY}:{profile}:{pwd_fp}".encode("utf-8")
+        return f"{secret_key}:{pwd_fp}".encode("utf-8")
+    return f"{secret_key}:{profile}:{pwd_fp}".encode("utf-8")
 
 
 def sign(value: str, profile: str = DEFAULT_PROFILE) -> str:
@@ -2598,9 +2562,6 @@ def init_db() -> None:
                 )
 
 
-init_db()
-
-
 # ----------------------------- Телеметрия и статистика (analytics.db) -----------------------------
 
 ANALYTICS_SCHEMA_SQL = """
@@ -2777,10 +2738,6 @@ def init_analytics_db() -> None:
         conn.executescript(ANALYTICS_SCHEMA_SQL)
 
 
-with contextlib.suppress(Exception):
-    init_analytics_db()
-
-
 def read_vod_overrides() -> dict[str, dict[str, Any]]:
     val = kv_get("vod_overrides", {})
     return val if isinstance(val, dict) else {}
@@ -2791,7 +2748,7 @@ def write_vod_overrides(overrides: dict[str, dict[str, Any]]) -> None:
 
 
 def _visitor_daily_hash(day: str, ip: str, ua: str) -> str:
-    salt = SECRET_KEY.encode("utf-8")
+    salt = get_secret_key().encode("utf-8")
     msg = f"{day}|{ip}|{ua[:160]}".encode("utf-8", errors="replace")
     return hmac.new(salt, msg, hashlib.sha256).hexdigest()[:20]
 
@@ -2887,11 +2844,9 @@ try:  # необязательная зависимость: без неё ст�
 except ImportError:  # pragma: no cover
     _GeoIP2Fast = None
 
-IPINFO_TOKEN = (os.environ.get("IPINFO_TOKEN") or "").strip()
-IPINFO_DB_PATH = DATA_DIR / "ipinfo_lite.mmdb"
-IPINFO_URL_TEMPLATE = "https://ipinfo.io/data/ipinfo_lite.mmdb?token={token}"
-IPINFO_MAX_AGE_SEC = 24 * 3600
-IPINFO_CHECK_SEC = 3600
+IPINFO_URL_TEMPLATE = config.IPINFO_URL_TEMPLATE
+IPINFO_MAX_AGE_SEC = config.IPINFO_MAX_AGE_SEC
+IPINFO_CHECK_SEC = config.IPINFO_CHECK_SEC
 _ipinfo_reader: Any = None
 _ipinfo_reader_mtime = 0.0
 _ipinfo_lock = threading.Lock()
@@ -3572,6 +3527,9 @@ _GZIPPABLE_CONTENT_TYPES = (
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
+    # При запуске через main() или ASGI lifespan хранилище уже инициализировано явно.
+    # Барьер ниже сохраняет совместимость с TestClient(app) без context-manager lifespan.
+    ensure_storage_initialized()
     is_https = is_https_request(request)
     allow_frame = _is_e2b_preview_request(request)
     hdrs = security_headers(is_https=is_https, allow_frame=allow_frame)
@@ -9032,9 +8990,32 @@ def start_recorder() -> subprocess.Popen | None:
     return subprocess.Popen([runner, str(script)], **kwargs)
 
 
+def _handle_cli_flags(argv: list[str]) -> int | None:
+    """Обрабатывает управляющие CLI-флаги до инициализации БД и запуска uvicorn."""
+    if "--disable-cf-ech" in argv:
+        idx = argv.index("--disable-cf-ech")
+        return _disable_cloudflare_ech_cli(argv[idx + 1 :])
+    for fast_flag in ("--stop", "--status", "--uninstall-autostart"):
+        if fast_flag in argv:
+            return _manage_autostart_cli(_CLI_MGMT_FLAGS[fast_flag])
+    _maybe_run_startup_auto_update()
+    for upd_flag in ("--install-autostart", "--restart"):
+        if upd_flag in argv:
+            return _manage_autostart_cli(_CLI_MGMT_FLAGS[upd_flag])
+    return None
+
+
 def main() -> None:
     global _ACTIVE_REC_PROC
+    with contextlib.suppress(OSError):
+        os.chdir(ROOT)
+    _configure_stdio_utf8()
+    cli_exit = _handle_cli_flags(sys.argv[1:])
+    if cli_exit is not None:
+        raise SystemExit(cli_exit)
+
     _configure_stdio_utf8(mirror_console_to_log=True)
+    init_infrastructure()
     mode_label = "фоновый режим" if _HEADLESS_LOG_FH is not None else "консоль"
     print(f"\n=== [{time.strftime('%Y-%m-%d %H:%M:%S')}] запуск krafen ({mode_label}, PID {os.getpid()}) ===", flush=True)
     with contextlib.suppress(OSError):
@@ -9048,8 +9029,8 @@ def main() -> None:
         print("ВНИМАНИЕ: ADMIN_PASSWORD не задан, вход в админ-режим отключён", flush=True)
     rec_proc = start_recorder() if os.environ.get("RECORDER") == "1" else None
     _ACTIVE_REC_PROC = rec_proc
-    ssl_certfile = (os.environ.get("SSL_CERTFILE") or "").strip() or None
-    ssl_keyfile = (os.environ.get("SSL_KEYFILE") or "").strip() or None
+    ssl_certfile = _SETTINGS.ssl_certfile
+    ssl_keyfile = _SETTINGS.ssl_keyfile
     scheme_lbl = "https" if (ssl_certfile and ssl_keyfile) else "http"
     print(f"krafen server → {scheme_lbl}://{HOST}:{PORT}", flush=True)
     print(f"статика: {ROOT}", flush=True)
