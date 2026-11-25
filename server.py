@@ -57,7 +57,17 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
-import config
+import krafen_app.config as config
+from krafen_app.repositories import collections_repository as _col_repo_mod
+from krafen_app.repositories.collections_repository import CollectionsRepository
+from krafen_app.repositories.db import analytics_db_lock as _analytics_db_lock
+from krafen_app.repositories.db import db_lock as _db_lock
+from krafen_app.repositories.db import sqlite_connect
+from krafen_app.repositories.kv_repository import KVRepository
+from krafen_app.routes.collections import create_collections_router
+from krafen_app.security.url_safety import clean_url, text
+from krafen_app.services import collections_service as _col_svc_mod
+from krafen_app.services.collections_service import CollectionsService
 
 try:
     from cryptography.hazmat.primitives import serialization as _crypto_ser
@@ -1168,7 +1178,6 @@ MAX_WATCHLIST_RATING = config.MAX_WATCHLIST_RATING
 MIME = config.MIME
 LIST_SPECS = config.LIST_SPECS
 
-_db_lock = threading.Lock()
 _list_cache_lock = threading.Lock()
 _list_cache: dict[str, dict[str, Any]] = {}
 _api_cache_lock = threading.Lock()
@@ -1178,434 +1187,45 @@ _rate_buckets: dict[str, list[float]] = {}
 _twitch_token: dict[str, Any] = {}
 _igdb_token: dict[str, Any] = {}
 
+_kv_repo = KVRepository(lambda: AUTH_DB_PATH, lock=_db_lock)
+_collections_repo = CollectionsRepository(lambda: DB_PATH, lock=_db_lock)
+_collections_service = CollectionsService(
+    _collections_repo,
+    list_specs=LIST_SPECS,
+    cache=_list_cache,
+    cache_lock=_list_cache_lock,
+)
 
-# ----------------------------- SQLite хранилище -----------------------------
 
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS collection_meta (
-    owner TEXT NOT NULL DEFAULT 'krafen',
-    name TEXT NOT NULL,
-    revision INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (owner, name)
-);
+# ----------------------------- SQLite хранилище (делегировано в krafen_app.repositories) -----------------------------
 
-CREATE TABLE IF NOT EXISTS watchlist_items (
-    owner TEXT NOT NULL DEFAULT 'krafen',
-    pos INTEGER NOT NULL,
-    id TEXT NOT NULL,
-    title TEXT NOT NULL,
-    title_ru TEXT,
-    year TEXT NOT NULL,
-    type TEXT NOT NULL,
-    status TEXT NOT NULL,
-    poster TEXT,
-    rating INTEGER NOT NULL DEFAULT 0,
-    review TEXT NOT NULL DEFAULT '',
-    tags_json TEXT NOT NULL DEFAULT '[]',
-    favorite INTEGER NOT NULL DEFAULT 0,
-    added_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-,
-    PRIMARY KEY (owner, id)
-);
-
-CREATE TABLE IF NOT EXISTS gamelist_items (
-    owner TEXT NOT NULL DEFAULT 'krafen',
-    pos INTEGER NOT NULL,
-    id TEXT NOT NULL,
-    igdb_id INTEGER,
-    title TEXT NOT NULL,
-    year TEXT NOT NULL,
-    status TEXT NOT NULL,
-    rating REAL NOT NULL DEFAULT 0,
-    review TEXT NOT NULL DEFAULT '',
-    cover TEXT,
-    genres_json TEXT NOT NULL DEFAULT '[]',
-    platforms_json TEXT NOT NULL DEFAULT '[]',
-    category INTEGER NOT NULL DEFAULT 0,
-    tags_json TEXT NOT NULL DEFAULT '[]',
-    favorite INTEGER NOT NULL DEFAULT 0,
-    added_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-,
-    PRIMARY KEY (owner, id)
-);
-
-CREATE TABLE IF NOT EXISTS setup_items (
-    owner TEXT NOT NULL DEFAULT 'krafen',
-    pos INTEGER NOT NULL,
-    id TEXT NOT NULL,
-    item_group TEXT NOT NULL,
-    category TEXT NOT NULL,
-    name TEXT NOT NULL,
-    icon TEXT NOT NULL DEFAULT 'other',
-    note TEXT NOT NULL DEFAULT '',
-    link TEXT NOT NULL DEFAULT '',
-    sort_order INTEGER NOT NULL DEFAULT 0,
-    added_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-,
-    PRIMARY KEY (owner, id)
-);
-
-CREATE TABLE IF NOT EXISTS wishlist_items (
-    owner TEXT NOT NULL DEFAULT 'krafen',
-    pos INTEGER NOT NULL,
-    id TEXT NOT NULL,
-    title TEXT NOT NULL,
-    category TEXT NOT NULL,
-    status TEXT NOT NULL,
-    priority INTEGER NOT NULL DEFAULT 2,
-    price REAL NOT NULL DEFAULT 0,
-    currency TEXT NOT NULL DEFAULT 'RUB',
-    note TEXT NOT NULL DEFAULT '',
-    link TEXT NOT NULL DEFAULT '',
-    image TEXT NOT NULL DEFAULT '',
-    tags_json TEXT NOT NULL DEFAULT '[]',
-    favorite INTEGER NOT NULL DEFAULT 0,
-    added_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-,
-    PRIMARY KEY (owner, id)
-);
-
-CREATE TABLE IF NOT EXISTS drive_vods (
-    id TEXT PRIMARY KEY,
-    drive_id TEXT NOT NULL UNIQUE,
-    title TEXT NOT NULL,
-    size_label TEXT NOT NULL DEFAULT '',
-    note TEXT NOT NULL DEFAULT '',
-    sort_key TEXT NOT NULL,
-    folder_drive_id TEXT NOT NULL DEFAULT '',
-    chat_drive_id TEXT NOT NULL DEFAULT '',
-    thumb_drive_id TEXT NOT NULL DEFAULT '',
-    meta_drive_id TEXT NOT NULL DEFAULT '',
-    transcript_drive_id TEXT NOT NULL DEFAULT '',
-    game TEXT NOT NULL DEFAULT '',
-    duration_s INTEGER NOT NULL DEFAULT 0,
-    started_at TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS suggestions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind TEXT NOT NULL,
-    ext_id TEXT NOT NULL DEFAULT '',
-    title TEXT NOT NULL,
-    title_ru TEXT NOT NULL DEFAULT '',
-    year TEXT NOT NULL DEFAULT '-',
-    media_type TEXT NOT NULL,
-    image TEXT NOT NULL DEFAULT '',
-    note TEXT NOT NULL DEFAULT '',
-    author TEXT NOT NULL DEFAULT '',
-    link TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'pending',
-    created_at INTEGER NOT NULL
-);
-"""
+SCHEMA_SQL = _col_repo_mod.SCHEMA_SQL
 
 
 @contextlib.contextmanager
 def db_connect():
-    conn = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    try:
+    with sqlite_connect(DB_PATH) as conn:
         yield conn
-    finally:
-        conn.close()
 
 
 @contextlib.contextmanager
 def auth_db_connect():
-    is_new = not AUTH_DB_PATH.exists()
-    conn = sqlite3.connect(AUTH_DB_PATH, timeout=15, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    if is_new:
-        try:
-            os.chmod(AUTH_DB_PATH, 0o600)
-        except OSError:
-            pass
-    try:
+    with sqlite_connect(AUTH_DB_PATH, restrict_permissions=True) as conn:
         yield conn
-    finally:
-        conn.close()
 
 
-def _normalize_legacy_list(value: Any) -> dict[str, Any]:
-    if isinstance(value, list):
-        return {"revision": 0, "items": value}
-    if isinstance(value, dict) and isinstance(value.get("items"), list):
-        rev = value.get("revision")
-        if not isinstance(rev, int) or rev < 0:
-            rev = 0
-        return {"revision": rev, "items": value["items"]}
-    return {"revision": 0, "items": []}
-
-
-def _load_tags(raw: Any) -> list[str]:
-    try:
-        value = json.loads(raw) if isinstance(raw, str) else raw
-    except Exception:
-        return []
-    if not isinstance(value, list):
-        return []
-    return [str(t) for t in value if isinstance(t, str) and t.strip()][:MAX_TAGS]
-
-
-def _select_collection_items(conn: sqlite3.Connection, name: str, owner: str = DEFAULT_PROFILE) -> list[dict[str, Any]]:
-    if name == "watchlist":
-        rows = conn.execute("SELECT * FROM watchlist_items WHERE owner = ? ORDER BY pos ASC", (owner,)).fetchall()
-        return [
-            {
-                "id": r["id"],
-                "title": r["title"],
-                "titleRu": r["title_ru"] or None,
-                "year": r["year"],
-                "type": r["type"],
-                "status": r["status"],
-                "poster": r["poster"] or None,
-                "rating": int(r["rating"] or 0),
-                "review": r["review"] or "",
-                "tags": _load_tags(r["tags_json"]),
-                "favorite": bool(r["favorite"]),
-                "addedAt": int(r["added_at"]),
-                "updatedAt": int(r["updated_at"]),
-            }
-            for r in rows
-        ]
-    if name == "gamelist":
-        rows = conn.execute("SELECT * FROM gamelist_items WHERE owner = ? ORDER BY pos ASC", (owner,)).fetchall()
-        items: list[dict[str, Any]] = []
-        for r in rows:
-            try:
-                genres = json.loads(r["genres_json"])
-            except Exception:
-                genres = []
-            try:
-                platforms = json.loads(r["platforms_json"])
-            except Exception:
-                platforms = []
-            items.append(
-                {
-                    "id": r["id"],
-                    "igdbId": r["igdb_id"],
-                    "title": r["title"],
-                    "year": r["year"],
-                    "status": r["status"],
-                    "rating": float(r["rating"]),
-                    "review": r["review"] or "",
-                    "cover": r["cover"] or None,
-                    "genres": genres if isinstance(genres, list) else [],
-                    "platforms": platforms if isinstance(platforms, list) else [],
-                    "category": int(r["category"] or 0),
-                    "tags": _load_tags(r["tags_json"]),
-                    "favorite": bool(r["favorite"]),
-                    "addedAt": int(r["added_at"]),
-                    "updatedAt": int(r["updated_at"]),
-                }
-            )
-        return items
-    if name == "setup":
-        rows = conn.execute("SELECT * FROM setup_items WHERE owner = ? ORDER BY pos ASC", (owner,)).fetchall()
-        return [
-            {
-                "id": r["id"],
-                "group": r["item_group"],
-                "category": r["category"],
-                "name": r["name"],
-                "icon": r["icon"],
-                "note": r["note"] or "",
-                "link": r["link"] or "",
-                "sort": int(r["sort_order"]),
-                "addedAt": int(r["added_at"]),
-                "updatedAt": int(r["updated_at"]),
-            }
-            for r in rows
-        ]
-    if name == "wishlist":
-        rows = conn.execute("SELECT * FROM wishlist_items WHERE owner = ? ORDER BY pos ASC", (owner,)).fetchall()
-        return [
-            {
-                "id": r["id"],
-                "title": r["title"],
-                "category": r["category"],
-                "status": r["status"],
-                "priority": int(r["priority"]),
-                "price": float(r["price"]) if float(r["price"] or 0) > 0 else 0,
-                "currency": r["currency"],
-                "note": r["note"] or "",
-                "link": r["link"] or "",
-                "image": r["image"] or "",
-                "tags": _load_tags(r["tags_json"]),
-                "favorite": bool(r["favorite"]),
-                "addedAt": int(r["added_at"]),
-                "updatedAt": int(r["updated_at"]),
-            }
-            for r in rows
-        ]
-    return []
-
-
-def _write_collection_items(conn: sqlite3.Connection, name: str, items: list[dict[str, Any]], owner: str = DEFAULT_PROFILE) -> list[dict[str, Any]]:
-    seen_ids: set[str] = set()
-    deduped: list[dict[str, Any]] = []
-    for it in items:
-        iid = str(it.get("id") or "")
-        if not iid or iid in seen_ids:
-            continue
-        seen_ids.add(iid)
-        deduped.append(it)
-
-    if name == "watchlist":
-        conn.execute("DELETE FROM watchlist_items WHERE owner = ?", (owner,))
-        conn.executemany(
-            """
-            INSERT INTO watchlist_items (
-                owner, pos, id, title, title_ru, year, type, status, poster,
-                rating, review, tags_json, favorite, added_at, updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    owner,
-                    pos,
-                    it["id"],
-                    it["title"],
-                    it.get("titleRu"),
-                    it.get("year") or "-",
-                    it["type"],
-                    it["status"],
-                    it.get("poster"),
-                    max(0, min(10, int(it.get("rating") or 0))),
-                    it.get("review") or "",
-                    json.dumps(it.get("tags") or [], ensure_ascii=False, separators=(",", ":")),
-                    1 if it.get("favorite") else 0,
-                    int(it.get("addedAt") or 0),
-                    int(it.get("updatedAt") or 0),
-                )
-                for pos, it in enumerate(deduped)
-            ],
-        )
-    elif name == "gamelist":
-        conn.execute("DELETE FROM gamelist_items WHERE owner = ?", (owner,))
-        conn.executemany(
-            """
-            INSERT INTO gamelist_items (
-                owner, pos, id, igdb_id, title, year, status, rating, review, cover,
-                genres_json, platforms_json, category, tags_json, favorite, added_at, updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    owner,
-                    pos,
-                    it["id"],
-                    it.get("igdbId"),
-                    it["title"],
-                    it.get("year") or "-",
-                    it["status"],
-                    float(it.get("rating") or 0),
-                    it.get("review") or "",
-                    it.get("cover"),
-                    json.dumps(it.get("genres") or [], ensure_ascii=False, separators=(",", ":")),
-                    json.dumps(it.get("platforms") or [], ensure_ascii=False, separators=(",", ":")),
-                    int(it.get("category") or 0),
-                    json.dumps(it.get("tags") or [], ensure_ascii=False, separators=(",", ":")),
-                    1 if it.get("favorite") else 0,
-                    int(it.get("addedAt") or 0),
-                    int(it.get("updatedAt") or 0),
-                )
-                for pos, it in enumerate(deduped)
-            ],
-        )
-    elif name == "setup":
-        conn.execute("DELETE FROM setup_items WHERE owner = ?", (owner,))
-        conn.executemany(
-            """
-            INSERT INTO setup_items (owner, pos, id, item_group, category, name, icon, note, link, sort_order, added_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    owner,
-                    pos,
-                    it["id"],
-                    it.get("group") or "pc",
-                    it["category"],
-                    it["name"],
-                    it.get("icon") or "other",
-                    it.get("note") or "",
-                    it.get("link") or "",
-                    int(it.get("sort") or 0),
-                    int(it.get("addedAt") or 0),
-                    int(it.get("updatedAt") or 0),
-                )
-                for pos, it in enumerate(deduped)
-            ],
-        )
-    elif name == "wishlist":
-        conn.execute("DELETE FROM wishlist_items WHERE owner = ?", (owner,))
-        conn.executemany(
-            """
-            INSERT INTO wishlist_items (
-                owner, pos, id, title, category, status, priority, price, currency, note, link, image,
-                tags_json, favorite, added_at, updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    owner,
-                    pos,
-                    it["id"],
-                    it["title"],
-                    it["category"],
-                    it["status"],
-                    int(it.get("priority") or 2),
-                    float(it.get("price") or 0),
-                    it.get("currency") or "RUB",
-                    it.get("note") or "",
-                    it.get("link") or "",
-                    it.get("image") or "",
-                    json.dumps(it.get("tags") or [], ensure_ascii=False, separators=(",", ":")),
-                    1 if it.get("favorite") else 0,
-                    int(it.get("addedAt") or 0),
-                    int(it.get("updatedAt") or 0),
-                )
-                for pos, it in enumerate(deduped)
-            ],
-        )
-    return deduped
+_normalize_legacy_list = _col_repo_mod.normalize_legacy_list
+_load_tags = _col_repo_mod.load_tags
+_select_collection_items = _col_repo_mod.select_collection_items
+_write_collection_items = _col_repo_mod.write_collection_items
 
 
 def kv_get(key: str, default: Any = None) -> Any:
-    with _db_lock, auth_db_connect() as conn:
-        row = conn.execute("SELECT value_json FROM kv WHERE key = ?", (key,)).fetchone()
-        if not row:
-            return default
-        try:
-            return json.loads(row["value_json"])
-        except Exception:
-            return default
+    return _kv_repo.get(key, default)
 
 
 def kv_set(key: str, value: Any) -> None:
-    payload = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    now = int(time.time())
-    with _db_lock, auth_db_connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO kv (key, value_json, updated_at) VALUES (?, ?, ?)
-            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
-            """,
-            (key, payload, now),
-        )
+    _kv_repo.set(key, value)
 
 
 def init_auth_db() -> None:
@@ -1684,94 +1304,24 @@ def get_secret_key() -> str:
 
 
 def read_list(name: str, use_cache: bool = True, owner: str = DEFAULT_PROFILE) -> dict[str, Any]:
-    cache_key = collection_key(owner, name)
-    if use_cache:
-        with _list_cache_lock:
-            cached = _list_cache.get(cache_key)
-            if cached and cached["ts"] > time.time() - LIST_SPECS[name]["cache_ttl"]:
-                return {"revision": cached["revision"], "items": list(cached["items"])}
-    with _db_lock, db_connect() as conn:
-        row = conn.execute(
-            "SELECT revision FROM collection_meta WHERE owner = ? AND name = ?", (owner, name)
-        ).fetchone()
-        rev = max(0, int(row["revision"] or 0)) if row else 0
-        items = _select_collection_items(conn, name, owner)
-        state = {"revision": rev, "items": items}
-        with _list_cache_lock:
-            _list_cache[cache_key] = {"ts": time.time(), "revision": rev, "items": list(items)}
-        return state
+    return _collections_service.read_list(name, use_cache=use_cache, owner=owner)
 
 
 def update_list_atomic(
     name: str, expected_revision: int, items: list[dict[str, Any]], owner: str = DEFAULT_PROFILE
 ) -> tuple[bool, dict[str, Any]]:
-    now = int(time.time())
-    cache_key = collection_key(owner, name)
-    with _db_lock, db_connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            row = conn.execute(
-                "SELECT revision FROM collection_meta WHERE owner = ? AND name = ?", (owner, name)
-            ).fetchone()
-            current_rev = max(0, int(row["revision"] or 0)) if row else 0
-            if expected_revision != current_rev:
-                current_items = _select_collection_items(conn, name, owner)
-                with contextlib.suppress(sqlite3.Error):
-                    conn.execute("ROLLBACK")
-                state = {"revision": current_rev, "items": current_items}
-                with _list_cache_lock:
-                    _list_cache[cache_key] = {"ts": time.time(), "revision": current_rev, "items": list(current_items)}
-                return False, state
-
-            next_rev = current_rev + 1
-            stored_items = _write_collection_items(conn, name, items, owner)
-            conn.execute(
-                """
-                INSERT INTO collection_meta (owner, name, revision, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(owner, name) DO UPDATE SET
-                    revision = excluded.revision,
-                    updated_at = excluded.updated_at
-                """,
-                (owner, name, next_rev, now),
-            )
-            conn.execute("COMMIT")
-            state = {"revision": next_rev, "items": stored_items}
-            with _list_cache_lock:
-                _list_cache[cache_key] = {"ts": time.time(), "revision": next_rev, "items": list(stored_items)}
-            return True, state
-        except Exception:
-            with contextlib.suppress(sqlite3.Error):
-                conn.execute("ROLLBACK")
-            raise
+    return _collections_service.update_list_atomic(name, expected_revision, items, owner=owner)
 
 
 def read_tokens() -> dict[str, Any]:
-    val = kv_get("tokens", {})
-    return val if isinstance(val, dict) else {}
+    return _kv_repo.read_tokens()
 
 
 def write_tokens(value: dict[str, Any]) -> None:
-    kv_set("tokens", value)
+    _kv_repo.write_tokens(value)
 
 
 # ----------------------------- утилиты и безопасность -----------------------------
-
-
-def text(value: Any, max_len: int = 200) -> str:
-    return str(value or "").strip()[:max_len]
-
-
-def clean_url(value: Any, max_len: int = 600) -> str | None:
-    url = text(value, max_len)
-    if not url or not url.startswith("https://"):
-        return None
-    if any(ch in url for ch in ("\r", "\n", "\t", " ", "<", ">", '"', "'")):
-        return None
-    parsed = urlsplit(url)
-    if parsed.scheme != "https" or not parsed.netloc:
-        return None
-    return url
 
 
 def year_from(value: Any) -> str:
@@ -2194,372 +1744,35 @@ def cached_api_set(key: str, ttl: float, status: int, payload: dict[str, Any]) -
         _api_cache[key] = (now + ttl, status, payload)
 
 
-# ----------------------------- нормализация списков -----------------------------
+# ----------------------------- нормализация списков (делегировано в krafen_app.services) -----------------------------
 
+_safe_int = _col_svc_mod.safe_int
+clean_string_array = _col_svc_mod.clean_string_array
+clean_tags = _col_svc_mod.clean_tags
+normalize_watchlist_item = _col_svc_mod.normalize_watchlist_item
+normalize_gamelist_item = _col_svc_mod.normalize_gamelist_item
+normalize_setup_item = _col_svc_mod.normalize_setup_item
+normalize_wishlist_item = _col_svc_mod.normalize_wishlist_item
+NORMALIZERS = _col_svc_mod.NORMALIZERS
 
-def _safe_int(value: Any, default: int = 0) -> int:
-    if value is None or value == "" or isinstance(value, bool):
-        return default
-    try:
-        return int(float(value))
-    except (TypeError, ValueError, OverflowError):
-        return default
-
-
-def clean_string_array(value: Any, max_items: int, max_text: int) -> list[str]:
-    if not isinstance(value, list):
-        return []
-    return [text(item, max_text) for item in value if text(item, max_text)][:max_items]
-
-
-def clean_tags(value: Any, max_items: int = MAX_TAGS, max_len: int = MAX_TAG_LEN) -> list[str]:
-    """Теги: обрезаем, схлопываем пробелы, убираем дубли без учёта регистра.
-
-    Принимаем только строки: числа, вложенные массивы и объекты из JSON отбрасываются,
-    чтобы в коллекцию не попадали артефакты вроде "['x']".
-    """
-    if not isinstance(value, list):
-        return []
-    result: list[str] = []
-    seen: set[str] = set()
-    for raw in value:
-        if not isinstance(raw, str):
-            continue
-        tag = " ".join(raw.split())[:max_len].strip()
-        key = tag.casefold()
-        if not tag or key in seen:
-            continue
-        seen.add(key)
-        result.append(tag)
-        if len(result) >= max_items:
-            break
-    return result
-
-
-def normalize_watchlist_item(item: Any) -> dict[str, Any] | None:
-    if not isinstance(item, dict):
-        return None
-    item_id = text(item.get("id"), 120)
-    title = text(item.get("title"), 180)
-    item_type = text(item.get("type"), 20)
-    status = text(item.get("status"), 20)
-    if not ITEM_ID_PATTERN.fullmatch(item_id) or not title or item_type not in VALID_TYPES or status not in VALID_STATUSES:
-        return None
-    review = text(item.get("review"), 5000)
-    now = int(time.time() * 1000)
-    return {
-        "id": item_id,
-        "title": title,
-        "titleRu": text(item.get("titleRu"), 180) or None,
-        "year": text(item.get("year"), 24) or "-",
-        "type": item_type,
-        "status": status,
-        "poster": clean_url(item.get("poster")),
-        "rating": max(0, min(MAX_WATCHLIST_RATING, _safe_int(item.get("rating"), 0))),
-        "review": review,
-        "tags": clean_tags(item.get("tags")),
-        "favorite": bool(item.get("favorite")),
-        "addedAt": _safe_int(item.get("addedAt"), now) or now,
-        "updatedAt": _safe_int(item.get("updatedAt"), now) or now,
-    }
-
-
-def normalize_gamelist_item(item: Any) -> dict[str, Any] | None:
-    if not isinstance(item, dict):
-        return None
-    item_id = text(item.get("id"), 120)
-    title = text(item.get("title"), 180)
-    status = text(item.get("status"), 20)
-    try:
-        rating = max(0.0, min(10.0, float(item.get("rating") or 0)))
-    except Exception:
-        rating = 0.0
-    if not ITEM_ID_PATTERN.fullmatch(item_id) or not title or status not in VALID_GAME_STATUSES:
-        return None
-    now = int(time.time() * 1000)
-    return {
-        "id": item_id,
-        "igdbId": int(item.get("igdbId")) if str(item.get("igdbId") or "").isdigit() else None,
-        "title": title,
-        "year": text(item.get("year"), 24) or "-",
-        "status": status,
-        "rating": round(rating * 10) / 10,
-        "review": text(item.get("review"), 5000),
-        "cover": clean_url(item.get("cover")),
-        "genres": clean_string_array(item.get("genres"), 5, 32),
-        "platforms": clean_string_array(item.get("platforms"), 8, 32),
-        "category": max(0, _safe_int(item.get("category"), 0)),
-        "tags": clean_tags(item.get("tags")),
-        "favorite": bool(item.get("favorite")),
-        "addedAt": _safe_int(item.get("addedAt"), now) or now,
-        "updatedAt": _safe_int(item.get("updatedAt"), now) or now,
-    }
-
-
-def normalize_setup_item(item: Any) -> dict[str, Any] | None:
-    if not isinstance(item, dict):
-        return None
-    item_id = text(item.get("id"), 120)
-    group = text(item.get("group") or item.get("section"), 20)
-    category = text(item.get("category") or item.get("slot"), 80)
-    name = text(item.get("name") or item.get("title"), 180)
-    if not ITEM_ID_PATTERN.fullmatch(item_id) or group not in VALID_SETUP_SECTIONS or not category or not name:
-        return None
-    icon = text(item.get("icon"), 20) or "other"
-    raw_sort = item.get("sort") if item.get("sort") is not None else item.get("order")
-    try:
-        sort_value = max(0, min(999, round(float(raw_sort))))
-    except Exception:
-        sort_value = 0
-    now = int(time.time() * 1000)
-    return {
-        "id": item_id,
-        "group": group,
-        "category": category,
-        "name": name,
-        "icon": icon if icon in VALID_SETUP_ICONS else "other",
-        "note": text(item.get("note"), 300) or "",
-        "link": clean_url(item.get("link")) or "",
-        "sort": sort_value,
-        "addedAt": _safe_int(item.get("addedAt"), now) or now,
-        "updatedAt": _safe_int(item.get("updatedAt"), now) or now,
-    }
-
-
-def normalize_wishlist_item(item: Any) -> dict[str, Any] | None:
-    if not isinstance(item, dict):
-        return None
-    item_id = text(item.get("id"), 120)
-    title = text(item.get("title"), 180)
-    category = text(item.get("category"), 20)
-    status = text(item.get("status"), 20)
-    if not ITEM_ID_PATTERN.fullmatch(item_id) or not title or category not in VALID_WISH_CATEGORIES or status not in VALID_WISH_STATUSES:
-        return None
-    currency = text(item.get("currency"), 8).upper() or "RUB"
-    try:
-        price = float(item.get("price"))
-        price = min(1_000_000_000, round(price * 100) / 100) if price > 0 else 0
-    except Exception:
-        price = 0
-    try:
-        priority = int(item.get("priority"))
-    except Exception:
-        priority = 2
-    now = int(time.time() * 1000)
-    return {
-        "id": item_id,
-        "title": title,
-        "category": category,
-        "status": status,
-        "priority": priority if priority in VALID_WISH_PRIORITIES else 2,
-        "price": price,
-        "currency": currency if currency in VALID_CURRENCIES else "RUB",
-        "note": text(item.get("note"), 2000) or "",
-        "link": clean_url(item.get("link")) or "",
-        "image": clean_url(item.get("image")) or "",
-        "tags": clean_tags(item.get("tags")),
-        "favorite": bool(item.get("favorite")),
-        "addedAt": _safe_int(item.get("addedAt"), now) or now,
-        "updatedAt": _safe_int(item.get("updatedAt"), now) or now,
-    }
-
-
-NORMALIZERS = {
-    "watchlist": normalize_watchlist_item,
-    "gamelist": normalize_gamelist_item,
-    "setup": normalize_setup_item,
-    "wishlist": normalize_wishlist_item,
-}
-
-
-DEFAULT_DRIVE_VODS = [
-    ("2026-09-03_17-56", "1_SRlYEQ9E0hF1dWmoS3segy5qSAV7rG3", "мама в 16 (я) ｜ !конкурс ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "7.21 ГБ", "", "2026-09-03_17-56"),
-    ("2026-09-02_12-15", "1td-vOnVhyvsT6VjzROhhdIV7asxvJImR", "ну допустим мяу ｜ !конкурс ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "12.32 ГБ", "", "2026-09-02_12-15"),
-    ("2026-08-31_13-44", "1u8ZrnJPIASjUEI5EeYS1v_X7C63YnDeJ", "ну допустим мяу ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "7.48 ГБ", "", "2026-08-31_13-44"),
-    ("2026-08-30_13-04", "1igadvmUfhI_XOjcmGsE_2rMaxYB7_4Be", "мяу ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "1.84 ГБ", "", "2026-08-30_13-04"),
-    ("2026-08-30_01-01", "1mLVCiVyC6yBVkX-E3YJafLY7EJhGeu-k", "мяу ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "3.65 ГБ", "", "2026-08-30_01-01"),
-    ("2026-08-27_17-23", "1KyokELlAV_-f703pnSjEtRpaKyWDH2mk", "щавелевый персик ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "7.5 ГБ", "", "2026-08-27_17-23"),
-    ("2026-08-25_14-52", "13maPLTBIWghOtGDDhdtG5iY9MUFdeXeE", "щавелевый персик ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "13.25 ГБ", "эта запись лагающая — не исправить", "2026-08-25_14-52"),
-    ("2026-08-23_11-50", "1QPUp9NYaHEdvS8P-cndGpks1LivR-YkP", "щавелевый персик ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "17.27 ГБ", "", "2026-08-23_11-50"),
-]
-
-
-def _ensure_columns(conn: sqlite3.Connection, table: str, columns: tuple[tuple[str, str], ...]) -> None:
-    """Мягкая миграция: добавляет недостающие колонки в существующую таблицу."""
-    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-    for col_name, col_ddl in columns:
-        if col_name not in existing:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_ddl}")
-
-
-# Колонки, появившиеся позже базовой схемы (оценки, рецензии, теги, избранное)
-_COLLECTION_EXTRA_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
-    "watchlist_items": (
-        ("rating", "INTEGER NOT NULL DEFAULT 0"),
-        ("review", "TEXT NOT NULL DEFAULT ''"),
-        ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
-        ("favorite", "INTEGER NOT NULL DEFAULT 0"),
-    ),
-    "gamelist_items": (
-        ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
-        ("favorite", "INTEGER NOT NULL DEFAULT 0"),
-    ),
-    "wishlist_items": (
-        ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
-        ("favorite", "INTEGER NOT NULL DEFAULT 0"),
-    ),
-}
-
-
-_COLLECTION_TABLES = ("watchlist_items", "gamelist_items", "setup_items", "wishlist_items")
+DEFAULT_DRIVE_VODS = _col_repo_mod.DEFAULT_DRIVE_VODS
+_ensure_columns = _col_repo_mod.ensure_columns
+_COLLECTION_EXTRA_COLUMNS = _col_repo_mod.COLLECTION_EXTRA_COLUMNS
+_COLLECTION_TABLES = _col_repo_mod.COLLECTION_TABLES
+_migrate_collections_to_owners = _col_repo_mod.migrate_collections_to_owners
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> list[sqlite3.Row]:
     return conn.execute(f"PRAGMA table_info({table})").fetchall()
 
 
-def _migrate_collections_to_owners(conn: sqlite3.Connection) -> None:
-    """Переводит коллекции на владельца (owner) с составным первичным ключом.
-
-    Старые таблицы имели id как PRIMARY KEY, из-за чего одинаковый id не мог
-    существовать у двух профилей. Здесь таблица пересобирается: данные остаются
-    за профилем krafen, id/порядок/все поля сохраняются как есть.
-    """
-    changed = False
-
-    meta_cols = {r["name"] for r in _table_columns(conn, "collection_meta")}
-    if "owner" not in meta_cols:
-        conn.execute("ALTER TABLE collection_meta RENAME TO collection_meta_old")
-        conn.execute(
-            """
-            CREATE TABLE collection_meta (
-                owner TEXT NOT NULL DEFAULT 'krafen',
-                name TEXT NOT NULL,
-                revision INTEGER NOT NULL DEFAULT 0,
-                updated_at INTEGER NOT NULL,
-                PRIMARY KEY (owner, name)
-            )
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO collection_meta (owner, name, revision, updated_at)
-            SELECT 'krafen', name, revision, updated_at FROM collection_meta_old
-            """
-        )
-        conn.execute("DROP TABLE collection_meta_old")
-        changed = True
-
-    for table in _COLLECTION_TABLES:
-        cols = _table_columns(conn, table)
-        names = [r["name"] for r in cols]
-        if not names or "owner" in names:
-            continue
-
-        # Восстанавливаем DDL из схемы и убираем owner/PK, затем копируем данные.
-        schema_sql = SCHEMA_SQL
-        start = schema_sql.index(f"CREATE TABLE IF NOT EXISTS {table} (")
-        end = schema_sql.index(");", start) + 2
-        new_ddl = schema_sql[start:end].replace("IF NOT EXISTS ", "", 1).replace(f"CREATE TABLE {table}", f"CREATE TABLE {table}_new", 1)
-
-        conn.execute(f"ALTER TABLE {table} RENAME TO {table}_old")
-        conn.execute(new_ddl)
-        old_cols = [n for n in names]
-        col_list = ", ".join(f'"{c}"' for c in old_cols)
-        conn.execute(
-            f"INSERT INTO {table}_new (owner, {col_list}) SELECT 'krafen', {col_list} FROM {table}_old"
-        )
-        conn.execute(f"DROP TABLE {table}_old")
-        conn.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
-        changed = True
-
-    return changed
-
-
 def init_db() -> None:
-    now = int(time.time())
-    with _db_lock, db_connect() as conn:
-        conn.executescript(SCHEMA_SQL)
-        _migrate_collections_to_owners(conn)
-        for table, columns in _COLLECTION_EXTRA_COLUMNS.items():
-            _ensure_columns(conn, table, columns)
-        _ensure_columns(conn, "suggestions", [("link", "TEXT NOT NULL DEFAULT ''")])
-
-        existing_vod_cols = {
-            row["name"] for row in conn.execute("PRAGMA table_info(drive_vods)").fetchall()
-        }
-        for col_name, col_ddl in (
-            ("folder_drive_id", "TEXT NOT NULL DEFAULT ''"),
-            ("chat_drive_id", "TEXT NOT NULL DEFAULT ''"),
-            ("thumb_drive_id", "TEXT NOT NULL DEFAULT ''"),
-            ("meta_drive_id", "TEXT NOT NULL DEFAULT ''"),
-            ("transcript_drive_id", "TEXT NOT NULL DEFAULT ''"),
-            ("game", "TEXT NOT NULL DEFAULT ''"),
-            ("duration_s", "INTEGER NOT NULL DEFAULT 0"),
-            ("started_at", "TEXT NOT NULL DEFAULT ''"),
-        ):
-            if col_name not in existing_vod_cols:
-                conn.execute(f"ALTER TABLE drive_vods ADD COLUMN {col_name} {col_ddl}")
-
-        meta_count = conn.execute("SELECT COUNT(*) AS cnt FROM collection_meta").fetchone()["cnt"]
-        has_legacy_json = any((DATA_DIR / spec["legacy_file"]).is_file() for spec in LIST_SPECS.values())
-
-        if meta_count == 0 and not has_legacy_json and SEED_SQL_PATH.is_file():
-            conn.executescript(SEED_SQL_PATH.read_text(encoding="utf-8"))
-
-        drive_count = conn.execute("SELECT COUNT(*) AS cnt FROM drive_vods").fetchone()["cnt"]
-        if drive_count == 0 and GDRIVE_FOLDER_ID == "1e417_q9s6SjcZHyqMYzbVs8OHqfY5Ifk":
-            conn.executemany(
-                "INSERT OR IGNORE INTO drive_vods (id, drive_id, title, size_label, note, sort_key) VALUES (?, ?, ?, ?, ?, ?)",
-                DEFAULT_DRIVE_VODS,
-            )
-
-        for name, spec in LIST_SPECS.items():
-            row = conn.execute(
-                "SELECT 1 FROM collection_meta WHERE owner = ? AND name = ?", (DEFAULT_PROFILE, name)
-            ).fetchone()
-            if row:
-                continue
-            legacy_path = DATA_DIR / spec["legacy_file"]
-            initial_rev = 0
-            normalized_items: list[dict[str, Any]] = []
-            if legacy_path.is_file():
-                try:
-                    raw = _normalize_legacy_list(json.loads(legacy_path.read_text(encoding="utf-8")))
-                    initial_rev = raw["revision"]
-                    norm_fn = NORMALIZERS[spec["normalizer"]]
-                    for raw_item in raw["items"]:
-                        clean = norm_fn(raw_item)
-                        if clean is not None:
-                            normalized_items.append(clean)
-                except Exception:
-                    initial_rev = 0
-                    normalized_items = []
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                _write_collection_items(conn, name, normalized_items[: spec["max_items"]], DEFAULT_PROFILE)
-                conn.execute(
-                    "INSERT INTO collection_meta (owner, name, revision, updated_at) VALUES (?, ?, ?, ?)",
-                    (DEFAULT_PROFILE, name, initial_rev, now),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                with contextlib.suppress(sqlite3.Error):
-                    conn.execute("ROLLBACK")
-                raise
-
-        # У каждого профиля свой набор коллекций, начиная с пустых.
-        for owner in PROFILES:
-            for name in LIST_SPECS:
-                exists = conn.execute(
-                    "SELECT 1 FROM collection_meta WHERE owner = ? AND name = ?", (owner, name)
-                ).fetchone()
-                if exists:
-                    continue
-                conn.execute(
-                    "INSERT INTO collection_meta (owner, name, revision, updated_at) VALUES (?, ?, 0, ?)",
-                    (owner, name, now),
-                )
+    _collections_repo.init_schema_and_seed(
+        data_dir=DATA_DIR,
+        seed_sql_path=SEED_SQL_PATH,
+        gdrive_folder_id=GDRIVE_FOLDER_ID,
+        normalizers=NORMALIZERS,
+    )
 
 
 # ----------------------------- Телеметрия и статистика (analytics.db) -----------------------------
@@ -2646,7 +1859,6 @@ CREATE TABLE IF NOT EXISTS admin_audit_log (
 );
 """
 
-_analytics_db_lock = threading.Lock()
 _analytics_buf_lock = threading.Lock()
 _analytics_flusher_started = False
 _analytics_last_prune_ts = 0.0
@@ -2719,18 +1931,8 @@ _recent_vod_events: dict[tuple[str, str, str], float] = {}
 
 @contextlib.contextmanager
 def analytics_db_connect():
-    is_new = not ANALYTICS_DB_PATH.exists()
-    conn = sqlite3.connect(ANALYTICS_DB_PATH, timeout=15, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    if is_new:
-        with contextlib.suppress(OSError):
-            os.chmod(ANALYTICS_DB_PATH, 0o600)
-    try:
+    with sqlite_connect(ANALYTICS_DB_PATH, restrict_permissions=True) as conn:
         yield conn
-    finally:
-        conn.close()
 
 
 def init_analytics_db() -> None:
@@ -2739,12 +1941,11 @@ def init_analytics_db() -> None:
 
 
 def read_vod_overrides() -> dict[str, dict[str, Any]]:
-    val = kv_get("vod_overrides", {})
-    return val if isinstance(val, dict) else {}
+    return _kv_repo.read_vod_overrides()
 
 
 def write_vod_overrides(overrides: dict[str, dict[str, Any]]) -> None:
-    kv_set("vod_overrides", overrides)
+    _kv_repo.write_vod_overrides(overrides)
 
 
 def _visitor_daily_hash(day: str, ip: str, ua: str) -> str:
@@ -3614,7 +2815,6 @@ def make_get_list(name: str):
             response = j({"items": state["items"], "revision": state["revision"], "profile": profile})
         except Exception:
             response = j({"error": "storage_error", "items": [], "revision": 0}, 500)
-        # JSON нужен для рендеринга страниц, но не является поисковой страницей.
         response.headers["X-Robots-Tag"] = "noindex"
         return response
 
@@ -3635,18 +2835,11 @@ def make_put_list(name: str):
         if revision < 0:
             state = read_list(name, use_cache=False, owner=profile)
             return j({"error": "revision_required", "items": state["items"], "revision": state["revision"]}, 409)
-
-        normalizer = NORMALIZERS[name]
         raw_items = body.get("items")
-        # Некорректный items не должен молча затирать коллекцию: пустой список — это
-        # осознанное удаление всех записей, а строка/объект/null — ошибка клиента.
         if not isinstance(raw_items, list):
             state = read_list(name, use_cache=False, owner=profile)
             return j({"error": "items_required", "items": state["items"], "revision": state["revision"]}, 400)
-        items = [normalizer(item) for item in raw_items]
-        items = [item for item in items if item][: LIST_SPECS[name]["max_items"]]
-
-        ok, next_state = update_list_atomic(name, revision, items, profile)
+        ok, next_state = _collections_service.save_raw_list(name, revision, raw_items, owner=profile)
         if not ok:
             return j({"error": "revision_conflict", "items": next_state["items"], "revision": next_state["revision"]}, 409)
         log_admin_event(request, f"save_{name}", "ok", f"items={len(next_state['items'])}, rev={next_state['revision']}, {profile}")
@@ -3656,9 +2849,18 @@ def make_put_list(name: str):
     return endpoint
 
 
-for _name in LIST_SPECS:
-    app.add_api_route(f"/api/{_name}", make_get_list(_name), methods=["GET"])
-    app.add_api_route(f"/api/{_name}", make_put_list(_name), methods=["PUT"])
+app.include_router(
+    create_collections_router(
+        _collections_service,
+        list_specs=LIST_SPECS,
+        request_profile=request_profile,
+        require_same_origin=require_same_origin,
+        require_admin=require_admin,
+        rate_limit=rate_limit,
+        log_admin_event=log_admin_event,
+        json_response=j,
+    )
+)
 
 
 def get_wrapped_stats(owner: str = "krafen", target_year: str = "all") -> dict[str, Any]:
