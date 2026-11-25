@@ -23,7 +23,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import socket
 import sqlite3
 import subprocess
@@ -52,6 +51,7 @@ import krafen_app.config as config
 from krafen_app.core.cache import ApiCache
 from krafen_app.core.notifications import NotificationService
 from krafen_app.integrations import gdrive as _gdrive_mod
+from krafen_app.integrations.ffmpeg import FFmpegClient
 from krafen_app.integrations.gdrive import GDriveClient
 from krafen_app.integrations.geoip import COUNTRY_LABELS as _COUNTRY_LABELS
 from krafen_app.integrations.geoip import GeoIPService
@@ -92,6 +92,7 @@ from krafen_app.services.suggestions_service import SuggestionsService
 from krafen_app.services.vod_assets_service import VodAssetsService
 from krafen_app.services.vod_service import VodService
 from krafen_app.services.vod_stream_service import VodStreamService
+from krafen_app.services.vod_thumbnail_service import VodThumbnailService
 from krafen_app.services.wrapped_service import CompositeWrappedSourceProvider, WrappedService
 
 try:
@@ -1284,6 +1285,15 @@ _vod_assets_service = VodAssetsService(
     settings_provider=lambda: _SETTINGS,
     mime_map=MIME,
 )
+_ffmpeg_client = FFmpegClient(root_dir=ROOT)
+_vod_thumbnail_service = VodThumbnailService(
+    _vod_service,
+    _ffmpeg_client,
+    _gdrive_client,
+    settings_provider=lambda: _SETTINGS,
+    mime_map=MIME,
+    invalidate_cache_fn=_api_cache.invalidate,
+)
 _analytics_buf_lock = _analytics_service.buf_lock
 _buf_daily = _analytics_service.buf_daily
 _buf_hourly = _analytics_service.buf_hourly
@@ -1364,6 +1374,7 @@ _admin_service = AdminService(
     rate_buckets_count_fn=lambda: len(_rate_buckets),
     recorder_alive_fn=lambda: bool(_ACTIVE_REC_PROC is not None and _ACTIVE_REC_PROC.poll() is None),
     send_tg_message_fn=lambda msg: _notifications.send_message(msg),
+    vod_thumbnail_service=_vod_thumbnail_service,
 )
 
 
@@ -1940,7 +1951,11 @@ app.include_router(
     create_vods_router(
         _vod_stream_service,
         vod_assets_service=_vod_assets_service,
+        vod_thumbnail_service=_vod_thumbnail_service,
         rate_limit=rate_limit,
+        require_same_origin=require_same_origin,
+        require_admin=require_admin,
+        default_profile=DEFAULT_PROFILE,
         json_response=j,
     )
 )
@@ -3646,171 +3661,6 @@ def vod_video(vod_id: str, filename: str, request: Request) -> Response:
         range_header=range_header,
     )
     return vod_stream_result_to_response(res, j)
-
-
-_thumb_sem = threading.BoundedSemaphore(2)
-_get_thumb_lock = _vod_service.get_thumb_lock
-_atomic_write_bytes = _vod_svc_mod.atomic_write_jpeg
-
-
-def _find_ffmpeg_bin() -> str | None:
-    for candidate in (ROOT / "ffmpeg.exe", ROOT / "ffmpeg", ROOT / "recorder" / "ffmpeg.exe"):
-        if candidate.is_file():
-            return str(candidate.resolve())
-    return shutil.which("ffmpeg")
-
-
-def _extract_ffmpeg_frame(input_target: str, dest: Path, seek_seconds: list[int]) -> bool:
-    ffmpeg_exe = _find_ffmpeg_bin()
-    if not ffmpeg_exe:
-        return False
-    is_remote = input_target.startswith("https://")
-    proto_whitelist = "http,https,tcp,tls,crypto" if is_remote else "file,crypto,data"
-    safe_target = input_target if is_remote else str(Path(input_target).resolve())
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f".{dest.stem}.{secrets.token_hex(4)}.jpg")
-    for ss in seek_seconds:
-        try:
-            subprocess.run(
-                [
-                    ffmpeg_exe, "-nostdin", "-y",
-                    "-protocol_whitelist", proto_whitelist,
-                    "-ss", str(int(ss)),
-                    "-i", safe_target,
-                    "-frames:v", "1",
-                    "-vf", "scale=960:-2",
-                    "-q:v", "3",
-                    str(tmp),
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=_WIN_NO_WINDOW,
-                timeout=22,
-                check=False,
-            )
-            if tmp.is_file() and tmp.stat().st_size > 1024:
-                try:
-                    tmp.replace(dest)
-                except OSError:
-                    pass
-                return dest.is_file() and dest.stat().st_size > 1024
-        except Exception:
-            pass
-        finally:
-            if tmp.exists():
-                tmp.unlink(missing_ok=True)
-    return False
-
-
-_cache_gdrive_uuid = _gdrive_client.cache_uuid
-_resolve_gdrive_direct_url = _gdrive_client.resolve_direct_url
-
-
-@app.get("/api/vods/{vod_id}/thumb")
-def vod_thumb(vod_id: str) -> Response:
-    if not safe_name(vod_id):
-        return j({"error": "not found"}, 404)
-
-    cache_headers = {"Cache-Control": "public, max-age=86400"}
-    folder = find_vod(vod_id)
-    if folder:
-        thumb_path = folder / "thumb.jpg"
-        if thumb_path.is_file() and thumb_path.stat().st_size > 512:
-            return FileResponse(thumb_path, media_type="image/jpeg", headers=cache_headers)
-        meta_file = folder / "meta.json"
-        video_name = "video.mp4"
-        duration_s = 0
-        if meta_file.is_file():
-            try:
-                m = json.loads(meta_file.read_text(encoding="utf-8"))
-                video_name = text(m.get("video_file"), 120) or "video.mp4"
-                duration_s = int(m.get("duration_s") or 0)
-            except Exception:
-                pass
-        video = video_file_for(folder, video_name)
-        if video:
-            with _get_thumb_lock(vod_id):
-                if not (thumb_path.is_file() and thumb_path.stat().st_size > 512):
-                    with _thumb_sem:
-                        seeks = [min(180, max(5, duration_s // 5)) if duration_s > 10 else 5, 1]
-                        _extract_ffmpeg_frame(str(video), thumb_path, seeks)
-            if thumb_path.is_file() and thumb_path.stat().st_size > 512:
-                return FileResponse(thumb_path, media_type="image/jpeg", headers=cache_headers)
-        return j({"error": "no thumb"}, 404)
-
-    row = _get_drive_vod_row(vod_id)
-    drive_id = str(row.get("drive_id") or "").strip() if row else ""
-    thumb_drive_id = str(row.get("thumb_drive_id") or "").strip() if row else ""
-    if not drive_id:
-        return j({"error": "not found"}, 404)
-
-    cached_path = THUMB_CACHE_DIR / f"{_vod_cache_stem(vod_id)}.jpg"
-    if cached_path.is_file() and cached_path.stat().st_size > 512:
-        return FileResponse(cached_path, media_type="image/jpeg", headers=cache_headers)
-
-    if _gdrive_client.is_unreachable():
-        return j({"error": "thumb_unavailable"}, 404)
-
-    with _get_thumb_lock(vod_id):
-        if cached_path.is_file() and cached_path.stat().st_size > 512:
-            return FileResponse(cached_path, media_type="image/jpeg", headers=cache_headers)
-        if _gdrive_client.is_unreachable():
-            return j({"error": "thumb_unavailable"}, 404)
-
-        with _thumb_sem:
-            # 1) Если в подпапке записи на Google Drive лежит готовый thumb.jpg — забираем его напрямую
-            if thumb_drive_id:
-                raw_thumb = _download_gdrive_small_bytes(thumb_drive_id, max_bytes=4 * 1024 * 1024)
-                if raw_thumb and len(raw_thumb) > 512:
-                    if _atomic_write_bytes(cached_path, raw_thumb):
-                        return FileResponse(cached_path, media_type="image/jpeg", headers=cache_headers)
-
-            # 2) Локальный ffmpeg по прямому потоку видео
-            if _find_ffmpeg_bin():
-                direct_url = _resolve_gdrive_direct_url(drive_id)
-                if direct_url and _extract_ffmpeg_frame(direct_url, cached_path, [180, 30, 3]):
-                    return FileResponse(cached_path, media_type="image/jpeg", headers=cache_headers)
-
-            # 3) Превью от Google Drive (для thumb.jpg или для video.mp4)
-            if not _gdrive_client.is_unreachable():
-                ua = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"}
-                candidate_urls: list[str] = []
-                if thumb_drive_id:
-                    candidate_urls.append(f"https://drive.google.com/thumbnail?id={thumb_drive_id}&sz=w960")
-                    candidate_urls.append(f"https://lh3.googleusercontent.com/d/{thumb_drive_id}=w960")
-                candidate_urls.append(f"https://drive.google.com/thumbnail?id={drive_id}&sz=w960")
-                candidate_urls.append(f"https://lh3.googleusercontent.com/d/{drive_id}=w960")
-                for candidate_url in candidate_urls:
-                    try:
-                        r = requests.get(candidate_url, headers=ua, timeout=(3, 10))
-                        ctype = (r.headers.get("content-type") or "").lower()
-                        if r.status_code == 200 and ctype.startswith("image/") and len(r.content) > 512:
-                            if _atomic_write_bytes(cached_path, r.content):
-                                return FileResponse(cached_path, media_type="image/jpeg", headers=cache_headers)
-                    except (requests.RequestException, OSError):
-                        continue
-
-    return j({"error": "thumb_unavailable"}, 404)
-
-
-@app.post("/api/vods/{vod_id}/thumb")
-async def cache_client_vod_thumb(vod_id: str, request: Request) -> JSONResponse:
-    if not safe_name(vod_id):
-        return j({"error": "not found"}, 404)
-    require_same_origin(request)
-    require_admin(request, DEFAULT_PROFILE)
-    rate_limit(request, "vod_thumb_cache", 24, 60)
-
-    dest = _vod_service.resolve_thumb_upload_target(vod_id)
-    if dest is None:
-        return j({"error": "not found"}, 404)
-    if dest.is_file() and dest.stat().st_size > 1024:
-        return j({"cached": True, "already": True})
-
-    raw = await request.body()
-    status, payload = await asyncio.to_thread(_vod_service.save_client_thumb, vod_id, raw)
-    return j(payload, status)
 
 
 def _resolve_drive_id(vod_id: str) -> str | None:

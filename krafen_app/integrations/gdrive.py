@@ -690,3 +690,53 @@ class GDriveClient:
             with contextlib.suppress(Exception):
                 session.close()
             raise GDriveNetworkError("Google Drive stream network failure") from exc
+
+    def fetch_thumbnail_image(
+        self,
+        drive_id: str,
+        *,
+        thumb_drive_id: str = "",
+        max_bytes: int = 4 * 1024 * 1024,
+    ) -> bytes | None:
+        """Загружает публичное изображение превью Google Drive (`thumbnail`/`lh3`) с лимитом размера."""
+        if not is_safe_gdrive_id(drive_id) or self.is_unreachable():
+            return None
+        candidate_urls: list[str] = []
+        if thumb_drive_id and is_safe_gdrive_id(thumb_drive_id):
+            candidate_urls.append(f"https://drive.google.com/thumbnail?id={thumb_drive_id}&sz=w960")
+            candidate_urls.append(f"https://lh3.googleusercontent.com/d/{thumb_drive_id}=w960")
+        candidate_urls.append(f"https://drive.google.com/thumbnail?id={drive_id}&sz=w960")
+        candidate_urls.append(f"https://lh3.googleusercontent.com/d/{drive_id}=w960")
+
+        headers = {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+        }
+        for candidate_url in candidate_urls:
+            session = self._new_session()
+            try:
+                resp = session.get(candidate_url, headers=headers, stream=True, timeout=(3, 10))
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if getattr(resp, "status_code", 500) != 200 or not ctype.startswith("image/"):
+                    resp.close()
+                    continue
+                buf = io.BytesIO()
+                total = 0
+                oversized = False
+                for chunk in resp.iter_content(chunk_size=32 * 1024):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        oversized = True
+                        break
+                    buf.write(chunk)
+                resp.close()
+                payload = buf.getvalue()
+                if not oversized and len(payload) > 512:
+                    return payload
+            except (requests.RequestException, OSError):
+                continue
+            finally:
+                with contextlib.suppress(Exception):
+                    session.close()
+        return None

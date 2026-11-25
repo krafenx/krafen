@@ -135,6 +135,7 @@ class AdminService:
         rate_buckets_count_fn: Callable[[], int],
         recorder_alive_fn: Callable[[], bool],
         send_tg_message_fn: Callable[[str], tuple[bool, str]],
+        vod_thumbnail_service: Any | None = None,
         now_fn: Callable[[], float] = time.time,
     ) -> None:
         self._settings_provider = settings_provider
@@ -142,6 +143,7 @@ class AdminService:
         self._collections = collections_service
         self._suggestions = suggestions_service
         self._vods = vod_service
+        self._vod_thumbs = vod_thumbnail_service
         self._gdrive = gdrive_service
         self._auth = auth_repo
         self._kv = kv_repo
@@ -588,6 +590,8 @@ class AdminService:
         return self._vods.override_vod(body)
 
     def reset_vod_thumbs(self, raw_vod_id: Any) -> tuple[int, dict[str, Any], str]:
+        if self._vod_thumbs is not None:
+            return self._vod_thumbs.reset_thumbnail(raw_vod_id)
         return self._vods.reset_vod_thumbs(raw_vod_id)
 
     def clear_cache(self, raw_target: Any) -> dict[str, Any]:
