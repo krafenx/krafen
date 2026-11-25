@@ -18,7 +18,6 @@ import asyncio
 import base64
 import contextlib
 import hashlib
-import html
 import io
 import json
 import os
@@ -53,6 +52,8 @@ from fastapi.responses import (
 import krafen_app.config as config
 from krafen_app.core.cache import ApiCache
 from krafen_app.core.notifications import NotificationService
+from krafen_app.integrations import gdrive as _gdrive_mod
+from krafen_app.integrations.gdrive import GDriveClient
 from krafen_app.integrations.geoip import COUNTRY_LABELS as _COUNTRY_LABELS
 from krafen_app.integrations.geoip import GeoIPService
 from krafen_app.repositories import collections_repository as _col_repo_mod
@@ -85,6 +86,7 @@ from krafen_app.services.admin_service import AdminService
 from krafen_app.services.analytics_service import AnalyticsService, VodTrafficRecorder
 from krafen_app.services.backup_service import BackupService
 from krafen_app.services.collections_service import CollectionsService
+from krafen_app.services.gdrive_service import GDriveService
 from krafen_app.services.list_import_service import ListImportService
 from krafen_app.services.suggestions_service import SuggestionsService
 from krafen_app.services.vod_service import VodService
@@ -1253,11 +1255,18 @@ _analytics_service = AnalyticsService(
     country_labels=_COUNTRY_LABELS,
 )
 _vod_traffic_recorder: VodTrafficRecorder = _analytics_service.record_vod_stream_bytes
+_gdrive_client = GDriveClient(api_key_provider=lambda: GDRIVE_API_KEY)
+_gdrive_service = GDriveService(
+    _gdrive_client,
+    _vod_repo,
+    settings_provider=lambda: _SETTINGS,
+    notifications=_notifications,
+)
 _vod_service = VodService(
     _vod_repo,
     kv_repo=_kv_repo,
     settings_provider=lambda: _SETTINGS,
-    maybe_sync_fn=lambda force: maybe_sync_drive_vods(force=force),
+    maybe_sync_fn=_gdrive_service.maybe_sync,
     traffic_recorder=_vod_traffic_recorder,
     notifications=_notifications,
 )
@@ -1275,9 +1284,7 @@ _recent_vod_events = _analytics_service.recent_vod_events
 
 
 def _set_drive_sync_ts(ts: float) -> None:
-    global _drive_sync_ts
-    with _drive_sync_lock:
-        _drive_sync_ts = ts
+    _gdrive_service.set_last_sync_ts(ts)
 
 
 class _ServerMediaSearchAdapter:
@@ -1336,13 +1343,11 @@ _admin_service = AdminService(
     collections_service=_collections_service,
     suggestions_service=_suggestions_service,
     vod_service=_vod_service,
+    gdrive_service=_gdrive_service,
     auth_repo=_kv_repo,
     kv_repo=_kv_repo,
     api_cache=_api_cache,
     rate_buckets_count_fn=lambda: len(_rate_buckets),
-    sync_drive_vods_fn=lambda fid, force: _sync_drive_vods_worker(fid, force=force),
-    drive_sync_ts_provider=lambda: _drive_sync_ts,
-    set_drive_sync_ts_fn=_set_drive_sync_ts,
     recorder_alive_fn=lambda: bool(_ACTIVE_REC_PROC is not None and _ACTIVE_REC_PROC.poll() is None),
     send_tg_message_fn=lambda msg: _notifications.send_message(msg),
 )
@@ -1931,9 +1936,6 @@ def health() -> JSONResponse:
 _dir_usage_stats = _admin_svc_mod.dir_usage_stats
 _file_size_safe = _admin_svc_mod.file_size_safe
 _process_rss_bytes = _admin_svc_mod.process_rss_bytes
-
-
-_drive_sync_failures = 0
 
 
 def _send_telegram_admin_message(text_msg: str) -> tuple[bool, str]:
@@ -3540,291 +3542,24 @@ safe_name = _vod_svc_mod.is_safe_vod_name
 _vod_cache_stem = _vod_svc_mod.vod_cache_stem
 
 
-def _format_size_bytes(num_bytes: int | float) -> str:
-    n = float(num_bytes or 0)
-    if n <= 0:
-        return ""
-    gb = n / (1024 ** 3)
-    if gb >= 1.0:
-        return f"{gb:.2f} GB"
-    mb = n / (1024 ** 2)
-    if mb >= 1.0:
-        return f"{mb:.1f} MB"
-    kb = max(1, round(n / 1024))
-    return f"{kb} KB"
-
-
-_drive_sync_lock = threading.Lock()
-_drive_sync_worker_lock = threading.Lock()
-_drive_sync_ts = 0.0
-_FLIP_TITLE_RE = re.compile(r'<div[^>]*class="flip-entry-title"[^>]*>([\s\S]*?)</div>', re.IGNORECASE)
-_FLIP_FOLDER_HREF_RE = re.compile(
-    r'href="https://drive\.google\.com/(?:drive/(?:u/\d+/)?folders/|folderview\?id=)([A-Za-z0-9_-]{10,})',
-    re.IGNORECASE,
-)
-_FLIP_FILE_HREF_RE = re.compile(
-    r'href="https://(?:drive|docs)\.google\.com/(?:file/d/|open\?id=)([A-Za-z0-9_-]{10,})',
-    re.IGNORECASE,
-)
-
-
-def parse_drive_filename(raw_name: str, fallback_key: str) -> dict[str, str]:
-    clean = re.sub(r"\.(mp4|mkv|webm|mov)$", "", html.unescape(raw_name).strip(), flags=re.IGNORECASE).strip()
-    date_match = re.search(r"\[(\d{4}-\d{2}-\d{2}_\d{2}-\d{2})\]", clean)
-    note = ""
-    title = clean
-    if date_match:
-        vod_id = date_match.group(1)
-        prefix = clean[: date_match.start()].strip(" -—·")
-        suffix = clean[date_match.end() :].strip()
-        suffix = re.sub(r"^danonsha\s*-\s*", "", suffix, flags=re.IGNORECASE).strip()
-        title = suffix or clean
-        note = prefix
-    else:
-        stamp_match = re.match(r"^(\d{4}-\d{2}-\d{2}_\d{2}-\d{2})(?:[_-]+(.*))?$", clean)
-        if stamp_match:
-            sanitized = re.sub(r"\.{2,}", ".", re.sub(r"[^\w.-]+", "_", clean, flags=re.UNICODE)).strip("._ ")
-            vod_id = sanitized or stamp_match.group(1)
-            slug_tail = (stamp_match.group(2) or "").replace("-", " ").replace("_", " ").strip()
-            title = slug_tail or "Запись стрима"
-        else:
-            vod_id = f"gdrive_{fallback_key}"
-    return {
-        "id": vod_id[:160],
-        "title": title[:260] or "Запись стрима",
-        "note": note[:180],
-        "sort_key": vod_id[:160],
-    }
-
-
-def parse_drive_folder_name(raw_folder_name: str, fallback_key: str) -> dict[str, str]:
-    clean = html.unescape(raw_folder_name or "").strip()
-    sanitized_id = re.sub(r"\.{2,}", ".", re.sub(r"[^\w.-]+", "_", clean, flags=re.UNICODE)).strip("._ ")[:160]
-    stamp_m = re.search(r"(\d{4}-\d{2}-\d{2}_\d{2}-\d{2})", clean)
-    if stamp_m:
-        stamp = stamp_m.group(1)
-        vod_id = sanitized_id if sanitized_id else stamp
-        tail = clean[stamp_m.end() :].lstrip("_- —·").strip()
-        fallback_title = tail.replace("-", " ").replace("_", " ").strip() or "Запись стрима"
-        sort_key = vod_id if vod_id.startswith(stamp) else f"{stamp}_{vod_id}"
-    else:
-        vod_id = sanitized_id or f"gdrive_{fallback_key}"
-        fallback_title = clean or "Запись стрима"
-        sort_key = vod_id
-    return {
-        "id": vod_id[:160],
-        "fallback_title": fallback_title[:260],
-        "sort_key": sort_key[:160],
-    }
-
-
-def _parse_embedded_folder_html(html_text: str) -> list[dict[str, Any]]:
-    """Парсит файлы и подпапки из https://drive.google.com/embeddedfolderview?id=...#list."""
-    entries: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    chunks = re.split(r"""<div[^>]+class=["'](?:[^"']*\s)?flip-entry(?:\s[^"']*)?["']""", html_text, flags=re.IGNORECASE)
-    for chunk in chunks[1:]:
-        title_m = _FLIP_TITLE_RE.search(chunk)
-        if not title_m:
-            continue
-        plain_name = html.unescape(re.sub(r"<[^>]+>", "", title_m.group(1))).strip()
-        if not plain_name:
-            continue
-        folder_m = _FLIP_FOLDER_HREF_RE.search(chunk)
-        if folder_m:
-            did = folder_m.group(1)
-            if did not in seen_ids:
-                seen_ids.add(did)
-                entries.append({"id": did, "name": plain_name, "kind": "folder", "size": 0})
-            continue
-        file_m = _FLIP_FILE_HREF_RE.search(chunk)
-        if file_m:
-            did = file_m.group(1)
-            if did not in seen_ids:
-                seen_ids.add(did)
-                entries.append({"id": did, "name": plain_name, "kind": "file", "size": 0})
-    return entries
+_format_size_bytes = _gdrive_mod.format_size_bytes
+parse_drive_filename = _gdrive_mod.parse_drive_filename
+parse_drive_folder_name = _gdrive_mod.parse_drive_folder_name
+_parse_embedded_folder_html = _gdrive_mod.parse_embedded_folder_html
+_SAFE_GDRIVE_ID_RE = _gdrive_mod.SAFE_GDRIVE_ID_RE
+_SAFE_GDRIVE_UUID_RE = _gdrive_mod.SAFE_GDRIVE_UUID_RE
+_SAFE_STREAM_MIMES = _gdrive_mod.SAFE_STREAM_MIMES
+_read_response_prefix = _gdrive_mod.read_response_prefix
+_extract_safe_gdrive_uuid = _gdrive_mod.extract_safe_gdrive_uuid
+_probe_gdrive_file_size = _gdrive_client.probe_file_size
+_download_gdrive_small_bytes = _gdrive_client.download_small_bytes
+_start_drive_vods_poller = _gdrive_service.start_poller
+maybe_sync_drive_vods = _gdrive_service.maybe_sync
 
 
 def _list_gdrive_folder(folder_id: str) -> tuple[bool, list[dict[str, Any]]]:
-    """Возвращает (ok, entries), где каждый элемент: {id, name, kind: 'file'|'folder', size: int}."""
-    if not re.fullmatch(r"[A-Za-z0-9_-]{10,80}", folder_id):
-        return False, []
-
-    if GDRIVE_API_KEY:
-        try:
-            items: list[dict[str, Any]] = []
-            page_token = ""
-            for _ in range(10):
-                params: dict[str, Any] = {
-                    "q": f"'{folder_id}' in parents and trashed = false",
-                    "fields": "nextPageToken,files(id,name,mimeType,size)",
-                    "pageSize": 200,
-                    "supportsAllDrives": "true",
-                    "includeItemsFromAllDrives": "true",
-                    "key": GDRIVE_API_KEY,
-                }
-                if page_token:
-                    params["pageToken"] = page_token
-                resp = requests.get(
-                    "https://www.googleapis.com/drive/v3/files",
-                    params=params,
-                    headers={"User-Agent": "KrafenSite/1.0"},
-                    timeout=10,
-                )
-                if not resp.ok:
-                    return False, []
-                payload = resp.json()
-                for f in payload.get("files") or []:
-                    fid = str(f.get("id") or "").strip()
-                    fname = str(f.get("name") or "").strip()
-                    if not fid or not fname:
-                        continue
-                    mime = str(f.get("mimeType") or "")
-                    kind = "folder" if mime == "application/vnd.google-apps.folder" else "file"
-                    try:
-                        fsize = int(f.get("size") or 0)
-                    except (TypeError, ValueError):
-                        fsize = 0
-                    items.append({"id": fid, "name": fname, "kind": kind, "size": fsize})
-                page_token = str(payload.get("nextPageToken") or "").strip()
-                if not page_token:
-                    return True, items
-            return False, []
-        except Exception:
-            return False, []
-
-    try:
-        res = requests.get(
-            f"https://drive.google.com/embeddedfolderview?id={folder_id}#list",
-            headers={"User-Agent": "Mozilla/5.0 (compatible; KrafenSite/1.0)"},
-            timeout=10,
-        )
-        if not res.ok:
-            return False, []
-        body = res.text
-        if "flip-entries" not in body and "flip-entry" not in body:
-            return False, []
-        return True, _parse_embedded_folder_html(body)
-    except Exception:
-        return False, []
-
-
-def _read_response_prefix(resp: requests.Response, max_bytes: int = 131072) -> str:
-    """Читает префикс тела ответа через iter_content (без необработанных urllib3-исключений)."""
-    buf = bytearray()
-    try:
-        for chunk in resp.iter_content(chunk_size=16384):
-            if not chunk:
-                continue
-            buf.extend(chunk)
-            if len(buf) >= max_bytes:
-                break
-    except (requests.RequestException, OSError):
-        pass
-    return bytes(buf[:max_bytes]).decode("utf-8", errors="ignore")
-
-
-_SAFE_GDRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,80}$")
-_SAFE_GDRIVE_UUID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
-_SAFE_STREAM_MIMES = {
-    "video/mp4",
-    "video/webm",
-    "video/x-matroska",
-    "video/quicktime",
-    "video/mp2t",
-    "application/octet-stream",
-}
-
-
-def _extract_safe_gdrive_uuid(sample: str) -> str:
-    uuid_m = re.search(r'name="uuid"\s+value="([^"]+)"', sample)
-    if not uuid_m:
-        return ""
-    cand = uuid_m.group(1).strip()
-    return cand if _SAFE_GDRIVE_UUID_RE.fullmatch(cand) else ""
-
-
-def _probe_gdrive_file_size(drive_id: str) -> int:
-    """Определяет точный размер файла на Google Drive по 1-байтовому Range-запросу."""
-    if not _SAFE_GDRIVE_ID_RE.fullmatch(drive_id):
-        return 0
-    base_url = "https://drive.usercontent.google.com/download"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
-        "Range": "bytes=0-0",
-    }
-    params: dict[str, str] = {"id": drive_id, "export": "download", "confirm": "t"}
-    session = requests.Session()
-    try:
-        resp = session.get(base_url, params=params, headers=headers, stream=True, timeout=(3, 8))
-        ctype = (resp.headers.get("content-type") or "").lower()
-        if "text/html" in ctype:
-            sample = _read_response_prefix(resp)
-            resp.close()
-            found_uuid = _extract_safe_gdrive_uuid(sample)
-            if not found_uuid:
-                return 0
-            params["uuid"] = found_uuid
-            resp = session.get(base_url, params=params, headers=headers, stream=True, timeout=(3, 8))
-        cr = resp.headers.get("Content-Range") or ""
-        cl = resp.headers.get("Content-Length") or ""
-        resp.close()
-        m = re.search(r"/(\d+)\s*$", cr)
-        if m:
-            return int(m.group(1))
-        if resp.status_code == 200 and cl.isdigit():
-            return int(cl)
-    except Exception:
-        return 0
-    finally:
-        session.close()
-    return 0
-
-
-def _download_gdrive_small_bytes(drive_id: str, max_bytes: int = 8 * 1024 * 1024) -> bytes | None:
-    """Скачивает небольшой публичный файл с Google Drive (meta.json, chat.jsonl, thumb.jpg)."""
-    if not _SAFE_GDRIVE_ID_RE.fullmatch(drive_id):
-        return None
-    base_url = "https://drive.usercontent.google.com/download"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
-    }
-    params: dict[str, str] = {"id": drive_id, "export": "download", "confirm": "t"}
-    session = requests.Session()
-    try:
-        resp = session.get(base_url, params=params, headers=headers, stream=True, timeout=(4, 15))
-        ctype = (resp.headers.get("content-type") or "").lower()
-        if "text/html" in ctype:
-            sample = _read_response_prefix(resp)
-            resp.close()
-            found_uuid = _extract_safe_gdrive_uuid(sample)
-            if not found_uuid:
-                return None
-            params["uuid"] = found_uuid
-            resp = session.get(base_url, params=params, headers=headers, stream=True, timeout=(4, 15))
-            ctype = (resp.headers.get("content-type") or "").lower()
-
-        if resp.status_code >= 400 or "text/html" in ctype:
-            resp.close()
-            return None
-
-        buf = io.BytesIO()
-        total = 0
-        for chunk in resp.iter_content(chunk_size=32 * 1024):
-            if not chunk:
-                continue
-            total += len(chunk)
-            if total > max_bytes:
-                resp.close()
-                return None
-            buf.write(chunk)
-        resp.close()
-        return buf.getvalue()
-    except (requests.RequestException, OSError):
-        return None
-    finally:
-        session.close()
+    res = _gdrive_client.list_folder(folder_id)
+    return res.ok, res.entries
 
 
 def _upsert_drive_vod(row_data: dict[str, Any]) -> None:
@@ -3837,246 +3572,11 @@ def _inspect_drive_vod_subfolder(
     existing: dict[str, Any] | None,
     force: bool = False,
 ) -> dict[str, Any] | None:
-    """
-    Читает структуру подпапки записи на Google Drive формата:
-      <vod_folder>/
-        ├── video.mp4
-        ├── chat.jsonl
-        ├── meta.json
-        └── thumb.jpg
-    """
-    parsed_folder = parse_drive_folder_name(folder_name, folder_drive_id[:12])
-    if (
-        not force
-        and existing
-        and existing.get("drive_id")
-        and existing.get("size_label")
-        and (existing.get("meta_drive_id") or existing.get("thumb_drive_id"))
-    ):
-        return None
-
-    ok, sub_entries = _list_gdrive_folder(folder_drive_id)
-    if not ok or not sub_entries:
-        return None
-
-    files_by_lower: dict[str, dict[str, Any]] = {}
-    all_files: list[dict[str, Any]] = []
-    for item in sub_entries:
-        if item["kind"] != "file":
-            continue
-        all_files.append(item)
-        files_by_lower[item["name"].lower()] = item
-
-    meta_entry = files_by_lower.get("meta.json")
-    meta_obj: dict[str, Any] = {}
-    if meta_entry:
-        raw_meta = _download_gdrive_small_bytes(meta_entry["id"], max_bytes=256 * 1024)
-        if raw_meta:
-            try:
-                loaded = json.loads(raw_meta.decode("utf-8", errors="replace"))
-                if isinstance(loaded, dict):
-                    meta_obj = loaded
-            except Exception:
-                meta_obj = {}
-
-    preferred_video = str(meta_obj.get("video_file") or "video.mp4").strip().lower()
-    preferred_chat = str(meta_obj.get("chat_file") or "chat.jsonl").strip().lower()
-    preferred_thumb = str(meta_obj.get("thumb_file") or "thumb.jpg").strip().lower()
-    preferred_transcript = str(meta_obj.get("transcript_file") or "transcript.vtt").strip().lower()
-
-    video_entry = files_by_lower.get(preferred_video) or files_by_lower.get("video.mp4")
-    if not video_entry:
-        for f in all_files:
-            low = f["name"].lower()
-            if low.endswith((".mp4", ".mkv", ".webm", ".mov")) and not re.search(r"\.part\d+\.mp4$", low):
-                video_entry = f
-                break
-    if not video_entry:
-        return None
-
-    chat_entry = files_by_lower.get(preferred_chat) or files_by_lower.get("chat.jsonl")
-    if not chat_entry:
-        for f in all_files:
-            if f["name"].lower().endswith(".jsonl"):
-                chat_entry = f
-                break
-
-    thumb_entry = files_by_lower.get(preferred_thumb) or files_by_lower.get("thumb.jpg")
-    if not thumb_entry:
-        for f in all_files:
-            low = f["name"].lower()
-            if low.startswith("thumb.") and low.endswith((".jpg", ".jpeg", ".png", ".webp")):
-                thumb_entry = f
-                break
-        if not thumb_entry:
-            for f in all_files:
-                if f["name"].lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
-                    thumb_entry = f
-                    break
-
-    raw_title = str(meta_obj.get("title") or "").strip()
-    title = (raw_title or parsed_folder["fallback_title"] or "Запись стрима")[:260]
-    game = str(meta_obj.get("game") or "").strip()[:120]
-    note = str(meta_obj.get("note") or "").strip()[:180]
-    started_at = str(meta_obj.get("started_at") or meta_obj.get("record_started_at") or "").strip()[:64]
-    try:
-        duration_s = max(0, int(float(meta_obj.get("duration_s") or 0)))
-    except (TypeError, ValueError):
-        duration_s = 0
-
-    size_label = str(meta_obj.get("size_label") or "").strip()[:40]
-    if not size_label:
-        size_bytes = video_entry.get("size") or meta_obj.get("size_bytes") or 0
-        try:
-            size_bytes = int(size_bytes)
-        except (TypeError, ValueError):
-            size_bytes = 0
-        if size_bytes <= 0:
-            size_bytes = _probe_gdrive_file_size(video_entry["id"])
-        size_label = _format_size_bytes(size_bytes)
-
-    transcript_entry = (
-        files_by_lower.get(preferred_transcript)
-        or files_by_lower.get("transcript.vtt")
-        or files_by_lower.get("subtitles.vtt")
-    )
-    if not transcript_entry:
-        for f in all_files:
-            if f["name"].lower().endswith(".vtt"):
-                transcript_entry = f
-                break
-
-    return {
-        "id": parsed_folder["id"],
-        "drive_id": video_entry["id"],
-        "title": title,
-        "size_label": size_label,
-        "note": note,
-        "sort_key": parsed_folder["sort_key"],
-        "folder_drive_id": folder_drive_id,
-        "chat_drive_id": chat_entry["id"] if chat_entry else "",
-        "thumb_drive_id": thumb_entry["id"] if thumb_entry else "",
-        "meta_drive_id": meta_entry["id"] if meta_entry else "",
-        "transcript_drive_id": transcript_entry["id"] if transcript_entry else "",
-        "game": game,
-        "duration_s": duration_s,
-        "started_at": started_at,
-    }
+    return _gdrive_service.inspect_subfolder(folder_drive_id, folder_name, existing, force=force)
 
 
 def _sync_drive_vods_worker(folder_id: str, force: bool = False) -> None:
-    global _drive_sync_failures
-    if not re.fullmatch(r"[A-Za-z0-9_-]{10,80}", folder_id):
-        return
-    if not _drive_sync_worker_lock.acquire(blocking=False):
-        return
-    try:
-        ok, top_entries = _list_gdrive_folder(folder_id)
-        if not ok:
-            _drive_sync_failures += 1
-            if _drive_sync_failures >= 3:
-                _maybe_send_admin_tg_alert(
-                    "gdrive_sync",
-                    f"[krafen.me] Google Drive VOD sync не отвечает ({_drive_sync_failures} попытки подряд)",
-                    cooldown_s=7200.0,
-                )
-            return
-        _drive_sync_failures = 0
-
-        existing_rows = _vod_service.list_folder_indexed()
-
-        prepared_rows: list[dict[str, Any]] = []
-        seen_folder_ids: set[str] = set()
-        seen_flat_drive_ids: set[str] = set()
-
-        for entry in top_entries:
-            if entry["kind"] == "folder":
-                f_id = entry["id"]
-                seen_folder_ids.add(f_id)
-                sub_row = _inspect_drive_vod_subfolder(
-                    f_id,
-                    entry["name"],
-                    existing_rows.get(f_id),
-                    force=force,
-                )
-                if sub_row:
-                    prepared_rows.append(sub_row)
-            elif entry["kind"] == "file":
-                plain_title = entry["name"]
-                if not plain_title.lower().endswith((".mp4", ".mkv", ".webm", ".mov")):
-                    continue
-                seen_flat_drive_ids.add(entry["id"])
-                parsed = parse_drive_filename(plain_title, entry["id"][:12])
-                prepared_rows.append(
-                    {
-                        "id": parsed["id"],
-                        "drive_id": entry["id"],
-                        "title": parsed["title"],
-                        "size_label": _format_size_bytes(entry.get("size") or 0),
-                        "note": parsed["note"],
-                        "sort_key": parsed["sort_key"],
-                        "folder_drive_id": "",
-                        "chat_drive_id": "",
-                        "thumb_drive_id": "",
-                        "meta_drive_id": "",
-                        "transcript_drive_id": "",
-                        "game": "",
-                        "duration_s": 0,
-                        "started_at": "",
-                    }
-                )
-
-        if not top_entries and not GDRIVE_API_KEY:
-            return
-
-        delete_ids = (
-            [
-                str(old_row["id"])
-                for old_folder_id, old_row in existing_rows.items()
-                if old_folder_id not in seen_folder_ids
-            ]
-            if top_entries
-            else []
-        )
-        _vod_service.apply_sync_batch(prepared_rows, delete_ids=delete_ids)
-    except Exception:
-        pass
-    finally:
-        _drive_sync_worker_lock.release()
-
-
-_drive_poller_started = False
-
-
-def _start_drive_vods_poller() -> None:
-    global _drive_poller_started
-    if _drive_poller_started or not GDRIVE_FOLDER_ID:
-        return
-    _drive_poller_started = True
-
-    def _poller() -> None:
-        maybe_sync_drive_vods(force=False)
-        while True:
-            time.sleep(90)
-            maybe_sync_drive_vods(force=False)
-
-    threading.Thread(target=_poller, name="gdrive-vods-poller", daemon=True).start()
-
-
-def maybe_sync_drive_vods(force: bool = False) -> None:
-    global _drive_sync_ts
-    if not GDRIVE_FOLDER_ID:
-        return
-    now = time.time()
-    min_interval = 12.0 if force else 60.0
-    with _drive_sync_lock:
-        if now - _drive_sync_ts < min_interval:
-            return
-        _drive_sync_ts = now
-    if force:
-        _sync_drive_vods_worker(GDRIVE_FOLDER_ID, force=True)
-    else:
-        threading.Thread(target=_sync_drive_vods_worker, args=(GDRIVE_FOLDER_ID, False), daemon=True).start()
+    _gdrive_service.sync_folder(folder_id, force=force)
 
 
 _parse_vod_chapters = _vod_svc_mod.parse_vod_chapters
@@ -4250,9 +3750,6 @@ def vod_video(vod_id: str, filename: str, request: Request) -> Response:
     return StreamingResponse(iterator(), status_code=status_code, media_type=media_type, headers=headers)
 
 
-_gdrive_uuid_cache: dict[str, tuple[float, str]] = {}
-_gdrive_uuid_lock = threading.Lock()
-_gdrive_unreachable_until: float = 0.0
 _thumb_sem = threading.BoundedSemaphore(2)
 _get_thumb_lock = _vod_service.get_thumb_lock
 _atomic_write_bytes = _vod_svc_mod.atomic_write_jpeg
@@ -4308,56 +3805,12 @@ def _extract_ffmpeg_frame(input_target: str, dest: Path, seek_seconds: list[int]
     return False
 
 
-def _cache_gdrive_uuid(drive_id: str, found_uuid: str) -> None:
-    now = time.time()
-    with _gdrive_uuid_lock:
-        if len(_gdrive_uuid_cache) > 512:
-            expired = [k for k, v in _gdrive_uuid_cache.items() if v[0] <= now]
-            for k in expired:
-                _gdrive_uuid_cache.pop(k, None)
-            if len(_gdrive_uuid_cache) > 512:
-                _gdrive_uuid_cache.pop(next(iter(_gdrive_uuid_cache)))
-        _gdrive_uuid_cache[drive_id] = (now + 1200, found_uuid)
-
-
-def _resolve_gdrive_direct_url(drive_id: str) -> str | None:
-    global _gdrive_unreachable_until
-    if not _SAFE_GDRIVE_ID_RE.fullmatch(drive_id):
-        return None
-    now = time.time()
-    if now < _gdrive_unreachable_until:
-        return None
-    with _gdrive_uuid_lock:
-        entry = _gdrive_uuid_cache.get(drive_id)
-        if entry and entry[0] > now and _SAFE_GDRIVE_UUID_RE.fullmatch(entry[1]):
-            return f"https://drive.usercontent.google.com/download?id={drive_id}&export=download&confirm=t&uuid={entry[1]}"
-
-    base_url = "https://drive.usercontent.google.com/download"
-    params = {"id": drive_id, "export": "download", "confirm": "t"}
-    headers = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
-        "Range": "bytes=0-1023",
-    }
-    try:
-        with requests.get(base_url, params=params, headers=headers, stream=True, timeout=(3, 10)) as r:
-            ctype = (r.headers.get("content-type") or "").lower()
-            if "text/html" in ctype:
-                sample = _read_response_prefix(r)
-                found_uuid = _extract_safe_gdrive_uuid(sample)
-                if found_uuid:
-                    _cache_gdrive_uuid(drive_id, found_uuid)
-                    return f"{base_url}?id={drive_id}&export=download&confirm=t&uuid={found_uuid}"
-                return None
-            if r.status_code in (200, 206):
-                return f"{base_url}?id={drive_id}&export=download&confirm=t"
-    except (requests.RequestException, OSError):
-        _gdrive_unreachable_until = time.time() + 25
-    return None
+_cache_gdrive_uuid = _gdrive_client.cache_uuid
+_resolve_gdrive_direct_url = _gdrive_client.resolve_direct_url
 
 
 @app.get("/api/vods/{vod_id}/thumb")
 def vod_thumb(vod_id: str) -> Response:
-    global _gdrive_unreachable_until
     if not safe_name(vod_id):
         return j({"error": "not found"}, 404)
 
@@ -4398,13 +3851,13 @@ def vod_thumb(vod_id: str) -> Response:
     if cached_path.is_file() and cached_path.stat().st_size > 512:
         return FileResponse(cached_path, media_type="image/jpeg", headers=cache_headers)
 
-    if time.time() < _gdrive_unreachable_until:
+    if _gdrive_client.is_unreachable():
         return j({"error": "thumb_unavailable"}, 404)
 
     with _get_thumb_lock(vod_id):
         if cached_path.is_file() and cached_path.stat().st_size > 512:
             return FileResponse(cached_path, media_type="image/jpeg", headers=cache_headers)
-        if time.time() < _gdrive_unreachable_until:
+        if _gdrive_client.is_unreachable():
             return j({"error": "thumb_unavailable"}, 404)
 
         with _thumb_sem:
@@ -4422,7 +3875,7 @@ def vod_thumb(vod_id: str) -> Response:
                     return FileResponse(cached_path, media_type="image/jpeg", headers=cache_headers)
 
             # 3) Превью от Google Drive (для thumb.jpg или для video.mp4)
-            if time.time() >= _gdrive_unreachable_until:
+            if not _gdrive_client.is_unreachable():
                 ua = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"}
                 candidate_urls: list[str] = []
                 if thumb_drive_id:
@@ -4484,12 +3937,7 @@ def vod_stream(vod_id: str, request: Request) -> Response:
     if not drive_id or not _SAFE_GDRIVE_ID_RE.fullmatch(drive_id):
         return j({"error": "not found"}, 404)
 
-    now = time.time()
-    cached_uuid = ""
-    with _gdrive_uuid_lock:
-        entry = _gdrive_uuid_cache.get(drive_id)
-        if entry and entry[0] > now and _SAFE_GDRIVE_UUID_RE.fullmatch(entry[1]):
-            cached_uuid = entry[1]
+    cached_uuid = _gdrive_client.get_cached_uuid(drive_id)
 
     req_headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
@@ -4518,8 +3966,7 @@ def vod_stream(vod_id: str, request: Request) -> Response:
         ctype = (upstream.headers.get("content-type") or "").lower()
         if "text/html" in ctype:
             if cached_uuid:
-                with _gdrive_uuid_lock:
-                    _gdrive_uuid_cache.pop(drive_id, None)
+                _gdrive_client.clear_cached_uuid(drive_id)
             html_sample = _read_response_prefix(upstream)
             upstream.close()
             found_uuid = _extract_safe_gdrive_uuid(html_sample)

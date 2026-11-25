@@ -28,6 +28,7 @@ from krafen_app.security.url_safety import (
 )
 from krafen_app.services.analytics_service import AnalyticsService
 from krafen_app.services.collections_service import CollectionsService
+from krafen_app.services.gdrive_service import GDriveService
 from krafen_app.services.suggestions_service import SuggestionsService
 from krafen_app.services.vod_service import VodService
 
@@ -127,13 +128,11 @@ class AdminService:
         collections_service: CollectionsService,
         suggestions_service: SuggestionsService,
         vod_service: VodService,
+        gdrive_service: GDriveService,
         auth_repo: AuthTokensPort,
         kv_repo: KVStorePort,
         api_cache: ApiCache,
         rate_buckets_count_fn: Callable[[], int],
-        sync_drive_vods_fn: Callable[[str, bool], None],
-        drive_sync_ts_provider: Callable[[], float],
-        set_drive_sync_ts_fn: Callable[[float], None],
         recorder_alive_fn: Callable[[], bool],
         send_tg_message_fn: Callable[[str], tuple[bool, str]],
         now_fn: Callable[[], float] = time.time,
@@ -143,13 +142,11 @@ class AdminService:
         self._collections = collections_service
         self._suggestions = suggestions_service
         self._vods = vod_service
+        self._gdrive = gdrive_service
         self._auth = auth_repo
         self._kv = kv_repo
         self._api_cache = api_cache
         self._rate_buckets_count_fn = rate_buckets_count_fn
-        self._sync_drive_vods_fn = sync_drive_vods_fn
-        self._drive_sync_ts_provider = drive_sync_ts_provider
-        self._set_drive_sync_ts_fn = set_drive_sync_ts_fn
         self._recorder_alive_fn = recorder_alive_fn
         self._send_tg_message_fn = send_tg_message_fn
         self._now_fn = now_fn
@@ -320,7 +317,7 @@ class AdminService:
             "total_plays": tot_vod_plays,
             "total_downloads": tot_vod_dls,
             "total_bytes_streamed": tot_vod_bytes,
-            "last_sync_ts": int(self._drive_sync_ts_provider() or 0),
+            "last_sync_ts": int(self._gdrive.last_sync_ts or 0),
             "folder_id": settings.gdrive_folder_id,
             "folder_url": (
                 f"https://drive.google.com/drive/folders/{settings.gdrive_folder_id}"
@@ -582,8 +579,8 @@ class AdminService:
         folder_id = self._settings_provider().gdrive_folder_id
         if not folder_id:
             return 400, {"error": "gdrive_not_configured"}, 0
-        self._set_drive_sync_ts_fn(self._now_fn())
-        self._sync_drive_vods_fn(folder_id, True)
+        self._gdrive.set_last_sync_ts(self._now_fn())
+        self._gdrive.sync_folder(folder_id, force=True)
         vods = self._vods.list_vods(force_sync=False, include_hidden=True)
         return 200, {"ok": True, "count": len(vods)}, len(vods)
 
