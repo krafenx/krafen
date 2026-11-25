@@ -270,9 +270,9 @@ class CollectionsService:
         """Возвращает метаданные ревизий и времени обновления коллекций профиля."""
         return self._repo.get_meta_map(owner)
 
-    def get_wrapped_rows(self, owner: str = DEFAULT_PROFILE) -> dict[str, list[dict[str, Any]]]:
-        """Возвращает исходные строки коллекций и VOD для сервиса Wrapped."""
-        return self._repo.get_wrapped_rows(owner)
+    def get_wrapped_collection_rows(self, owner: str = DEFAULT_PROFILE) -> dict[str, list[dict[str, Any]]]:
+        """Возвращает исходные строки коллекций для сервиса Wrapped."""
+        return self._repo.get_wrapped_collection_rows(owner)
 
     def restore_backup(
         self,

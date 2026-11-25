@@ -103,23 +103,6 @@ CREATE TABLE IF NOT EXISTS wishlist_items (
     PRIMARY KEY (owner, id)
 );
 
-CREATE TABLE IF NOT EXISTS drive_vods (
-    id TEXT PRIMARY KEY,
-    drive_id TEXT NOT NULL UNIQUE,
-    title TEXT NOT NULL,
-    size_label TEXT NOT NULL DEFAULT '',
-    note TEXT NOT NULL DEFAULT '',
-    sort_key TEXT NOT NULL,
-    folder_drive_id TEXT NOT NULL DEFAULT '',
-    chat_drive_id TEXT NOT NULL DEFAULT '',
-    thumb_drive_id TEXT NOT NULL DEFAULT '',
-    meta_drive_id TEXT NOT NULL DEFAULT '',
-    transcript_drive_id TEXT NOT NULL DEFAULT '',
-    game TEXT NOT NULL DEFAULT '',
-    duration_s INTEGER NOT NULL DEFAULT 0,
-    started_at TEXT NOT NULL DEFAULT ''
-);
-
 CREATE TABLE IF NOT EXISTS suggestions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL,
@@ -155,17 +138,6 @@ COLLECTION_EXTRA_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 COLLECTION_TABLES = ("watchlist_items", "gamelist_items", "setup_items", "wishlist_items")
-
-DEFAULT_DRIVE_VODS = [
-    ("2026-09-03_17-56", "1_SRlYEQ9E0hF1dWmoS3segy5qSAV7rG3", "мама в 16 (я) ｜ !конкурс ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "7.21 ГБ", "", "2026-09-03_17-56"),
-    ("2026-09-02_12-15", "1td-vOnVhyvsT6VjzROhhdIV7asxvJImR", "ну допустим мяу ｜ !конкурс ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "12.32 ГБ", "", "2026-09-02_12-15"),
-    ("2026-08-31_13-44", "1u8ZrnJPIASjUEI5EeYS1v_X7C63YnDeJ", "ну допустим мяу ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "7.48 ГБ", "", "2026-08-31_13-44"),
-    ("2026-08-30_13-04", "1igadvmUfhI_XOjcmGsE_2rMaxYB7_4Be", "мяу ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "1.84 ГБ", "", "2026-08-30_13-04"),
-    ("2026-08-30_01-01", "1mLVCiVyC6yBVkX-E3YJafLY7EJhGeu-k", "мяу ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "3.65 ГБ", "", "2026-08-30_01-01"),
-    ("2026-08-27_17-23", "1KyokELlAV_-f703pnSjEtRpaKyWDH2mk", "щавелевый персик ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "7.5 ГБ", "", "2026-08-27_17-23"),
-    ("2026-08-25_14-52", "13maPLTBIWghOtGDDhdtG5iY9MUFdeXeE", "щавелевый персик ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "13.25 ГБ", "эта запись лагающая — не исправить", "2026-08-25_14-52"),
-    ("2026-08-23_11-50", "1QPUp9NYaHEdvS8P-cndGpks1LivR-YkP", "щавелевый персик ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "17.27 ГБ", "", "2026-08-23_11-50"),
-]
 
 
 class CollectionState(TypedDict):
@@ -557,9 +529,10 @@ class CollectionsRepository:
         *,
         data_dir: Path,
         seed_sql_path: Path,
-        gdrive_folder_id: str,
+        gdrive_folder_id: str = "",
         normalizers: dict[str, Callable[[Any], dict[str, Any] | None]],
     ) -> None:
+        del gdrive_folder_id
         now = int(time.time())
         with self._lock, self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
@@ -568,34 +541,11 @@ class CollectionsRepository:
                 ensure_columns(conn, table, columns)
             ensure_columns(conn, "suggestions", [("link", "TEXT NOT NULL DEFAULT ''")])
 
-            existing_vod_cols = {
-                row["name"] for row in conn.execute("PRAGMA table_info(drive_vods)").fetchall()
-            }
-            for col_name, col_ddl in (
-                ("folder_drive_id", "TEXT NOT NULL DEFAULT ''"),
-                ("chat_drive_id", "TEXT NOT NULL DEFAULT ''"),
-                ("thumb_drive_id", "TEXT NOT NULL DEFAULT ''"),
-                ("meta_drive_id", "TEXT NOT NULL DEFAULT ''"),
-                ("transcript_drive_id", "TEXT NOT NULL DEFAULT ''"),
-                ("game", "TEXT NOT NULL DEFAULT ''"),
-                ("duration_s", "INTEGER NOT NULL DEFAULT 0"),
-                ("started_at", "TEXT NOT NULL DEFAULT ''"),
-            ):
-                if col_name not in existing_vod_cols:
-                    conn.execute(f"ALTER TABLE drive_vods ADD COLUMN {col_name} {col_ddl}")
-
             meta_count = conn.execute("SELECT COUNT(*) AS cnt FROM collection_meta").fetchone()["cnt"]
             has_legacy_json = any((data_dir / spec["legacy_file"]).is_file() for spec in LIST_SPECS.values())
 
             if meta_count == 0 and not has_legacy_json and seed_sql_path.is_file():
                 conn.executescript(seed_sql_path.read_text(encoding="utf-8"))
-
-            drive_count = conn.execute("SELECT COUNT(*) AS cnt FROM drive_vods").fetchone()["cnt"]
-            if drive_count == 0 and gdrive_folder_id == "1e417_q9s6SjcZHyqMYzbVs8OHqfY5Ifk":
-                conn.executemany(
-                    "INSERT OR IGNORE INTO drive_vods (id, drive_id, title, size_label, note, sort_key) VALUES (?, ?, ?, ?, ?, ?)",
-                    DEFAULT_DRIVE_VODS,
-                )
 
             for name, spec in LIST_SPECS.items():
                 row = conn.execute(
@@ -656,8 +606,8 @@ class CollectionsRepository:
                 for r in rows
             }
 
-    def get_wrapped_rows(self, owner: str = DEFAULT_PROFILE) -> dict[str, list[dict[str, Any]]]:
-        """Считывает исходные строки watchlist, gamelist и drive_vods для расчёта Wrapped."""
+    def get_wrapped_collection_rows(self, owner: str = DEFAULT_PROFILE) -> dict[str, list[dict[str, Any]]]:
+        """Считывает исходные строки watchlist и gamelist для расчёта Wrapped."""
         with self._lock, self._connect() as conn:
             w_rows = conn.execute(
                 "SELECT title, title_ru, year, type, status, poster, rating, review, tags_json, favorite, added_at "
@@ -669,13 +619,9 @@ class CollectionsRepository:
                 "FROM gamelist_items WHERE owner = ?",
                 (owner,),
             ).fetchall()
-            vod_rows = conn.execute(
-                "SELECT id, title, game, duration_s, started_at FROM drive_vods"
-            ).fetchall()
             return {
                 "watchlist": [dict(r) for r in w_rows],
                 "gamelist": [dict(r) for r in g_rows],
-                "vods": [dict(r) for r in vod_rows],
             }
 
     def restore_collections_atomic(

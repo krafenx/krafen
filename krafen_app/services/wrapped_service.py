@@ -8,10 +8,42 @@ from datetime import datetime
 from typing import Any, Protocol
 
 
+class WrappedCollectionsProvider(Protocol):
+    """Узкий интерфейс источника строк коллекций (watchlist/gamelist) для Wrapped."""
+
+    def get_wrapped_collection_rows(self, owner: str) -> dict[str, list[dict[str, Any]]]: ...
+
+
+class WrappedVodProvider(Protocol):
+    """Узкий интерфейс источника записей VOD для Wrapped."""
+
+    def list_wrapped_rows(self) -> list[dict[str, Any]]: ...
+
+
 class WrappedSourceProvider(Protocol):
     """Узкий интерфейс источника коллекций и VOD для расчёта Wrapped без прямого SQL."""
 
     def get_wrapped_rows(self, owner: str) -> dict[str, list[dict[str, Any]]]: ...
+
+
+class CompositeWrappedSourceProvider:
+    """Агрегирует независимые источники коллекций и VOD в единый WrappedSourceProvider."""
+
+    def __init__(
+        self,
+        collections_provider: WrappedCollectionsProvider,
+        vod_provider: WrappedVodProvider,
+    ) -> None:
+        self._collections = collections_provider
+        self._vods = vod_provider
+
+    def get_wrapped_rows(self, owner: str) -> dict[str, list[dict[str, Any]]]:
+        col_rows = self._collections.get_wrapped_collection_rows(owner)
+        return {
+            "watchlist": list(col_rows.get("watchlist") or []),
+            "gamelist": list(col_rows.get("gamelist") or []),
+            "vods": list(self._vods.list_wrapped_rows()),
+        }
 
 
 class WrappedService:

@@ -27,9 +27,10 @@ from krafen_app.repositories.collections_repository import CollectionsRepository
 from krafen_app.repositories.db import db_lock
 from krafen_app.repositories.kv_repository import KVRepository
 from krafen_app.repositories.suggestions_repository import SuggestionsRepository
+from krafen_app.repositories.vod_repository import VodRepository
 from krafen_app.services.backup_service import BackupService, BackupValidationError
 from krafen_app.services.collections_service import NORMALIZERS, CollectionsService
-from krafen_app.services.wrapped_service import WrappedService
+from krafen_app.services.wrapped_service import CompositeWrappedSourceProvider, WrappedService
 
 
 class P1AdminSliceTests(unittest.TestCase):
@@ -41,6 +42,7 @@ class P1AdminSliceTests(unittest.TestCase):
             gdrive_folder_id="",
             normalizers=NORMALIZERS,
         )
+        VodRepository(db_path, lock=db_lock).init_schema_and_seed(gdrive_folder_id="")
         return repo
 
     def test_suggestions_repository_crud_and_data_preservation(self) -> None:
@@ -108,7 +110,8 @@ class P1AdminSliceTests(unittest.TestCase):
             db_path = data_dir / "krafen.db"
             col_repo = self._init_temp_krafen_db(db_path, data_dir)
             col_svc = CollectionsService(col_repo, list_specs=LIST_SPECS)
-            wrapped = WrappedService(col_svc)
+            vod_repo = VodRepository(db_path, lock=db_lock)
+            wrapped = WrappedService(CompositeWrappedSourceProvider(col_svc, vod_repo))
 
             empty_res = wrapped.get_wrapped_stats(owner="krafen", target_year="")
             self.assertEqual(empty_res["available_years"], ["all"])

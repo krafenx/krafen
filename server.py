@@ -56,6 +56,7 @@ from krafen_app.core.notifications import NotificationService
 from krafen_app.integrations.geoip import COUNTRY_LABELS as _COUNTRY_LABELS
 from krafen_app.integrations.geoip import GeoIPService
 from krafen_app.repositories import collections_repository as _col_repo_mod
+from krafen_app.repositories import vod_repository as _vod_repo_mod
 from krafen_app.repositories.analytics_repository import AnalyticsRepository
 from krafen_app.repositories.auth_repository import AuthRepository
 from krafen_app.repositories.collections_repository import CollectionsRepository
@@ -64,6 +65,7 @@ from krafen_app.repositories.db import db_lock as _db_lock
 from krafen_app.repositories.db import sqlite_connect
 from krafen_app.repositories.kv_repository import KVRepository
 from krafen_app.repositories.suggestions_repository import SuggestionsRepository
+from krafen_app.repositories.vod_repository import VodRepository
 from krafen_app.routes.admin import create_admin_router
 from krafen_app.routes.analytics import create_analytics_router, handle_http_telemetry
 from krafen_app.routes.collections import create_collections_router
@@ -84,7 +86,7 @@ from krafen_app.services.backup_service import BackupService
 from krafen_app.services.collections_service import CollectionsService
 from krafen_app.services.list_import_service import ListImportService
 from krafen_app.services.suggestions_service import SuggestionsService
-from krafen_app.services.wrapped_service import WrappedService
+from krafen_app.services.wrapped_service import CompositeWrappedSourceProvider, WrappedService
 
 try:
     from cryptography.hazmat.primitives import serialization as _crypto_ser
@@ -1204,6 +1206,7 @@ _igdb_token: dict[str, Any] = {}
 _auth_repo = AuthRepository(lambda: AUTH_DB_PATH, lock=_db_lock)
 _kv_repo = KVRepository(lambda: AUTH_DB_PATH, lock=_db_lock)
 _collections_repo = CollectionsRepository(lambda: DB_PATH, lock=_db_lock)
+_vod_repo = VodRepository(lambda: DB_PATH, lock=_db_lock)
 _collections_service = CollectionsService(
     _collections_repo,
     list_specs=LIST_SPECS,
@@ -1297,8 +1300,9 @@ _list_import_service = ListImportService(
     media_search=_ServerMediaSearchAdapter(),
     list_specs=LIST_SPECS,
 )
+_wrapped_source = CompositeWrappedSourceProvider(_collections_service, _vod_repo)
 _wrapped_service = WrappedService(
-    _collections_repo,
+    _wrapped_source,
     analytics_repository=_analytics_repo,
     analytics_service=_analytics_service,
 )
@@ -1338,7 +1342,7 @@ _admin_service = AdminService(
 
 # ----------------------------- SQLite хранилище (делегировано в krafen_app.repositories) -----------------------------
 
-SCHEMA_SQL = _col_repo_mod.SCHEMA_SQL
+SCHEMA_SQL = f"{_col_repo_mod.SCHEMA_SQL}\n{_vod_repo_mod.DRIVE_VODS_SCHEMA_SQL}"
 
 
 @contextlib.contextmanager
@@ -1559,7 +1563,7 @@ normalize_setup_item = _col_svc_mod.normalize_setup_item
 normalize_wishlist_item = _col_svc_mod.normalize_wishlist_item
 NORMALIZERS = _col_svc_mod.NORMALIZERS
 
-DEFAULT_DRIVE_VODS = _col_repo_mod.DEFAULT_DRIVE_VODS
+DEFAULT_DRIVE_VODS = _vod_repo_mod.DEFAULT_DRIVE_VODS
 _ensure_columns = _col_repo_mod.ensure_columns
 _COLLECTION_EXTRA_COLUMNS = _col_repo_mod.COLLECTION_EXTRA_COLUMNS
 _COLLECTION_TABLES = _col_repo_mod.COLLECTION_TABLES
@@ -1574,9 +1578,9 @@ def init_db() -> None:
     _collections_repo.init_schema_and_seed(
         data_dir=DATA_DIR,
         seed_sql_path=SEED_SQL_PATH,
-        gdrive_folder_id=GDRIVE_FOLDER_ID,
         normalizers=NORMALIZERS,
     )
+    _vod_repo.init_schema_and_seed(gdrive_folder_id=GDRIVE_FOLDER_ID)
 
 
 # ----------------------------- Телеметрия и статистика (делегировано в krafen_app) -----------------------------
@@ -3834,52 +3838,8 @@ def _download_gdrive_small_bytes(drive_id: str, max_bytes: int = 8 * 1024 * 1024
         session.close()
 
 
-def _upsert_drive_vod(conn: sqlite3.Connection, row_data: dict[str, Any]) -> None:
-    # Удаляем конфликтующие дубли с тем же drive_id под другим id, если такие были
-    conn.execute(
-        "DELETE FROM drive_vods WHERE drive_id = ? AND id != ?",
-        (row_data["drive_id"], row_data["id"]),
-    )
-    conn.execute(
-        """
-        INSERT INTO drive_vods (
-            id, drive_id, title, size_label, note, sort_key,
-            folder_drive_id, chat_drive_id, thumb_drive_id, meta_drive_id, transcript_drive_id,
-            game, duration_s, started_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-            drive_id = excluded.drive_id,
-            title = excluded.title,
-            size_label = CASE WHEN excluded.size_label != '' THEN excluded.size_label ELSE drive_vods.size_label END,
-            note = CASE WHEN drive_vods.note != '' AND excluded.note = '' THEN drive_vods.note ELSE excluded.note END,
-            sort_key = excluded.sort_key,
-            folder_drive_id = excluded.folder_drive_id,
-            chat_drive_id = excluded.chat_drive_id,
-            thumb_drive_id = excluded.thumb_drive_id,
-            meta_drive_id = excluded.meta_drive_id,
-            transcript_drive_id = excluded.transcript_drive_id,
-            game = excluded.game,
-            duration_s = CASE WHEN excluded.duration_s > 0 THEN excluded.duration_s ELSE drive_vods.duration_s END,
-            started_at = CASE WHEN excluded.started_at != '' THEN excluded.started_at ELSE drive_vods.started_at END
-        """,
-        (
-            row_data["id"],
-            row_data["drive_id"],
-            row_data["title"],
-            row_data.get("size_label", ""),
-            row_data.get("note", ""),
-            row_data["sort_key"],
-            row_data.get("folder_drive_id", ""),
-            row_data.get("chat_drive_id", ""),
-            row_data.get("thumb_drive_id", ""),
-            row_data.get("meta_drive_id", ""),
-            row_data.get("transcript_drive_id", ""),
-            row_data.get("game", ""),
-            int(row_data.get("duration_s") or 0),
-            row_data.get("started_at", ""),
-        ),
-    )
+def _upsert_drive_vod(row_data: dict[str, Any]) -> None:
+    _vod_repo.upsert(row_data)
 
 
 def _inspect_drive_vod_subfolder(
@@ -4034,11 +3994,7 @@ def _sync_drive_vods_worker(folder_id: str, force: bool = False) -> None:
             return
         _drive_sync_failures = 0
 
-        with _db_lock, db_connect() as conn:
-            existing_rows = {
-                str(r["folder_drive_id"]): dict(r)
-                for r in conn.execute("SELECT * FROM drive_vods WHERE folder_drive_id != ''").fetchall()
-            }
+        existing_rows = _vod_repo.list_folder_indexed()
 
         prepared_rows: list[dict[str, Any]] = []
         seen_folder_ids: set[str] = set()
@@ -4084,20 +4040,16 @@ def _sync_drive_vods_worker(folder_id: str, force: bool = False) -> None:
         if not top_entries and not GDRIVE_API_KEY:
             return
 
-        with _db_lock, db_connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                for row_data in prepared_rows:
-                    _upsert_drive_vod(conn, row_data)
-                if top_entries:
-                    # Удаляем записи подпапок, которые были удалены из Google Drive
-                    for old_folder_id, old_row in existing_rows.items():
-                        if old_folder_id not in seen_folder_ids:
-                            conn.execute("DELETE FROM drive_vods WHERE id = ?", (old_row["id"],))
-                conn.execute("COMMIT")
-            except Exception:
-                with contextlib.suppress(sqlite3.Error):
-                    conn.execute("ROLLBACK")
+        delete_ids = (
+            [
+                str(old_row["id"])
+                for old_folder_id, old_row in existing_rows.items()
+                if old_folder_id not in seen_folder_ids
+            ]
+            if top_entries
+            else []
+        )
+        _vod_repo.apply_sync_batch(prepared_rows, delete_ids=delete_ids)
     except Exception:
         pass
     finally:
@@ -4195,52 +4147,50 @@ def list_vods(force_sync: bool = False, *, include_hidden: bool = False) -> list
                 "sort_key": folder.name,
             }
 
-    with _db_lock, db_connect() as conn:
-        rows = conn.execute("SELECT * FROM drive_vods ORDER BY sort_key DESC").fetchall()
-        for r in rows:
-            vid = r["id"]
-            if vid in vods_by_id:
-                continue
-            q_vid = quote(vid, safe="")
-            drive_id = r["drive_id"]
-            thumb_drive_id = r["thumb_drive_id"] or ""
-            chat_drive_id = r["chat_drive_id"] or ""
-            folder_drive_id = r["folder_drive_id"] or ""
+    for r in _vod_repo.list_all():
+        vid = r["id"]
+        if vid in vods_by_id:
+            continue
+        q_vid = quote(vid, safe="")
+        drive_id = r["drive_id"]
+        thumb_drive_id = r["thumb_drive_id"] or ""
+        chat_drive_id = r["chat_drive_id"] or ""
+        folder_drive_id = r["folder_drive_id"] or ""
 
-            raw_fallbacks: list[str] = []
-            if thumb_drive_id:
-                raw_fallbacks.append(f"https://drive.google.com/thumbnail?id={thumb_drive_id}&sz=w960")
-                raw_fallbacks.append(f"https://lh3.googleusercontent.com/d/{thumb_drive_id}=w960")
-            raw_fallbacks.append(f"https://drive.google.com/thumbnail?id={drive_id}&sz=w960")
-            raw_fallbacks.append(f"https://lh3.googleusercontent.com/d/{drive_id}=w960")
-            fallbacks = [f"/api/img?u={quote(u, safe='')}" for u in raw_fallbacks]
+        raw_fallbacks: list[str] = []
+        if thumb_drive_id:
+            raw_fallbacks.append(f"https://drive.google.com/thumbnail?id={thumb_drive_id}&sz=w960")
+            raw_fallbacks.append(f"https://lh3.googleusercontent.com/d/{thumb_drive_id}=w960")
+        raw_fallbacks.append(f"https://drive.google.com/thumbnail?id={drive_id}&sz=w960")
+        raw_fallbacks.append(f"https://lh3.googleusercontent.com/d/{drive_id}=w960")
+        fallbacks = [f"/api/img?u={quote(u, safe='')}" for u in raw_fallbacks]
 
-            vods_by_id[vid] = {
-                "id": vid,
-                "source": "gdrive",
-                "drive_id": drive_id,
-                "folder_drive_id": folder_drive_id,
-                "title": r["title"],
-                "game": r["game"] or "",
-                "duration_s": int(r["duration_s"] or 0),
-                "started_at": r["started_at"] or "",
-                "size_label": r["size_label"] or "",
-                "note": r["note"] or "",
-                "stream_url": f"/api/vods/{q_vid}/stream",
-                "download_url": f"/api/vods/{q_vid}/stream?download=1",
-                "embed_url": f"https://drive.google.com/file/d/{drive_id}/preview",
-                "view_url": (
-                    f"https://drive.google.com/drive/folders/{folder_drive_id}"
-                    if folder_drive_id
-                    else f"https://drive.google.com/file/d/{drive_id}/view"
-                ),
-                "thumb_url": f"/api/vods/{q_vid}/thumb",
-                "thumb_fallbacks": fallbacks,
-                "has_chat": bool(chat_drive_id),
-                "has_transcript": bool((r["transcript_drive_id"] or "").strip()) if "transcript_drive_id" in r.keys() else False,
-                "has_video": True,
-                "sort_key": r["sort_key"],
-            }
+        vods_by_id[vid] = {
+            "id": vid,
+            "source": "gdrive",
+            "drive_id": drive_id,
+            "folder_drive_id": folder_drive_id,
+            "title": r["title"],
+            "game": r["game"] or "",
+            "duration_s": int(r["duration_s"] or 0),
+            "started_at": r["started_at"] or "",
+            "size_label": r["size_label"] or "",
+            "note": r["note"] or "",
+            "stream_url": f"/api/vods/{q_vid}/stream",
+            "download_url": f"/api/vods/{q_vid}/stream?download=1",
+            "embed_url": f"https://drive.google.com/file/d/{drive_id}/preview",
+            "view_url": (
+                f"https://drive.google.com/drive/folders/{folder_drive_id}"
+                if folder_drive_id
+                else f"https://drive.google.com/file/d/{drive_id}/view"
+            ),
+            "thumb_url": f"/api/vods/{q_vid}/thumb",
+            "thumb_fallbacks": fallbacks,
+            "has_chat": bool(chat_drive_id),
+            "has_transcript": bool((r.get("transcript_drive_id") or "").strip()),
+            "has_video": True,
+            "sort_key": r["sort_key"],
+        }
 
     overrides = read_vod_overrides()
     final_vods: list[dict[str, Any]] = []
@@ -4280,9 +4230,7 @@ def find_vod(vod_id: str) -> Path | None:
 def _get_drive_vod_row(vod_id: str) -> dict[str, Any] | None:
     if not safe_name(vod_id):
         return None
-    with _db_lock, db_connect() as conn:
-        row = conn.execute("SELECT * FROM drive_vods WHERE id = ?", (vod_id,)).fetchone()
-        return dict(row) if row else None
+    return _vod_repo.get_by_id(vod_id)
 
 
 @app.get("/api/vods")
@@ -4737,9 +4685,7 @@ async def cache_client_vod_thumb(vod_id: str, request: Request) -> JSONResponse:
 def _resolve_drive_id(vod_id: str) -> str | None:
     if not safe_name(vod_id):
         return None
-    with _db_lock, db_connect() as conn:
-        row = conn.execute("SELECT drive_id FROM drive_vods WHERE id = ?", (vod_id,)).fetchone()
-        return str(row["drive_id"]) if row and row["drive_id"] else None
+    return _vod_repo.get_drive_id(vod_id)
 
 
 @app.api_route("/api/vods/{vod_id}/stream", methods=["GET", "HEAD"])
