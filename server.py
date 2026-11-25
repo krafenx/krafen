@@ -59,13 +59,19 @@ from fastapi.responses import (
 
 import krafen_app.config as config
 from krafen_app.core.notifications import NotificationService
+from krafen_app.integrations import geoip as _geoip_mod
+from krafen_app.integrations.geoip import COUNTRY_LABELS as _COUNTRY_LABELS
+from krafen_app.integrations.geoip import GeoIPService
+from krafen_app.repositories import analytics_repository as _analytics_repo_mod
 from krafen_app.repositories import collections_repository as _col_repo_mod
+from krafen_app.repositories.analytics_repository import ANALYTICS_SCHEMA_SQL, AnalyticsRepository
 from krafen_app.repositories.auth_repository import AuthRepository
 from krafen_app.repositories.collections_repository import CollectionsRepository
 from krafen_app.repositories.db import analytics_db_lock as _analytics_db_lock
 from krafen_app.repositories.db import db_lock as _db_lock
 from krafen_app.repositories.db import sqlite_connect
 from krafen_app.repositories.kv_repository import KVRepository
+from krafen_app.routes.analytics import create_analytics_router, handle_http_telemetry
 from krafen_app.routes.collections import create_collections_router
 from krafen_app.security import csrf as _csrf_mod
 from krafen_app.security import sessions as _sessions_mod
@@ -74,7 +80,11 @@ from krafen_app.security.csrf import SecurityContext, security_headers
 from krafen_app.security.rate_limit import RateLimiter
 from krafen_app.security.sessions import SessionManager, b64url, b64url_decode, constant_time_equal
 from krafen_app.security.url_safety import clean_url, text
+from krafen_app.services import analytics_service as _analytics_svc_mod
 from krafen_app.services import collections_service as _col_svc_mod
+from krafen_app.services.analytics_service import AnalyticsService, VodTrafficRecorder
+from krafen_app.services.analytics_service import BOT_UA_RE as _BOT_UA_RE
+from krafen_app.services.analytics_service import TRACKED_PAGES as _TRACKED_PAGES
 from krafen_app.services.collections_service import CollectionsService
 
 try:
@@ -257,6 +267,7 @@ def reload_runtime_settings() -> config.Settings:
         SECRET_KEY = ""
         _storage_initialized = False
         _session_mgr.reset_revoked_cache()
+        _geoip_service.clear_cache()
     return new_settings
 
 
@@ -1222,6 +1233,35 @@ _notifications = NotificationService(
 _alert_lock = _notifications.lock
 _alert_cooldowns = _notifications.cooldowns
 _http_5xx_timestamps = _notifications.http_5xx_timestamps
+_analytics_repo = AnalyticsRepository(lambda: ANALYTICS_DB_PATH, lock=_analytics_db_lock)
+_geoip_service = GeoIPService(
+    ipinfo_db_path_provider=lambda: IPINFO_DB_PATH,
+    ipinfo_token_provider=lambda: IPINFO_TOKEN,
+)
+_analytics_service = AnalyticsService(
+    _analytics_repo,
+    geoip=_geoip_service,
+    secret_key_provider=lambda: get_secret_key(),
+    client_ip_fn=lambda req: client_ip(req),
+    is_trusted_proxy_fn=lambda req: _is_trusted_proxy_peer(req),
+    effective_host_fn=lambda req: _effective_request_host(req),
+    public_origin_provider=lambda: PUBLIC_ORIGIN,
+    safe_name_fn=lambda v: safe_name(v),
+    on_5xx_fn=lambda code, path: _notifications.record_5xx(code, path),
+    country_labels=_COUNTRY_LABELS,
+)
+_vod_traffic_recorder: VodTrafficRecorder = _analytics_service.record_vod_stream_bytes
+_analytics_buf_lock = _analytics_service.buf_lock
+_buf_daily = _analytics_service.buf_daily
+_buf_hourly = _analytics_service.buf_hourly
+_buf_visitors = _analytics_service.buf_visitors
+_buf_hourly_visitors = _analytics_service.buf_hourly_visitors
+_buf_pages = _analytics_service.buf_pages
+_buf_referrers = _analytics_service.buf_referrers
+_buf_devices = _analytics_service.buf_devices
+_buf_vods = _analytics_service.buf_vods
+_active_visitors = _analytics_service.active_visitors
+_recent_vod_events = _analytics_service.recent_vod_events
 
 
 # ----------------------------- SQLite хранилище (делегировано в krafen_app.repositories) -----------------------------
@@ -1477,158 +1517,13 @@ def init_db() -> None:
     )
 
 
-# ----------------------------- Телеметрия и статистика (analytics.db) -----------------------------
+# ----------------------------- Телеметрия и статистика (делегировано в krafen_app) -----------------------------
 
-ANALYTICS_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS daily_traffic (
-    day TEXT PRIMARY KEY,
-    views INTEGER NOT NULL DEFAULT 0,
-    api_hits INTEGER NOT NULL DEFAULT 0,
-    bot_hits INTEGER NOT NULL DEFAULT 0,
-    vod_plays INTEGER NOT NULL DEFAULT 0,
-    vod_downloads INTEGER NOT NULL DEFAULT 0,
-    bytes_sent INTEGER NOT NULL DEFAULT 0,
-    status_2xx INTEGER NOT NULL DEFAULT 0,
-    status_3xx INTEGER NOT NULL DEFAULT 0,
-    status_4xx INTEGER NOT NULL DEFAULT 0,
-    status_5xx INTEGER NOT NULL DEFAULT 0,
-    blocked_hits INTEGER NOT NULL DEFAULT 0,
-    latency_sum_ms REAL NOT NULL DEFAULT 0,
-    req_count INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS hourly_traffic (
-    hour_bucket INTEGER PRIMARY KEY,
-    views INTEGER NOT NULL DEFAULT 0,
-    api_hits INTEGER NOT NULL DEFAULT 0,
-    vod_plays INTEGER NOT NULL DEFAULT 0,
-    bytes_sent INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS daily_visitors (
-    day TEXT NOT NULL,
-    vhash TEXT NOT NULL,
-    first_ts INTEGER NOT NULL,
-    last_ts INTEGER NOT NULL,
-    hits INTEGER NOT NULL DEFAULT 1,
-    PRIMARY KEY (day, vhash)
-);
-
-CREATE TABLE IF NOT EXISTS hourly_visitors (
-    hour_bucket INTEGER NOT NULL,
-    vhash TEXT NOT NULL,
-    PRIMARY KEY (hour_bucket, vhash)
-);
-
-CREATE TABLE IF NOT EXISTS page_stats (
-    day TEXT NOT NULL,
-    page TEXT NOT NULL,
-    views INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (day, page)
-);
-
-CREATE TABLE IF NOT EXISTS referrer_stats (
-    day TEXT NOT NULL,
-    source TEXT NOT NULL,
-    views INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (day, source)
-);
-
-CREATE TABLE IF NOT EXISTS device_stats (
-    day TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    name TEXT NOT NULL,
-    views INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (day, kind, name)
-);
-
-CREATE TABLE IF NOT EXISTS vod_analytics (
-    vod_id TEXT PRIMARY KEY,
-    plays INTEGER NOT NULL DEFAULT 0,
-    downloads INTEGER NOT NULL DEFAULT 0,
-    chat_loads INTEGER NOT NULL DEFAULT 0,
-    bytes_streamed INTEGER NOT NULL DEFAULT 0,
-    last_played_at INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS admin_audit_log (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts INTEGER NOT NULL,
-    action TEXT NOT NULL,
-    status TEXT NOT NULL,
-    ip TEXT NOT NULL,
-    detail TEXT NOT NULL DEFAULT ''
-);
-"""
-
-_analytics_buf_lock = threading.Lock()
-_analytics_flusher_started = False
-_analytics_last_prune_ts = 0.0
-
-# Страницы, которые не должны попадать в поиск: панель, служебные разделы.
-# Отдаются с X-Robots-Tag: noindex; сканирование /tasks разрешено в robots.txt,
-# чтобы поисковые роботы могли увидеть этот заголовок.
 _NOINDEX_PAGES = {"admin.html", "tasks.html", "404.html"}
-
-_TRACKED_PAGES: dict[str, tuple[str, str]] = {
-    "/": ("/", "Главная"),
-    "/index.html": ("/", "Главная"),
-    "/watchlist": ("/watchlist", "Watchlist"),
-    "/watchlist.html": ("/watchlist", "Watchlist"),
-    "/gamelist": ("/gamelist", "Gamelist"),
-    "/gamelist.html": ("/gamelist", "Gamelist"),
-    "/setup": ("/setup", "Setup"),
-    "/setup.html": ("/setup", "Setup"),
-    "/wishlist": ("/wishlist", "Wishlist"),
-    "/wishlist.html": ("/wishlist", "Wishlist"),
-    "/wrapped": ("/wrapped", "Wrapped"),
-    "/wrapped.html": ("/wrapped", "Wrapped"),
-    "/tasks": ("/tasks", "Tasks"),
-    "/tasks.html": ("/tasks", "Tasks"),
-    "/danonsha": ("/danonsha", "danonsha"),
-    "/danonsha.html": ("/danonsha", "danonsha"),
-}
-
-_BOT_UA_RE = re.compile(
-    r"(bot|spider|crawl|slurp|mediapartners|curl/|wget/|python-requests|httpx|aiohttp|"
-    r"headlesschrome|lighthouse|uptimerobot|pingdom|statuscake|go-http-client|facebookexternalhit|"
-    r"discordbot|telegrambot|twitterbot|whatsapp|yandexbot|googlebot|bingbot|applebot|semrush|ahrefs)",
-    flags=re.IGNORECASE,
-)
-
-_COUNTRY_LABELS = {
-    "RU": "Россия",
-    "BY": "Беларусь",
-    "KZ": "Казахстан",
-    "UA": "Украина",
-    "DE": "Германия",
-    "NL": "Нидерланды",
-    "FI": "Финляндия",
-    "US": "США",
-    "GB": "Великобритания",
-    "PL": "Польша",
-    "FR": "Франция",
-    "TR": "Турция",
-    "AM": "Армения",
-    "GE": "Грузия",
-    "UZ": "Узбекистан",
-    "EE": "Эстония",
-    "LV": "Латвия",
-    "LT": "Литва",
-    "SE": "Швеция",
-}
-
-# In-memory агрегационные буферы до сброса в SQLite
-_buf_daily: dict[str, list[float]] = {}
-_buf_hourly: dict[int, list[int]] = {}
-_buf_visitors: dict[tuple[str, str], list[int]] = {}
-_buf_hourly_visitors: set[tuple[int, str]] = set()
-_buf_pages: dict[tuple[str, str], int] = {}
-_buf_referrers: dict[tuple[str, str], int] = {}
-_buf_devices: dict[tuple[str, str, str], int] = {}
-_buf_vods: dict[str, list[int]] = {}
-_active_visitors: dict[str, tuple[float, str]] = {}
-_recent_vod_events: dict[tuple[str, str, str], float] = {}
+_fmt_short_day_ru = _analytics_svc_mod.fmt_short_day_ru
+IPINFO_URL_TEMPLATE = config.IPINFO_URL_TEMPLATE
+IPINFO_MAX_AGE_SEC = config.IPINFO_MAX_AGE_SEC
+IPINFO_CHECK_SEC = config.IPINFO_CHECK_SEC
 
 
 @contextlib.contextmanager
@@ -1638,8 +1533,7 @@ def analytics_db_connect():
 
 
 def init_analytics_db() -> None:
-    with _analytics_db_lock, analytics_db_connect() as conn:
-        conn.executescript(ANALYTICS_SCHEMA_SQL)
+    _analytics_service.init_storage()
 
 
 def read_vod_overrides() -> dict[str, dict[str, Any]]:
@@ -1651,354 +1545,74 @@ def write_vod_overrides(overrides: dict[str, dict[str, Any]]) -> None:
 
 
 def _visitor_daily_hash(day: str, ip: str, ua: str) -> str:
-    salt = get_secret_key().encode("utf-8")
-    msg = f"{day}|{ip}|{ua[:160]}".encode("utf-8", errors="replace")
-    return hmac.new(salt, msg, hashlib.sha256).hexdigest()[:20]
+    return _analytics_svc_mod.visitor_daily_hash(day, ip, ua, get_secret_key())
 
 
 def _classify_user_agent(ua: str) -> tuple[str, str, str]:
-    u = ua.lower()
-    if any(k in u for k in ("ipad", "tablet", "playbook", "silk")):
-        device = "Планшет"
-    elif any(k in u for k in ("mobi", "iphone", "ipod", "android")):
-        device = "Смартфон"
-    else:
-        device = "ПК"
-
-    if "telegram" in u:
-        browser = "Telegram"
-    elif "yabrowser" in u or "yandex" in u:
-        browser = "Яндекс"
-    elif "edg/" in u or "edga/" in u or "edgios/" in u:
-        browser = "Edge"
-    elif "opr/" in u or "opera" in u:
-        browser = "Opera"
-    elif "firefox/" in u or "fxios/" in u:
-        browser = "Firefox"
-    elif "chrome/" in u or "crios/" in u:
-        browser = "Chrome"
-    elif "safari/" in u:
-        browser = "Safari"
-    else:
-        browser = "Другой"
-
-    if "windows" in u:
-        os_name = "Windows"
-    elif "android" in u:
-        os_name = "Android"
-    elif "iphone" in u or "ipad" in u or "cpu os" in u:
-        os_name = "iOS"
-    elif "mac os x" in u or "macintosh" in u:
-        os_name = "macOS"
-    elif "linux" in u:
-        os_name = "Linux"
-    else:
-        os_name = "Другая"
-    return device, browser, os_name
+    return _analytics_svc_mod.classify_user_agent(ua)
 
 
 def _classify_referrer(ref: str, self_host: str) -> str:
-    raw = (ref or "").strip()
-    if not raw:
-        return "Прямой заход"
-    try:
-        parsed = urlsplit(raw)
-        host = (parsed.hostname or "").lower().rstrip(".")
-    except Exception:
-        return "Прямой заход"
-    if not host:
-        return "Прямой заход"
-    clean_self = (self_host or "").split(":", 1)[0].lower()
-    if host == clean_self or (PUBLIC_ORIGIN and host == (urlsplit(PUBLIC_ORIGIN).hostname or "").lower()):
-        return ""
-    if host.startswith("www."):
-        host = host[4:]
-    if host in ("t.me", "telegram.me", "telegram.org") or host.endswith(".t.me"):
-        return "Telegram"
-    if "twitch.tv" in host:
-        return "Twitch"
-    if "discord.com" in host or "discord.gg" in host:
-        return "Discord"
-    if "youtube.com" in host or host == "youtu.be":
-        return "YouTube"
-    if "yandex." in host or host == "ya.ru":
-        return "Яндекс"
-    if "google." in host:
-        return "Google"
-    if host in ("vk.com", "vk.ru"):
-        return "VK"
-    if "github.com" in host:
-        return "GitHub"
-    if "boosty.to" in host:
-        return "Boosty"
-    return host[:60]
-
-
-# --- География посетителей без Cloudflare ----------------------------------
-# Основной источник: IPinfo Lite (MMDB, обновляется ежедневно), нужен IPINFO_TOKEN.
-# Резерв (и работа без токена): встроенная база geoip2fast.
-# Лицензия IPinfo Lite: CC BY-SA 4.0, см. README.
-try:  # необязательная зависимость: без неё используется только резерв
-    import maxminddb as _maxminddb
-except ImportError:  # pragma: no cover
-    _maxminddb = None
-try:  # необязательная зависимость: без неё страна определяется только через Cloudflare
-    from geoip2fast import GeoIP2Fast as _GeoIP2Fast
-except ImportError:  # pragma: no cover
-    _GeoIP2Fast = None
-
-IPINFO_URL_TEMPLATE = config.IPINFO_URL_TEMPLATE
-IPINFO_MAX_AGE_SEC = config.IPINFO_MAX_AGE_SEC
-IPINFO_CHECK_SEC = config.IPINFO_CHECK_SEC
-_ipinfo_reader: Any = None
-_ipinfo_reader_mtime = 0.0
-_ipinfo_lock = threading.Lock()
-_ipinfo_updater_started = False
-_geoip_db: Any = None
-_geoip_lock = threading.Lock()
-
-
-_geo_stats_lock = threading.Lock()
-_geo_source_counts: dict[str, int] = {}
-_ipinfo_last: dict[str, Any] = {"attempt_ts": 0.0, "ok": None, "error": ""}
-# Счётчики для диагностики: откуда пришёл адрес посетителя (без самих адресов)
-_geo_conn_counts: dict[str, int] = {
-    "total": 0, "trusted_peer": 0, "public_untrusted_peer": 0, "private_untrusted_peer": 0,
-    "hdr_x_real_ip": 0, "hdr_x_forwarded_for": 0, "hdr_cf_connecting_ip": 0, "hdr_cf_ipcountry": 0,
-}
+    return _analytics_svc_mod.classify_referrer(ref, self_host, PUBLIC_ORIGIN)
 
 
 def _geo_mask(message: str) -> str:
-    if IPINFO_TOKEN:
-        message = message.replace(IPINFO_TOKEN, "***")
-    return message
+    return _geoip_service.mask_message(message)
 
 
 def _geo_log(message: str) -> None:
-    print(f"[geo] {_geo_mask(message)}", flush=True)
-
-
-def _geo_count(source: str) -> None:
-    with _geo_stats_lock:
-        _geo_source_counts[source] = _geo_source_counts.get(source, 0) + 1
+    _geoip_service.log(message)
 
 
 def _geo_note_connection(request: Request) -> None:
-    trusted = _is_trusted_proxy_peer(request)
     peer = request.client.host if request.client else ""
-    try:
-        peer_public = not ipaddress.ip_address(peer).is_private and not ipaddress.ip_address(peer).is_loopback
-    except ValueError:
-        peer_public = False
-    with _geo_stats_lock:
-        c = _geo_conn_counts
-        c["total"] += 1
-        if trusted:
-            c["trusted_peer"] += 1
-        elif peer_public:
-            c["public_untrusted_peer"] += 1
-        else:
-            c["private_untrusted_peer"] += 1
-        for key, header in (
-            ("hdr_x_real_ip", "x-real-ip"),
-            ("hdr_x_forwarded_for", "x-forwarded-for"),
-            ("hdr_cf_connecting_ip", "cf-connecting-ip"),
-            ("hdr_cf_ipcountry", "cf-ipcountry"),
-        ):
-            if request.headers.get(header):
-                c[key] += 1
+    _geoip_service.note_connection(
+        trusted_proxy=_is_trusted_proxy_peer(request),
+        peer_host=peer,
+        headers=request.headers,
+    )
 
 
 def geo_status() -> dict[str, Any]:
-    """Состояние географии для админки. Токен не возвращается, только его наличие."""
-    try:
-        st = IPINFO_DB_PATH.stat()
-        db_exists, db_bytes, db_mtime = True, st.st_size, int(st.st_mtime)
-    except OSError:
-        db_exists, db_bytes, db_mtime = False, 0, 0
-    with _geo_stats_lock:
-        counts = dict(_geo_source_counts)
-        conn = dict(_geo_conn_counts)
-    return {
-        "maxminddb_installed": _maxminddb is not None,
-        "geoip2fast_installed": _GeoIP2Fast is not None,
-        "ipinfo_token_set": bool(IPINFO_TOKEN),
-        "ipinfo_db_exists": db_exists,
-        "ipinfo_db_bytes": db_bytes,
-        "ipinfo_db_updated_ts": db_mtime,
-        "ipinfo_last_attempt_ts": int(_ipinfo_last["attempt_ts"] or 0),
-        "ipinfo_last_ok": _ipinfo_last["ok"],
-        "ipinfo_last_error": _ipinfo_last["error"],
-        "sources": counts,
-        "connections": conn,
-    }
+    return _geoip_service.status()
 
 
 def _geo_startup_warnings() -> None:
-    if _maxminddb is None:
-        _geo_log("не установлен maxminddb: выполните pip install -r requirements.txt")
-    if _GeoIP2Fast is None:
-        _geo_log("не установлен geoip2fast: выполните pip install -r requirements.txt")
-    if not IPINFO_TOKEN:
-        _geo_log("IPINFO_TOKEN не задан: база IPinfo Lite не загружается, используется резерв")
+    _geoip_service.startup_warnings()
 
 
 def _ipinfo_get_reader() -> Any:
-    global _ipinfo_reader, _ipinfo_reader_mtime
-    if _maxminddb is None:
-        return None
-    try:
-        mtime = IPINFO_DB_PATH.stat().st_mtime
-    except OSError:
-        return None
-    if _ipinfo_reader is not None and mtime == _ipinfo_reader_mtime:
-        return _ipinfo_reader
-    with _ipinfo_lock:
-        if _ipinfo_reader is not None and mtime == _ipinfo_reader_mtime:
-            return _ipinfo_reader
-        old_reader = _ipinfo_reader
-        try:
-            new_reader = _maxminddb.open_database(str(IPINFO_DB_PATH))
-            _ipinfo_reader = new_reader
-            _ipinfo_reader_mtime = mtime
-            if old_reader is not None:
-                with contextlib.suppress(Exception):
-                    old_reader.close()
-        except Exception as exc:
-            _geo_log(f"не удалось открыть {IPINFO_DB_PATH.name}: {type(exc).__name__}")
-    return _ipinfo_reader
-
-
-def _ipinfo_fail(message: str) -> None:
-    _ipinfo_last["ok"] = False
-    _ipinfo_last["error"] = _geo_mask(message)[:200]
-    _geo_log(f"IPinfo Lite: ошибка загрузки ({_geo_mask(message)})")
+    return _geoip_service.get_reader()
 
 
 def _ipinfo_download_once() -> bool:
-    """Скачивает ipinfo_lite.mmdb по токену (302 → CDN) и атомарно заменяет файл."""
-    if not IPINFO_TOKEN or _maxminddb is None:
-        return False
-    tmp = IPINFO_DB_PATH.with_name(IPINFO_DB_PATH.name + ".part")
-    url = IPINFO_URL_TEMPLATE.format(token=quote(IPINFO_TOKEN, safe=""))
-    _ipinfo_last["attempt_ts"] = time.time()
-    try:
-        # requests следует за редиректом и не передаёт токен на CDN
-        with requests.get(url, stream=True, timeout=(10, 180), headers={"User-Agent": "krafen-geo/1.0"}) as resp:
-            if resp.status_code != 200:
-                _ipinfo_fail(f"HTTP {resp.status_code} (проверьте IPINFO_TOKEN)")
-                return False
-            with open(tmp, "wb") as fh:
-                for chunk in resp.iter_content(chunk_size=1 << 16):
-                    if chunk:
-                        fh.write(chunk)
-        check = _maxminddb.open_database(str(tmp))
-        try:
-            if not check.get("8.8.8.8"):
-                raise ValueError("база пустая или повреждена")
-        finally:
-            check.close()
-        os.replace(tmp, IPINFO_DB_PATH)
-        _ipinfo_last["ok"] = True
-        _ipinfo_last["error"] = ""
-        _geo_log("IPinfo Lite: база обновлена")
-        return True
-    except Exception as exc:
-        _ipinfo_fail(f"{type(exc).__name__}: {str(exc)[:160]}")
-        with contextlib.suppress(OSError):
-            tmp.unlink()
-        return False
+    return _geoip_service.download_once()
 
 
 def _ipinfo_needs_update() -> bool:
-    try:
-        return time.time() - IPINFO_DB_PATH.stat().st_mtime >= IPINFO_MAX_AGE_SEC
-    except OSError:
-        return True
+    return _geoip_service.needs_update()
 
 
 def _start_ipinfo_updater() -> None:
-    global _ipinfo_updater_started
-    if _ipinfo_updater_started or not IPINFO_TOKEN:
-        return
-    _ipinfo_updater_started = True
-
-    def _worker() -> None:
-        while True:
-            if _ipinfo_needs_update():
-                _ipinfo_download_once()
-            time.sleep(IPINFO_CHECK_SEC)
-
-    threading.Thread(target=_worker, name="krafen-ipinfo-updater", daemon=True).start()
+    _geoip_service.start_updater()
 
 
 def _country_from_ip_db(ip: str) -> str:
-    """Страна по IP локально (IPinfo Lite, затем geoip2fast). Внешних запросов нет."""
-    global _geoip_db
-    valid = lambda cc: len(cc) == 2 and cc.isalpha() and cc != "XX"  # noqa: E731
-    reader = _ipinfo_get_reader()
-    if reader is not None:
-        try:
-            rec = reader.get(ip)
-            cc = str(rec.get("country_code") or "").strip().upper() if isinstance(rec, dict) else ""
-        except Exception:
-            cc = ""
-        if valid(cc):
-            _geo_count("ipinfo")
-            return cc
-    if _GeoIP2Fast is None:
-        return ""
-    if _geoip_db is None:
-        with _geoip_lock:
-            if _geoip_db is None:
-                try:
-                    _geoip_db = _GeoIP2Fast()
-                except Exception:
-                    _geoip_db = False
-    if not _geoip_db:
-        return ""
-    try:
-        cc = str(getattr(_geoip_db.lookup(ip), "country_code", "") or "").strip().upper()
-    except Exception:
-        return ""
-    if valid(cc):
-        _geo_count("geoip2fast")
-        return cc
-    return ""
+    return _geoip_service.country_from_ip_db(ip)
 
 
 def _classify_country(request: Request, ip: str) -> str:
-    _geo_note_connection(request)
-    if _is_trusted_proxy_peer(request):
-        cc = (request.headers.get("cf-ipcountry") or "").strip().upper()
-        if len(cc) == 2 and cc.isalpha() and cc != "XX":
-            _geo_count("cloudflare")
-            return cc
-    with contextlib.suppress(ValueError):
-        addr = ipaddress.ip_address(ip)
-        if addr.is_loopback or addr.is_private:
-            _geo_count("local")
-            return "LOCAL"
-    cc = _country_from_ip_db(ip)
-    if not cc:
-        _geo_count("unresolved")
-    return cc or "DIRECT"
+    peer = request.client.host if request.client else ""
+    return _geoip_service.classify_country(
+        ip=ip,
+        trusted_proxy=_is_trusted_proxy_peer(request),
+        peer_host=peer,
+        headers=request.headers,
+    )
 
 
 def record_vod_stream_bytes(vod_id: str, byte_count: int) -> None:
-    if byte_count <= 0 or not vod_id:
-        return
-    now = time.time()
-    day = time.strftime("%Y-%m-%d", time.localtime(now))
-    hbucket = int(now // 3600)
-    with _analytics_buf_lock:
-        d = _buf_daily.setdefault(day, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0])
-        d[5] += byte_count
-        hb = _buf_hourly.setdefault(hbucket, [0, 0, 0, 0])
-        hb[3] += byte_count
-        if len(_buf_vods) < 1024 or vod_id in _buf_vods:
-            vb = _buf_vods.setdefault(vod_id, [0, 0, 0, 0, 0])
-            vb[3] += byte_count
+    _analytics_service.record_vod_stream_bytes(vod_id, byte_count)
 
 
 def record_request_telemetry(
@@ -2007,339 +1621,19 @@ def record_request_telemetry(
     latency_ms: float,
     resp_bytes: int,
 ) -> None:
-    path = request.url.path or "/"
-    if path.startswith("/api/admin"):
-        return
-    if status_code >= 500:
-        _record_5xx_for_alerts(status_code, path)
-
-    now = time.time()
-    now_i = int(now)
-    day = time.strftime("%Y-%m-%d", time.localtime(now))
-    hbucket = int(now // 3600)
-    ua = (request.headers.get("user-agent") or "")[:300]
-    ip = client_ip(request)
-    is_bot = bool(_BOT_UA_RE.search(ua)) if ua else False
-    purpose = (
-        request.headers.get("sec-purpose")
-        or request.headers.get("purpose")
-        or request.headers.get("x-moz")
-        or ""
-    ).lower()
-    is_prefetch = "prefetch" in purpose or "prerender" in purpose
-
-    is_api = path.startswith("/api/")
-    canonical_page = ""
-    if request.method == "GET" and status_code == 200 and not is_api:
-        norm_p = path.rstrip("/") or "/"
-        tracked = _TRACKED_PAGES.get(norm_p)
-        if tracked:
-            canonical_page = tracked[0]
-
-    # Определяем события VOD
-    vod_event_id = ""
-    vod_event_kind = ""  # "play" | "download" | "chat"
-    if path.startswith("/api/vods/") and status_code in (200, 206):
-        rest = path[len("/api/vods/") :]
-        if rest.endswith("/stream") and request.method == "GET":
-            raw_vid = rest[: -len("/stream")].strip("/")
-            if safe_name(raw_vid):
-                vod_event_id = raw_vid
-                want_dl = (request.query_params.get("download") or "").strip() == "1"
-                rng = (request.headers.get("range") or "").strip().lower()
-                is_initial_range = (not rng) or rng.startswith("bytes=0-")
-                if want_dl and is_initial_range:
-                    vod_event_kind = "download"
-                elif not want_dl:
-                    # Исключаем короткий 192-байтный контейнерный probe (bytes=0-191)
-                    if rng != "bytes=0-191":
-                        vod_event_kind = "play"
-        elif rest.endswith("/chat") and request.method == "GET" and status_code == 200:
-            raw_vid = rest[: -len("/chat")].strip("/")
-            if safe_name(raw_vid):
-                vod_event_id = raw_vid
-                vod_event_kind = "chat"
-    elif path.startswith("/vods/") and request.method == "GET" and status_code in (200, 206):
-        parts = [p for p in path.split("/") if p]
-        if len(parts) == 3 and parts[2].lower().endswith((".mp4", ".webm", ".mkv", ".mov")) and safe_name(parts[1]):
-            rng = (request.headers.get("range") or "").strip().lower()
-            if rng != "bytes=0-191":
-                vod_event_id = parts[1]
-                vod_event_kind = "play"
-
-    vhash = _visitor_daily_hash(day, ip, ua) if not is_bot else ""
-
-    with _analytics_buf_lock:
-        # [views, api_hits, bot_hits, vod_plays, vod_downloads, bytes_sent,
-        #  s2xx, s3xx, s4xx, s5xx, blocked_hits, latency_sum_ms, req_count]
-        d = _buf_daily.setdefault(day, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0])
-        hb = _buf_hourly.setdefault(hbucket, [0, 0, 0, 0])  # [views, api_hits, vod_plays, bytes_sent]
-
-        d[5] += max(0, resp_bytes)
-        hb[3] += max(0, resp_bytes)
-        d[11] += max(0.0, latency_ms)
-        d[12] += 1
-
-        if 200 <= status_code < 300:
-            d[6] += 1
-        elif 300 <= status_code < 400:
-            d[7] += 1
-        elif 400 <= status_code < 500:
-            d[8] += 1
-            if status_code in (401, 403, 413, 429):
-                d[10] += 1
-        elif status_code >= 500:
-            d[9] += 1
-
-        if is_bot:
-            d[2] += 1
-            return
-
-        if is_api:
-            d[1] += 1
-            hb[1] += 1
-
-        if canonical_page and not is_prefetch:
-            d[0] += 1
-            hb[0] += 1
-            if len(_buf_pages) < 512:
-                _buf_pages[(day, canonical_page)] = _buf_pages.get((day, canonical_page), 0) + 1
-
-            if vhash:
-                if len(_buf_visitors) < 8192:
-                    vis = _buf_visitors.get((day, vhash))
-                    if vis is None:
-                        _buf_visitors[(day, vhash)] = [now_i, now_i, 1]
-                    else:
-                        vis[1] = now_i
-                        vis[2] += 1
-                if len(_buf_hourly_visitors) < 8192:
-                    _buf_hourly_visitors.add((hbucket, vhash))
-
-                # Живой онлайн за последние 5 минут
-                if len(_active_visitors) > 2048:
-                    cutoff_act = now - 300.0
-                    stale_v = [k for k, v in _active_visitors.items() if v[0] < cutoff_act]
-                    for k in stale_v:
-                        _active_visitors.pop(k, None)
-                if len(_active_visitors) < 2048:
-                    _active_visitors[vhash] = (now, canonical_page)
-
-            ref_src = _classify_referrer(request.headers.get("referer") or "", _effective_request_host(request))
-            if ref_src and len(_buf_referrers) < 1024:
-                _buf_referrers[(day, ref_src)] = _buf_referrers.get((day, ref_src), 0) + 1
-
-            dev, brw, os_name = _classify_user_agent(ua)
-            cc = _classify_country(request, ip)
-            if len(_buf_devices) < 1024:
-                for kind, val in (("device", dev), ("browser", brw), ("os", os_name), ("country", cc)):
-                    _buf_devices[(day, kind, val)] = _buf_devices.get((day, kind, val), 0) + 1
-
-        if vod_event_id and vod_event_kind and vhash:
-            if len(_recent_vod_events) > 4096:
-                cutoff_vod = now - 900.0
-                stale_vod = [k for k, ts_v in _recent_vod_events.items() if ts_v < cutoff_vod]
-                for k in stale_vod:
-                    _recent_vod_events.pop(k, None)
-            dedup_key = (vhash, vod_event_id, vod_event_kind)
-            prev_ts = _recent_vod_events.get(dedup_key, 0.0)
-            if now - prev_ts >= 900.0:
-                _recent_vod_events[dedup_key] = now
-                if len(_buf_vods) < 1024 or vod_event_id in _buf_vods:
-                    # [plays, downloads, chat_loads, bytes_streamed, last_played_at]
-                    vb = _buf_vods.setdefault(vod_event_id, [0, 0, 0, 0, 0])
-                    if vod_event_kind == "play":
-                        d[3] += 1
-                        hb[2] += 1
-                        vb[0] += 1
-                        vb[4] = now_i
-                    elif vod_event_kind == "download":
-                        d[4] += 1
-                        vb[1] += 1
-                        vb[4] = now_i
-                    elif vod_event_kind == "chat":
-                        vb[2] += 1
+    _analytics_service.record_request_telemetry(request, status_code, latency_ms, resp_bytes)
 
 
 def log_admin_event(request: Request | None, action: str, status: str = "ok", detail: str = "") -> None:
-    ip = client_ip(request) if request is not None else "system"
-    now_i = int(time.time())
-    clean_act = text(action, 60)
-    clean_st = text(status, 24)
-    clean_det = text(detail, 260)
-    try:
-        with _analytics_db_lock, analytics_db_connect() as conn:
-            conn.execute(
-                "INSERT INTO admin_audit_log (ts, action, status, ip, detail) VALUES (?, ?, ?, ?, ?)",
-                (now_i, clean_act, clean_st, ip[:80], clean_det),
-            )
-            conn.execute(
-                "DELETE FROM admin_audit_log WHERE id NOT IN (SELECT id FROM admin_audit_log ORDER BY id DESC LIMIT 500)"
-            )
-    except Exception:
-        pass
+    _analytics_service.log_admin_event(request, action, status, detail)
 
 
 def flush_analytics_buffer() -> None:
-    global _analytics_last_prune_ts
-    with _analytics_buf_lock:
-        if (
-            not _buf_daily
-            and not _buf_hourly
-            and not _buf_visitors
-            and not _buf_hourly_visitors
-            and not _buf_pages
-            and not _buf_referrers
-            and not _buf_devices
-            and not _buf_vods
-        ):
-            return
-        snap_daily = dict(_buf_daily)
-        _buf_daily.clear()
-        snap_hourly = dict(_buf_hourly)
-        _buf_hourly.clear()
-        snap_visitors = dict(_buf_visitors)
-        _buf_visitors.clear()
-        snap_hvisitors = list(_buf_hourly_visitors)
-        _buf_hourly_visitors.clear()
-        snap_pages = dict(_buf_pages)
-        _buf_pages.clear()
-        snap_refs = dict(_buf_referrers)
-        _buf_referrers.clear()
-        snap_devs = dict(_buf_devices)
-        _buf_devices.clear()
-        snap_vods = dict(_buf_vods)
-        _buf_vods.clear()
-
-    now = time.time()
-    with _analytics_db_lock, analytics_db_connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            for day, vals in snap_daily.items():
-                conn.execute(
-                    """
-                    INSERT INTO daily_traffic (
-                        day, views, api_hits, bot_hits, vod_plays, vod_downloads, bytes_sent,
-                        status_2xx, status_3xx, status_4xx, status_5xx, blocked_hits, latency_sum_ms, req_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(day) DO UPDATE SET
-                        views = views + excluded.views,
-                        api_hits = api_hits + excluded.api_hits,
-                        bot_hits = bot_hits + excluded.bot_hits,
-                        vod_plays = vod_plays + excluded.vod_plays,
-                        vod_downloads = vod_downloads + excluded.vod_downloads,
-                        bytes_sent = bytes_sent + excluded.bytes_sent,
-                        status_2xx = status_2xx + excluded.status_2xx,
-                        status_3xx = status_3xx + excluded.status_3xx,
-                        status_4xx = status_4xx + excluded.status_4xx,
-                        status_5xx = status_5xx + excluded.status_5xx,
-                        blocked_hits = blocked_hits + excluded.blocked_hits,
-                        latency_sum_ms = latency_sum_ms + excluded.latency_sum_ms,
-                        req_count = req_count + excluded.req_count
-                    """,
-                    (day, *vals),
-                )
-
-            for hbucket, hvals in snap_hourly.items():
-                conn.execute(
-                    """
-                    INSERT INTO hourly_traffic (hour_bucket, views, api_hits, vod_plays, bytes_sent)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(hour_bucket) DO UPDATE SET
-                        views = views + excluded.views,
-                        api_hits = api_hits + excluded.api_hits,
-                        vod_plays = vod_plays + excluded.vod_plays,
-                        bytes_sent = bytes_sent + excluded.bytes_sent
-                    """,
-                    (hbucket, *hvals),
-                )
-
-            for (day, vhash), vvals in snap_visitors.items():
-                conn.execute(
-                    """
-                    INSERT INTO daily_visitors (day, vhash, first_ts, last_ts, hits)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(day, vhash) DO UPDATE SET
-                        last_ts = MAX(last_ts, excluded.last_ts),
-                        hits = hits + excluded.hits
-                    """,
-                    (day, vhash, vvals[0], vvals[1], vvals[2]),
-                )
-
-            if snap_hvisitors:
-                conn.executemany(
-                    "INSERT OR IGNORE INTO hourly_visitors (hour_bucket, vhash) VALUES (?, ?)",
-                    snap_hvisitors,
-                )
-
-            for (day, page), cnt in snap_pages.items():
-                conn.execute(
-                    """
-                    INSERT INTO page_stats (day, page, views) VALUES (?, ?, ?)
-                    ON CONFLICT(day, page) DO UPDATE SET views = views + excluded.views
-                    """,
-                    (day, page, cnt),
-                )
-
-            for (day, src), cnt in snap_refs.items():
-                conn.execute(
-                    """
-                    INSERT INTO referrer_stats (day, source, views) VALUES (?, ?, ?)
-                    ON CONFLICT(day, source) DO UPDATE SET views = views + excluded.views
-                    """,
-                    (day, src, cnt),
-                )
-
-            for (day, kind, name), cnt in snap_devs.items():
-                conn.execute(
-                    """
-                    INSERT INTO device_stats (day, kind, name, views) VALUES (?, ?, ?, ?)
-                    ON CONFLICT(day, kind, name) DO UPDATE SET views = views + excluded.views
-                    """,
-                    (day, kind, name, cnt),
-                )
-
-            for vod_id, vvals in snap_vods.items():
-                conn.execute(
-                    """
-                    INSERT INTO vod_analytics (vod_id, plays, downloads, chat_loads, bytes_streamed, last_played_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(vod_id) DO UPDATE SET
-                        plays = plays + excluded.plays,
-                        downloads = downloads + excluded.downloads,
-                        chat_loads = chat_loads + excluded.chat_loads,
-                        bytes_streamed = bytes_streamed + excluded.bytes_streamed,
-                        last_played_at = MAX(last_played_at, excluded.last_played_at)
-                    """,
-                    (vod_id, vvals[0], vvals[1], vvals[2], vvals[3], vvals[4]),
-                )
-
-            if now - _analytics_last_prune_ts > 3600.0:
-                _analytics_last_prune_ts = now
-                cur_hb = int(now // 3600)
-                cutoff_90d = time.strftime("%Y-%m-%d", time.localtime(now - 90 * 86400))
-                conn.execute("DELETE FROM hourly_traffic WHERE hour_bucket < ?", (cur_hb - 24 * 14,))
-                conn.execute("DELETE FROM hourly_visitors WHERE hour_bucket < ?", (cur_hb - 72,))
-                conn.execute("DELETE FROM daily_visitors WHERE day < ?", (cutoff_90d,))
-
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
+    _analytics_service.flush_buffer()
 
 
 def _start_analytics_flusher() -> None:
-    global _analytics_flusher_started
-    if _analytics_flusher_started:
-        return
-    _analytics_flusher_started = True
-
-    def _worker() -> None:
-        while True:
-            time.sleep(4.0)
-            with contextlib.suppress(Exception):
-                flush_analytics_buffer()
-
-    threading.Thread(target=_worker, name="krafen-analytics-flusher", daemon=True).start()
+    _analytics_service.start_flusher()
 
 
 _MAX_BODY_DEFAULT = 1_048_576  # 1 МБ для прочих state-changing запросов
@@ -2453,13 +1747,7 @@ async def add_security_headers(request: Request, call_next):
     for key, value in hdrs.items():
         response.headers.setdefault(key, value)
 
-    with contextlib.suppress(Exception):
-        cl_hdr = response.headers.get("content-length")
-        resp_len = int(cl_hdr) if (cl_hdr and cl_hdr.isdigit()) else len(getattr(response, "body", b"") or b"")
-        # Для StreamingResponse видео байты считаются отдельно в генераторе чанков
-        if isinstance(response, StreamingResponse):
-            resp_len = 0
-        record_request_telemetry(request, int(getattr(response, "status_code", 200) or 200), latency_ms, resp_len)
+    handle_http_telemetry(request, response, latency_ms, _analytics_service)
 
     return response
 
@@ -2521,6 +1809,7 @@ app.include_router(
         json_response=j,
     )
 )
+app.include_router(create_analytics_router(_analytics_service))
 
 
 def get_wrapped_stats(owner: str = "krafen", target_year: str = "all") -> dict[str, Any]:
@@ -2838,225 +2127,21 @@ def _process_rss_bytes() -> int:
     return 0
 
 
-_RU_SHORT_MONTHS = ("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
-
-
-def _fmt_short_day_ru(ymd: str) -> str:
-    parts = ymd.split("-")
-    if len(parts) != 3:
-        return ymd
-    with contextlib.suppress(ValueError):
-        m = max(1, min(12, int(parts[1])))
-        d = int(parts[2])
-        return f"{d} {_RU_SHORT_MONTHS[m - 1]}"
-    return ymd
-
-
 @app.get("/api/admin/overview")
 def admin_overview(request: Request, days: int = 14) -> JSONResponse:
     overview_profile = DEFAULT_PROFILE
     require_admin(request, overview_profile)
     rate_limit(request, "admin_overview", 120, 60)
     span_days = max(7, min(90, int(days or 14)))
-
-    with contextlib.suppress(Exception):
-        flush_analytics_buffer()
-
     now = time.time()
-    today_ymd = time.strftime("%Y-%m-%d", time.localtime(now))
-    start_ymd = time.strftime("%Y-%m-%d", time.localtime(now - (span_days - 1) * 86400))
-    cur_hbucket = int(now // 3600)
-    start_hbucket = cur_hbucket - 23
 
-    # Живой онлайн (за последние 5 минут)
-    active_cutoff = now - 300.0
-    active_by_page: dict[str, int] = {}
-    online_now = 0
-    with _analytics_buf_lock:
-        stale_keys = [k for k, v in _active_visitors.items() if v[0] < active_cutoff]
-        for k in stale_keys:
-            _active_visitors.pop(k, None)
-        online_now = len(_active_visitors)
-        for _, pg in _active_visitors.values():
-            active_by_page[pg] = active_by_page.get(pg, 0) + 1
-
-    # Чтение агрегатов из analytics.db
-    with _analytics_db_lock, analytics_db_connect() as aconn:
-        today_row = aconn.execute("SELECT * FROM daily_traffic WHERE day = ?", (today_ymd,)).fetchone()
-        today_uniques = int(
-            aconn.execute("SELECT COUNT(*) AS c FROM daily_visitors WHERE day = ?", (today_ymd,)).fetchone()["c"]
-        )
-        period_uniques = int(
-            aconn.execute(
-                "SELECT COUNT(DISTINCT vhash) AS c FROM daily_visitors WHERE day >= ?",
-                (start_ymd,),
-            ).fetchone()["c"]
-        )
-        all_uniques = int(aconn.execute("SELECT COUNT(DISTINCT vhash) AS c FROM daily_visitors").fetchone()["c"])
-
-        period_sum = aconn.execute(
-            """
-            SELECT
-                COALESCE(SUM(views), 0) AS views,
-                COALESCE(SUM(api_hits), 0) AS api_hits,
-                COALESCE(SUM(bot_hits), 0) AS bot_hits,
-                COALESCE(SUM(vod_plays), 0) AS vod_plays,
-                COALESCE(SUM(vod_downloads), 0) AS vod_downloads,
-                COALESCE(SUM(bytes_sent), 0) AS bytes_sent,
-                COALESCE(SUM(status_2xx), 0) AS s2xx,
-                COALESCE(SUM(status_3xx), 0) AS s3xx,
-                COALESCE(SUM(status_4xx), 0) AS s4xx,
-                COALESCE(SUM(status_5xx), 0) AS s5xx,
-                COALESCE(SUM(blocked_hits), 0) AS blocked_hits,
-                COALESCE(SUM(latency_sum_ms), 0.0) AS lat_sum,
-                COALESCE(SUM(req_count), 0) AS req_cnt
-            FROM daily_traffic WHERE day >= ?
-            """,
-            (start_ymd,),
-        ).fetchone()
-
-        all_sum = aconn.execute(
-            """
-            SELECT
-                COALESCE(SUM(views), 0) AS views,
-                COALESCE(SUM(api_hits), 0) AS api_hits,
-                COALESCE(SUM(bot_hits), 0) AS bot_hits,
-                COALESCE(SUM(vod_plays), 0) AS vod_plays,
-                COALESCE(SUM(vod_downloads), 0) AS vod_downloads,
-                COALESCE(SUM(bytes_sent), 0) AS bytes_sent,
-                COALESCE(SUM(blocked_hits), 0) AS blocked_hits
-            FROM daily_traffic
-            """
-        ).fetchone()
-
-        daily_map = {
-            r["day"]: dict(r)
-            for r in aconn.execute("SELECT * FROM daily_traffic WHERE day >= ?", (start_ymd,)).fetchall()
-        }
-        daily_uniq_map = {
-            r["day"]: int(r["c"])
-            for r in aconn.execute(
-                "SELECT day, COUNT(*) AS c FROM daily_visitors WHERE day >= ? GROUP BY day",
-                (start_ymd,),
-            ).fetchall()
-        }
-
-        hourly_map = {
-            int(r["hour_bucket"]): dict(r)
-            for r in aconn.execute(
-                "SELECT * FROM hourly_traffic WHERE hour_bucket >= ?",
-                (start_hbucket,),
-            ).fetchall()
-        }
-        hourly_uniq_map = {
-            int(r["hour_bucket"]): int(r["c"])
-            for r in aconn.execute(
-                "SELECT hour_bucket, COUNT(*) AS c FROM hourly_visitors WHERE hour_bucket >= ? GROUP BY hour_bucket",
-                (start_hbucket,),
-            ).fetchall()
-        }
-
-        page_rows = aconn.execute(
-            "SELECT page, SUM(views) AS v FROM page_stats WHERE day >= ? GROUP BY page ORDER BY v DESC",
-            (start_ymd,),
-        ).fetchall()
-        ref_rows = aconn.execute(
-            "SELECT source, SUM(views) AS v FROM referrer_stats WHERE day >= ? GROUP BY source ORDER BY v DESC LIMIT 10",
-            (start_ymd,),
-        ).fetchall()
-        dev_rows = aconn.execute(
-            "SELECT kind, name, SUM(views) AS v FROM device_stats WHERE day >= ? GROUP BY kind, name ORDER BY v DESC",
-            (start_ymd,),
-        ).fetchall()
-        vod_stat_map = {
-            r["vod_id"]: dict(r)
-            for r in aconn.execute("SELECT * FROM vod_analytics").fetchall()
-        }
-        audit_rows = [
-            dict(r)
-            for r in aconn.execute("SELECT * FROM admin_audit_log ORDER BY id DESC LIMIT 60").fetchall()
-        ]
-
-    # Почасовой ряд за последние 24ч
-    hourly_24h: list[dict[str, Any]] = []
-    for hb in range(start_hbucket, cur_hbucket + 1):
-        hr = hourly_map.get(hb, {})
-        ts_h = hb * 3600
-        hourly_24h.append(
-            {
-                "ts": ts_h,
-                "label": time.strftime("%H:00", time.localtime(ts_h)),
-                "views": int(hr.get("views") or 0),
-                "uniques": int(hourly_uniq_map.get(hb, 0)),
-                "vod_plays": int(hr.get("vod_plays") or 0),
-                "api_hits": int(hr.get("api_hits") or 0),
-            }
-        )
-
-    # Посуточный ряд за выбранный период
-    daily_series: list[dict[str, Any]] = []
-    for offset in range(span_days - 1, -1, -1):
-        d_ts = now - offset * 86400
-        ymd = time.strftime("%Y-%m-%d", time.localtime(d_ts))
-        dr = daily_map.get(ymd, {})
-        daily_series.append(
-            {
-                "date": ymd,
-                "label": _fmt_short_day_ru(ymd),
-                "views": int(dr.get("views") or 0),
-                "uniques": int(daily_uniq_map.get(ymd, 0)),
-                "vod_plays": int(dr.get("vod_plays") or 0),
-                "bytes_sent": int(dr.get("bytes_sent") or 0),
-            }
-        )
-
-    page_labels = {v[0]: v[1] for v in _TRACKED_PAGES.values()}
-    total_pg_views = sum(int(r["v"] or 0) for r in page_rows) or 1
-    pages_breakdown = [
-        {
-            "path": r["page"],
-            "label": page_labels.get(r["page"], r["page"]),
-            "views": int(r["v"] or 0),
-            "pct": round(int(r["v"] or 0) * 100.0 / total_pg_views, 1),
-        }
-        for r in page_rows
-    ]
-
-    total_refs = sum(int(r["v"] or 0) for r in ref_rows) or 1
-    referrers_breakdown = [
-        {
-            "source": r["source"],
-            "views": int(r["v"] or 0),
-            "pct": round(int(r["v"] or 0) * 100.0 / total_refs, 1),
-        }
-        for r in ref_rows
-    ]
-
-    grouped_devs: dict[str, list[dict[str, Any]]] = {"device": [], "browser": [], "os": [], "country": []}
-    kind_totals: dict[str, int] = {"device": 0, "browser": 0, "os": 0, "country": 0}
-    for r in dev_rows:
-        k = r["kind"]
-        if k in kind_totals:
-            kind_totals[k] += int(r["v"] or 0)
-    for r in dev_rows:
-        k = r["kind"]
-        if k not in grouped_devs or len(grouped_devs[k]) >= 8:
-            continue
-        v = int(r["v"] or 0)
-        raw_name = str(r["name"] or "")
-        label = (
-            ("Локальная сеть" if raw_name == "LOCAL" else ("Прямое подключение" if raw_name == "DIRECT" else _COUNTRY_LABELS.get(raw_name, raw_name)))
-            if k == "country"
-            else raw_name
-        )
-        grouped_devs[k].append(
-            {
-                "code": raw_name,
-                "label": label,
-                "views": v,
-                "pct": round(v * 100.0 / max(1, kind_totals[k]), 1),
-            }
-        )
+    analytics_data = _analytics_service.get_analytics_summary(
+        span_days=span_days,
+        server_started_at=_SERVER_STARTED_AT,
+        flush=True,
+    )
+    vod_stat_map = analytics_data["vod_stat_map"]
+    audit_rows = analytics_data["audit_log"]
 
     # Статистика коллекций
     with _db_lock, db_connect() as conn:
@@ -3271,75 +2356,14 @@ def admin_overview(request: Request, days: int = 14) -> JSONResponse:
             ).fetchall()
         ]
 
-    req_cnt_period = int(period_sum["req_cnt"] or 0)
-    avg_lat_ms = round(float(period_sum["lat_sum"] or 0.0) / req_cnt_period, 1) if req_cnt_period > 0 else 0.0
-    today_req_cnt = int(today_row["req_count"] or 0) if today_row else 0
-    today_lat_ms = (
-        round(float(today_row["latency_sum_ms"] or 0.0) / today_req_cnt, 1)
-        if (today_row and today_req_cnt > 0)
-        else 0.0
-    )
-
     return j(
         {
             "ok": True,
             "span_days": span_days,
-            "realtime": {
-                "online_now": online_now,
-                "active_pages": active_by_page,
-                "server_time": int(now),
-                "uptime_s": max(0, int(now - _SERVER_STARTED_AT)),
-            },
-            "kpis": {
-                "today": {
-                    "views": int(today_row["views"] or 0) if today_row else 0,
-                    "uniques": today_uniques,
-                    "vod_plays": int(today_row["vod_plays"] or 0) if today_row else 0,
-                    "vod_downloads": int(today_row["vod_downloads"] or 0) if today_row else 0,
-                    "api_hits": int(today_row["api_hits"] or 0) if today_row else 0,
-                    "bot_hits": int(today_row["bot_hits"] or 0) if today_row else 0,
-                    "blocked_hits": int(today_row["blocked_hits"] or 0) if today_row else 0,
-                    "bytes_sent": int(today_row["bytes_sent"] or 0) if today_row else 0,
-                    "avg_latency_ms": today_lat_ms,
-                },
-                "period": {
-                    "views": int(period_sum["views"] or 0),
-                    "uniques": period_uniques,
-                    "vod_plays": int(period_sum["vod_plays"] or 0),
-                    "vod_downloads": int(period_sum["vod_downloads"] or 0),
-                    "api_hits": int(period_sum["api_hits"] or 0),
-                    "bot_hits": int(period_sum["bot_hits"] or 0),
-                    "blocked_hits": int(period_sum["blocked_hits"] or 0),
-                    "bytes_sent": int(period_sum["bytes_sent"] or 0),
-                    "avg_latency_ms": avg_lat_ms,
-                    "status_2xx": int(period_sum["s2xx"] or 0),
-                    "status_3xx": int(period_sum["s3xx"] or 0),
-                    "status_4xx": int(period_sum["s4xx"] or 0),
-                    "status_5xx": int(period_sum["s5xx"] or 0),
-                },
-                "all_time": {
-                    "views": int(all_sum["views"] or 0),
-                    "uniques": all_uniques,
-                    "vod_plays": int(all_sum["vod_plays"] or 0),
-                    "vod_downloads": int(all_sum["vod_downloads"] or 0),
-                    "api_hits": int(all_sum["api_hits"] or 0),
-                    "bot_hits": int(all_sum["bot_hits"] or 0),
-                    "blocked_hits": int(all_sum["blocked_hits"] or 0),
-                    "bytes_sent": int(all_sum["bytes_sent"] or 0),
-                },
-            },
-            "charts": {
-                "hourly_24h": hourly_24h,
-                "daily": daily_series,
-            },
-            "breakdowns": {
-                "pages": pages_breakdown,
-                "referrers": referrers_breakdown,
-                "devices": grouped_devs["device"],
-                "browsers": grouped_devs["browser"],
-                "os": grouped_devs["os"],
-                "countries": grouped_devs["country"],
-            },
+            "realtime": analytics_data["realtime"],
+            "kpis": analytics_data["kpis"],
+            "charts": analytics_data["charts"],
+            "breakdowns": analytics_data["breakdowns"],
             "collections": collections_summary,
             "vods": {
                 "total": len(enriched_vods),
@@ -3362,7 +2386,7 @@ def admin_overview(request: Request, days: int = 14) -> JSONResponse:
                 "api_mem_entries": api_cache_count,
                 "rate_buckets": rate_buckets_count,
             },
-            "geo": geo_status(),
+            "geo": analytics_data["geo"],
             "system": {
                 "python": platform.python_version(),
                 "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
@@ -3602,29 +2626,7 @@ def admin_clear_cache(request: Request, body: dict[str, Any]) -> JSONResponse:
     if target in ("chats", "all_caches"):
         _purge_dir(CHAT_CACHE_DIR, "chat_*.jsonl")
     if target == "analytics":
-        with _analytics_buf_lock:
-            _buf_daily.clear()
-            _buf_hourly.clear()
-            _buf_visitors.clear()
-            _buf_hourly_visitors.clear()
-            _buf_pages.clear()
-            _buf_referrers.clear()
-            _buf_devices.clear()
-            _buf_vods.clear()
-            _active_visitors.clear()
-            _recent_vod_events.clear()
-        with _analytics_db_lock, analytics_db_connect() as aconn:
-            for tbl in (
-                "daily_traffic",
-                "hourly_traffic",
-                "daily_visitors",
-                "hourly_visitors",
-                "page_stats",
-                "referrer_stats",
-                "device_stats",
-                "vod_analytics",
-            ):
-                aconn.execute(f"DELETE FROM {tbl}")
+        _analytics_service.clear_analytics()
 
     log_admin_event(request, "cache_clear", "ok", f"target={target}, removed={removed_files}, bytes={freed_bytes}")
     return j({"ok": True, "target": target, "removed": removed_files, "freed_bytes": freed_bytes})
@@ -7334,7 +6336,7 @@ def vod_stream(vod_id: str, request: Request) -> Response:
         finally:
             if sent > 0:
                 with contextlib.suppress(Exception):
-                    record_vod_stream_bytes(vod_id, sent)
+                    _vod_traffic_recorder(vod_id, sent)
             upstream.close()
             session.close()
 
