@@ -46,7 +46,6 @@ from fastapi.responses import (
     JSONResponse,
     PlainTextResponse,
     RedirectResponse,
-    StreamingResponse,
 )
 
 import krafen_app.config as config
@@ -70,6 +69,7 @@ from krafen_app.repositories.vod_repository import VodRepository
 from krafen_app.routes.admin import create_admin_router
 from krafen_app.routes.analytics import create_analytics_router, handle_http_telemetry
 from krafen_app.routes.collections import create_collections_router
+from krafen_app.routes.vods import create_vods_router, vod_stream_result_to_response
 from krafen_app.security import csrf as _csrf_mod
 from krafen_app.security import url_safety as _url_safety_mod
 from krafen_app.security.csrf import SecurityContext, security_headers
@@ -90,6 +90,7 @@ from krafen_app.services.gdrive_service import GDriveService
 from krafen_app.services.list_import_service import ListImportService
 from krafen_app.services.suggestions_service import SuggestionsService
 from krafen_app.services.vod_service import VodService
+from krafen_app.services.vod_stream_service import VodStreamService
 from krafen_app.services.wrapped_service import CompositeWrappedSourceProvider, WrappedService
 
 try:
@@ -1270,6 +1271,12 @@ _vod_service = VodService(
     traffic_recorder=_vod_traffic_recorder,
     notifications=_notifications,
 )
+_vod_stream_service = VodStreamService(
+    _vod_service,
+    _gdrive_client,
+    traffic_recorder=_vod_traffic_recorder,
+    mime_map=MIME,
+)
 _analytics_buf_lock = _analytics_service.buf_lock
 _buf_daily = _analytics_service.buf_daily
 _buf_hourly = _analytics_service.buf_hourly
@@ -1920,6 +1927,12 @@ app.include_router(
         server_started_at=_SERVER_STARTED_AT,
         perform_update_fn=perform_github_update,
         reexec_fn=_reexec_current_process,
+    )
+)
+app.include_router(
+    create_vods_router(
+        _vod_stream_service,
+        json_response=j,
     )
 )
 
@@ -3690,64 +3703,14 @@ def video_file_for(folder: Path, filename: str) -> Path | None:
 
 @app.api_route("/vods/{vod_id}/{filename}", methods=["GET", "HEAD"])
 def vod_video(vod_id: str, filename: str, request: Request) -> Response:
-    folder = find_vod(vod_id)
-    if not folder:
-        return j({"error": "not found"}, 404)
-    video = video_file_for(folder, filename or "video.mp4")
-    if not video:
-        return j({"error": "not found"}, 404)
-    size = video.stat().st_size
-    media_type = MIME.get(video.suffix.lower(), "video/mp4")
-    start, end = 0, max(0, size - 1)
     range_header = (request.headers.get("range") or "").strip()
-    status_code = 200
-    if range_header and range_header.lower().startswith("bytes="):
-        if size <= 0:
-            return j({"error": "range not satisfiable"}, 416, {"Content-Range": "bytes */0"})
-        raw_range = range_header[6:].strip()
-        if "," in raw_range or "-" not in raw_range:
-            return j({"error": "bad range"}, 416, {"Content-Range": f"bytes */{size}"})
-        start_s, _, end_s = raw_range.partition("-")
-        start_s, end_s = start_s.strip(), end_s.strip()
-        if not start_s and not end_s:
-            return j({"error": "bad range"}, 416, {"Content-Range": f"bytes */{size}"})
-        try:
-            if not start_s:
-                suffix_len = int(end_s)
-                if suffix_len <= 0:
-                    return j({"error": "range not satisfiable"}, 416, {"Content-Range": f"bytes */{size}"})
-                start = max(0, size - suffix_len)
-                end = size - 1
-            else:
-                start = int(start_s)
-                end = int(end_s) if end_s else size - 1
-                if start < 0 or start >= size or end < start:
-                    return j({"error": "range not satisfiable"}, 416, {"Content-Range": f"bytes */{size}"})
-                end = min(end, size - 1)
-        except ValueError:
-            return j({"error": "bad range"}, 416, {"Content-Range": f"bytes */{size}"})
-        status_code = 206
-    length = (end - start + 1) if size > 0 else 0
-
-    headers = {"Accept-Ranges": "bytes", "Content-Length": str(length)}
-    if status_code == 206:
-        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-
-    if request.method == "HEAD":
-        return Response(status_code=status_code, media_type=media_type, headers=headers)
-
-    def iterator():
-        with video.open("rb") as fh:
-            fh.seek(start)
-            remaining = length
-            while remaining > 0:
-                chunk = fh.read(min(64 * 1024, remaining))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-                yield chunk
-
-    return StreamingResponse(iterator(), status_code=status_code, media_type=media_type, headers=headers)
+    res = _vod_stream_service.open_local_video_stream(
+        vod_id,
+        filename or "video.mp4",
+        method=request.method,
+        range_header=range_header,
+    )
+    return vod_stream_result_to_response(res, j)
 
 
 _thumb_sem = threading.BoundedSemaphore(2)
@@ -3917,124 +3880,6 @@ async def cache_client_vod_thumb(vod_id: str, request: Request) -> JSONResponse:
 
 def _resolve_drive_id(vod_id: str) -> str | None:
     return _vod_service.resolve_drive_id(vod_id)
-
-
-@app.api_route("/api/vods/{vod_id}/stream", methods=["GET", "HEAD"])
-def vod_stream(vod_id: str, request: Request) -> Response:
-    folder = find_vod(vod_id)
-    if folder:
-        meta_path = folder / "meta.json"
-        video_name = "video.mp4"
-        if meta_path.is_file():
-            try:
-                meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
-                video_name = str(meta_obj.get("video_file") or "video.mp4")
-            except Exception:
-                pass
-        return vod_video(vod_id, video_name, request)
-
-    drive_id = _resolve_drive_id(vod_id)
-    if not drive_id or not _SAFE_GDRIVE_ID_RE.fullmatch(drive_id):
-        return j({"error": "not found"}, 404)
-
-    cached_uuid = _gdrive_client.get_cached_uuid(drive_id)
-
-    req_headers = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
-    }
-    range_header = (request.headers.get("range") or "").strip()
-    if range_header:
-        if not re.fullmatch(r"bytes=\d{0,16}-\d{0,16}", range_header, flags=re.IGNORECASE):
-            return j({"error": "bad range"}, 416)
-        req_headers["Range"] = range_header
-
-    base_url = "https://drive.usercontent.google.com/download"
-    params: dict[str, str] = {"id": drive_id, "export": "download", "confirm": "t"}
-    if cached_uuid:
-        params["uuid"] = cached_uuid
-
-    session = requests.Session()
-    try:
-        upstream = session.request(
-            "GET" if request.method == "HEAD" and not cached_uuid else request.method,
-            base_url,
-            params=params,
-            headers=req_headers,
-            stream=True,
-            timeout=(4, 30),
-        )
-        ctype = (upstream.headers.get("content-type") or "").lower()
-        if "text/html" in ctype:
-            if cached_uuid:
-                _gdrive_client.clear_cached_uuid(drive_id)
-            html_sample = _read_response_prefix(upstream)
-            upstream.close()
-            found_uuid = _extract_safe_gdrive_uuid(html_sample)
-            if not found_uuid and request.method == "HEAD" and cached_uuid:
-                probe_params = {"id": drive_id, "export": "download", "confirm": "t"}
-                probe_headers = dict(req_headers)
-                probe_headers.setdefault("Range", "bytes=0-1023")
-                with session.get(base_url, params=probe_params, headers=probe_headers, stream=True, timeout=(4, 15)) as probe:
-                    if "text/html" in (probe.headers.get("content-type") or "").lower():
-                        found_uuid = _extract_safe_gdrive_uuid(_read_response_prefix(probe))
-            if found_uuid:
-                _cache_gdrive_uuid(drive_id, found_uuid)
-                params["uuid"] = found_uuid
-                upstream = session.request(
-                    request.method,
-                    base_url,
-                    params=params,
-                    headers=req_headers,
-                    stream=True,
-                    timeout=(4, 30),
-                )
-                ctype = (upstream.headers.get("content-type") or "").lower()
-
-        if upstream.status_code >= 400 or "text/html" in ctype:
-            upstream.close()
-            session.close()
-            return j({"error": "upstream_unavailable"}, 502)
-    except (requests.RequestException, OSError):
-        session.close()
-        return j({"error": "upstream_unreachable"}, 502)
-
-    want_download = (request.query_params.get("download") or "").strip() == "1"
-    dl_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", vod_id)[:80].strip("_.") or "stream"
-    out_headers: dict[str, str] = {
-        "Accept-Ranges": "bytes",
-        "X-Content-Type-Options": "nosniff",
-        "Content-Disposition": f'attachment; filename="{dl_name}.mp4"' if want_download else "inline",
-    }
-    for h_name in ("Content-Length", "Content-Range"):
-        val = upstream.headers.get(h_name)
-        if val:
-            out_headers[h_name] = val
-    raw_mime = (upstream.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-    media_type = raw_mime if raw_mime in _SAFE_STREAM_MIMES else "video/mp4"
-    status_code = upstream.status_code if upstream.status_code in (200, 206) else 200
-
-    if request.method == "HEAD":
-        upstream.close()
-        session.close()
-        return Response(status_code=status_code, media_type=media_type, headers=out_headers)
-
-    def stream_chunks():
-        sent = 0
-        try:
-            for chunk in upstream.iter_content(chunk_size=64 * 1024):
-                if chunk:
-                    sent += len(chunk)
-                    yield chunk
-        except (requests.RequestException, OSError):
-            return
-        finally:
-            if sent > 0:
-                with contextlib.suppress(Exception):
-                    _vod_traffic_recorder(vod_id, sent)
-            upstream.close()
-            session.close()
-
-    return StreamingResponse(stream_chunks(), status_code=status_code, media_type=media_type, headers=out_headers)
 
 
 # ----------------------------- Статика -----------------------------

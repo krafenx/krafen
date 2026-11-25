@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import html
 import io
 import re
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from typing import Any
 
 import requests
@@ -110,6 +111,30 @@ class GDriveFolderListing:
     used_api_key: bool = False
     error_kind: str = ""
     status_code: int | None = None
+
+
+@dataclass
+class GDriveStreamResponse:
+    """Открытый upstream-поток Google Drive с освобождением response и HTTP-сессии."""
+
+    status_code: int
+    media_type: str
+    headers: dict[str, str]
+    _response: Any
+    _session: Any
+    _closed: bool = field(default=False, init=False, repr=False)
+
+    def iter_chunks(self, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
+        return self._response.iter_content(chunk_size=chunk_size)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(Exception):
+            self._response.close()
+        with contextlib.suppress(Exception):
+            self._session.close()
 
 
 def is_safe_gdrive_id(value: str) -> bool:
@@ -553,3 +578,115 @@ class GDriveClient:
         except (requests.RequestException, OSError):
             self.mark_unreachable(25.0)
         return None
+
+    def open_stream(
+        self,
+        drive_id: str,
+        *,
+        method: str = "GET",
+        range_header: str = "",
+    ) -> GDriveStreamResponse:
+        """Открывает потоковое GET/HEAD-соединение к видео Google Drive с поддержкой `Range`."""
+        if not is_safe_gdrive_id(drive_id):
+            raise GDriveError("Invalid Google Drive ID", kind="invalid_id", retryable=False)
+
+        req_method = method.upper()
+        cached_uuid = self.get_cached_uuid(drive_id)
+        req_headers = {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+        }
+        if range_header:
+            req_headers["Range"] = range_header
+
+        params: dict[str, str] = {"id": drive_id, "export": "download", "confirm": "t"}
+        if cached_uuid:
+            params["uuid"] = cached_uuid
+
+        session = self._new_session()
+        upstream = None
+        try:
+            upstream = session.request(
+                "GET" if req_method == "HEAD" and not cached_uuid else req_method,
+                GOOGLE_DRIVE_DOWNLOAD_URL,
+                params=params,
+                headers=req_headers,
+                stream=True,
+                timeout=(4, 30),
+            )
+            ctype = (upstream.headers.get("content-type") or "").lower()
+            if "text/html" in ctype:
+                if cached_uuid:
+                    self.clear_cached_uuid(drive_id)
+                html_sample = read_response_prefix(upstream)
+                upstream.close()
+                upstream = None
+                found_uuid = extract_safe_gdrive_uuid(html_sample)
+                if not found_uuid and req_method == "HEAD" and cached_uuid:
+                    probe_params = {"id": drive_id, "export": "download", "confirm": "t"}
+                    probe_headers = dict(req_headers)
+                    probe_headers.setdefault("Range", "bytes=0-1023")
+                    with session.get(
+                        GOOGLE_DRIVE_DOWNLOAD_URL,
+                        params=probe_params,
+                        headers=probe_headers,
+                        stream=True,
+                        timeout=(4, 15),
+                    ) as probe:
+                        if "text/html" in (probe.headers.get("content-type") or "").lower():
+                            found_uuid = extract_safe_gdrive_uuid(read_response_prefix(probe))
+                if found_uuid:
+                    self.cache_uuid(drive_id, found_uuid)
+                    params["uuid"] = found_uuid
+                    upstream = session.request(
+                        req_method,
+                        GOOGLE_DRIVE_DOWNLOAD_URL,
+                        params=params,
+                        headers=req_headers,
+                        stream=True,
+                        timeout=(4, 30),
+                    )
+                    ctype = (upstream.headers.get("content-type") or "").lower()
+
+            if upstream is None:
+                raise GDriveInvalidResponseError("Google Drive confirmation challenge did not yield UUID")
+
+            status_raw = int(getattr(upstream, "status_code", 502) or 502)
+            if status_raw >= 400 or "text/html" in ctype:
+                raise GDriveHTTPError(status_raw if status_raw >= 400 else 502)
+
+            out_headers: dict[str, str] = {}
+            for h_name in ("Content-Length", "Content-Range"):
+                val = upstream.headers.get(h_name)
+                if val:
+                    out_headers[h_name] = str(val)
+            raw_mime = (upstream.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            media_type = raw_mime if raw_mime in SAFE_STREAM_MIMES else "video/mp4"
+            status_code = status_raw if status_raw in (200, 206) else 200
+            return GDriveStreamResponse(
+                status_code=status_code,
+                media_type=media_type,
+                headers=out_headers,
+                _response=upstream,
+                _session=session,
+            )
+        except GDriveError:
+            if upstream is not None:
+                with contextlib.suppress(Exception):
+                    upstream.close()
+            with contextlib.suppress(Exception):
+                session.close()
+            raise
+        except requests.Timeout as exc:
+            if upstream is not None:
+                with contextlib.suppress(Exception):
+                    upstream.close()
+            with contextlib.suppress(Exception):
+                session.close()
+            raise GDriveTimeoutError("Google Drive stream timed out") from exc
+        except (requests.RequestException, OSError) as exc:
+            if upstream is not None:
+                with contextlib.suppress(Exception):
+                    upstream.close()
+            with contextlib.suppress(Exception):
+                session.close()
+            raise GDriveNetworkError("Google Drive stream network failure") from exc
