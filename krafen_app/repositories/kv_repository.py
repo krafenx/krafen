@@ -1,8 +1,9 @@
-"""Репозиторий key-value хранилища и секретов в auth.db."""
+"""Единый репозиторий key-value хранилища (`kv`) в `auth.db`: токены, секреты и VOD-правки."""
 
 from __future__ import annotations
 
 import json
+import secrets
 import threading
 import time
 from collections.abc import Callable
@@ -13,7 +14,7 @@ from krafen_app.repositories.db import db_lock, resolve_db_path, sqlite_connect
 
 
 class KVRepository:
-    """Инкапсулирует SQL-операции над таблицей `kv` в `auth.db`."""
+    """Единственный владелец таблицы `kv` в `auth.db` (без возврата `sqlite3.Row`)."""
 
     def __init__(
         self,
@@ -26,6 +27,33 @@ class KVRepository:
 
     def _connect(self):
         return sqlite_connect(resolve_db_path(self._auth_db_path), restrict_permissions=True)
+
+    def init_schema_and_migrate(self, data_dir: Path, *, now: int | None = None) -> None:
+        """Создаёт таблицу `kv` и однократно переносит legacy `data/tokens.json`."""
+        ts = int(time.time()) if now is None else int(now)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS kv (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+                """
+            )
+            legacy_tokens = data_dir / "tokens.json"
+            if legacy_tokens.is_file():
+                existing = conn.execute("SELECT 1 FROM kv WHERE key = 'tokens'").fetchone()
+                if not existing:
+                    try:
+                        parsed = json.loads(legacy_tokens.read_text(encoding="utf-8"))
+                        if isinstance(parsed, dict):
+                            conn.execute(
+                                "INSERT INTO kv (key, value_json, updated_at) VALUES ('tokens', ?, ?)",
+                                (json.dumps(parsed, ensure_ascii=False, separators=(",", ":")), ts),
+                            )
+                    except Exception:
+                        pass
 
     def get(self, key: str, default: Any = None) -> Any:
         with self._lock, self._connect() as conn:
@@ -48,6 +76,15 @@ class KVRepository:
                 """,
                 (key, payload, now),
             )
+
+    def get_or_create_session_secret(self) -> str:
+        """Читает существующий секрет сессий из `kv` или создаёт новый 256-битный ключ."""
+        stored = self.get("session_secret")
+        if isinstance(stored, str) and len(stored) >= 32:
+            return stored
+        generated = secrets.token_hex(32)
+        self.set("session_secret", generated)
+        return generated
 
     def read_tokens(self) -> dict[str, Any]:
         val = self.get("tokens", {})

@@ -1,46 +1,34 @@
-"""Административный сервис: обзор панели, аудит, кэш, ссылки, VOD-правки, предложка, импорт и логи."""
+"""Административный сервис: обзор панели, аудит, кэш, ссылки, VOD-правки и системные логи."""
 
 from __future__ import annotations
 
 import contextlib
-import csv
-import json
 import os
 import platform
 import re
 import shutil
-import threading
 import time
-import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import urlsplit
 
 from krafen_app.config import (
     DEFAULT_PROFILE,
-    LIST_SPECS,
-    VALID_TYPES,
     Settings,
     is_auto_update_enabled,
     is_pterodactyl_env,
     resolve_github_token,
 )
-from krafen_app.repositories.suggestions_repository import SuggestionsRepository
+from krafen_app.core.cache import ApiCache
 from krafen_app.security.url_safety import (
     check_single_external_url,
-    clean_url,
     text,
     unwrap_checkable_url,
 )
 from krafen_app.services.analytics_service import AnalyticsService
-from krafen_app.services.collections_service import (
-    CollectionsService,
-    normalize_gamelist_item,
-    normalize_watchlist_item,
-    safe_int,
-)
+from krafen_app.services.collections_service import CollectionsService
+from krafen_app.services.suggestions_service import SuggestionsService
 
 LOG_REDACT_RE = re.compile(
     r"(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9_]+)",
@@ -129,154 +117,8 @@ def process_rss_bytes() -> int:
     return 0
 
 
-def _year_from(value: Any) -> str:
-    match = re.search(r"\d{4}", str(value or ""))
-    return match.group(0) if match else "-"
-
-
-def parse_import_rows(target: str, raw_text: str) -> list[dict[str, Any]]:
-    raw = (raw_text or "").strip()
-    if not raw:
-        return []
-    out: list[dict[str, Any]] = []
-    status_wl_map = {
-        "completed": "watched",
-        "watched": "watched",
-        "просмотрено": "watched",
-        "2": "watched",
-        "planned": "planned",
-        "plan_to_watch": "planned",
-        "watching": "planned",
-        "в планах": "planned",
-        "1": "planned",
-        "0": "planned",
-        "dropped": "dropped",
-        "брошено": "dropped",
-        "4": "dropped",
-    }
-    status_gl_map = {
-        "completed": "completed",
-        "played": "completed",
-        "пройдено": "completed",
-        "playing": "playing",
-        "играю": "playing",
-        "paused": "paused",
-        "on_hold": "paused",
-        "dropped": "dropped",
-        "брошено": "dropped",
-        "wishlist": "wishlist",
-        "planned": "wishlist",
-        "в планах": "wishlist",
-    }
-
-    if raw.startswith(("[", "{")):
-        try:
-            parsed = json.loads(raw)
-            rows = (
-                parsed
-                if isinstance(parsed, list)
-                else (
-                    parsed.get("items")
-                    or parsed.get("response", {}).get("games")
-                    or parsed.get("games")
-                    or []
-                )
-            )
-            if isinstance(rows, list):
-                for row in rows[:250]:
-                    if not isinstance(row, dict):
-                        continue
-                    anime_obj = row.get("anime") if isinstance(row.get("anime"), dict) else {}
-                    title = text(
-                        row.get("title") or row.get("name") or anime_obj.get("name") or row.get("target_title"),
-                        180,
-                    )
-                    if not title:
-                        continue
-                    title_ru = text(row.get("titleRu") or anime_obj.get("russian"), 180)
-                    raw_st = str(row.get("status") or "").strip().lower()
-                    if target == "gamelist":
-                        playtime = int(row.get("playtime_forever") or 0)
-                        st = status_gl_map.get(raw_st) or ("completed" if playtime >= 120 else "wishlist")
-                    else:
-                        st = status_wl_map.get(raw_st) or "planned"
-                    raw_type = str(
-                        row.get("type")
-                        or ("anime" if anime_obj else ("game" if target == "gamelist" else "movie"))
-                    ).lower()
-                    out.append(
-                        {
-                            "title": title,
-                            "titleRu": title_ru or None,
-                            "year": text(row.get("year"), 10) or _year_from(anime_obj.get("aired_on")) or "-",
-                            "type": raw_type,
-                            "status": st,
-                            "rating": float(row.get("score") or row.get("rating") or 0),
-                            "poster": clean_url(row.get("poster") or row.get("cover") or row.get("image")),
-                        }
-                    )
-                return out
-        except Exception:
-            pass
-
-    if "<anime>" in raw.lower():
-        try:
-            root_xml = ET.fromstring(raw)
-            for node in root_xml.findall(".//anime")[:250]:
-                t_el = node.find("series_title") or node.find("title")
-                s_el = node.find("my_status")
-                sc_el = node.find("my_score")
-                title = text(t_el.text if t_el is not None else "", 180)
-                if not title:
-                    continue
-                st_raw = str((s_el.text if s_el is not None else "") or "").strip().lower()
-                st = status_wl_map.get(st_raw, "planned")
-                rating = safe_int(sc_el.text if sc_el is not None else 0, 0)
-                out.append({"title": title, "year": "-", "type": "anime", "status": st, "rating": rating})
-            if out:
-                return out
-        except Exception:
-            pass
-
-    lines = [ln for ln in raw.splitlines() if ln.strip()][:250]
-    if lines and ("," in lines[0] or ";" in lines[0]):
-        delim = ";" if lines[0].count(";") > lines[0].count(",") else ","
-        reader = csv.reader(lines, delimiter=delim)
-        for row_idx, cols in enumerate(reader):
-            if not cols or not cols[0].strip():
-                continue
-            first_low = cols[0].strip().lower()
-            if row_idx == 0 and first_low in {"title", "name", "название"}:
-                continue
-            title = text(cols[0], 180)
-            col1 = text(cols[1], 24).lower() if len(cols) > 1 else ""
-            col2 = text(cols[2], 24).lower() if len(cols) > 2 else ""
-            col3 = cols[3].strip() if len(cols) > 3 else "0"
-            col4 = text(cols[4], 10) if len(cols) > 4 else "-"
-            if target == "gamelist":
-                st = status_gl_map.get(col1) or status_gl_map.get(col2) or "completed"
-                out.append({"title": title, "type": "game", "status": st, "rating": col3, "year": col4 or "-"})
-            else:
-                tp = col1 if col1 in VALID_TYPES else "movie"
-                st = status_wl_map.get(col2) or status_wl_map.get(col1) or "watched"
-                out.append({"title": title, "type": tp, "status": st, "rating": col3, "year": col4 or "-"})
-        return out
-
-    for ln in lines:
-        out.append(
-            {
-                "title": text(ln, 180),
-                "type": "game" if target == "gamelist" else "movie",
-                "status": "wishlist" if target == "gamelist" else "planned",
-                "rating": 0,
-                "year": "-",
-            }
-        )
-    return out
-
-
 class AdminService:
-    """Агрегирует данные обзора админки и выполняет бизнес-операции администрирования без SQL."""
+    """Агрегирует данные обзора админки и выполняет системные/эксплуатационные операции без SQL."""
 
     def __init__(
         self,
@@ -284,11 +126,10 @@ class AdminService:
         settings_provider: Callable[[], Settings],
         analytics_service: AnalyticsService,
         collections_service: CollectionsService,
-        suggestions_repo: SuggestionsRepository,
+        suggestions_service: SuggestionsService,
         auth_repo: AuthTokensPort,
         kv_repo: KVStorePort,
-        api_cache: dict[str, tuple[float, int, dict[str, Any]]],
-        api_cache_lock: threading.Lock,
+        api_cache: ApiCache,
         rate_buckets_count_fn: Callable[[], int],
         list_vods_fn: Callable[..., list[dict[str, Any]]],
         vod_cache_stem_fn: Callable[[str], str],
@@ -298,20 +139,15 @@ class AdminService:
         recorder_alive_fn: Callable[[], bool],
         safe_name_fn: Callable[[str], bool],
         send_tg_message_fn: Callable[[str], tuple[bool, str]],
-        maybe_send_tg_alert_fn: Callable[..., bool],
-        search_igdb_fn: Callable[[str], Any] | None = None,
-        search_shikimori_fn: Callable[[str], Any] | None = None,
-        search_tmdb_fn: Callable[[str, str], Any] | None = None,
         now_fn: Callable[[], float] = time.time,
     ) -> None:
         self._settings_provider = settings_provider
         self._analytics = analytics_service
         self._collections = collections_service
-        self._suggestions = suggestions_repo
+        self._suggestions = suggestions_service
         self._auth = auth_repo
         self._kv = kv_repo
         self._api_cache = api_cache
-        self._api_cache_lock = api_cache_lock
         self._rate_buckets_count_fn = rate_buckets_count_fn
         self._list_vods_fn = list_vods_fn
         self._vod_cache_stem_fn = vod_cache_stem_fn
@@ -321,10 +157,6 @@ class AdminService:
         self._recorder_alive_fn = recorder_alive_fn
         self._safe_name_fn = safe_name_fn
         self._send_tg_message_fn = send_tg_message_fn
-        self._maybe_send_tg_alert_fn = maybe_send_tg_alert_fn
-        self._search_igdb_fn = search_igdb_fn
-        self._search_shikimori_fn = search_shikimori_fn
-        self._search_tmdb_fn = search_tmdb_fn
         self._now_fn = now_fn
 
     def get_traffic_statistics(self, *, span_days: int, server_started_at: float) -> dict[str, Any]:
@@ -506,15 +338,12 @@ class AdminService:
 
     def get_storage_statistics(self) -> dict[str, Any]:
         settings = self._settings_provider()
-        now = self._now_fn()
-        with self._api_cache_lock:
-            api_cache_count = sum(1 for exp, _, _ in self._api_cache.values() if exp > now)
         return {
             "caches": {
                 "vod_thumbs": dir_usage_stats(settings.thumb_cache_dir, "thumb_*.jpg"),
                 "vod_chats": dir_usage_stats(settings.chat_cache_dir, "chat_*.jsonl"),
                 "img_proxy": dir_usage_stats(settings.img_cache_dir, "img_*.*"),
-                "api_mem_entries": api_cache_count,
+                "api_mem_entries": self._api_cache.count_active(),
                 "rate_buckets": self._rate_buckets_count_fn(),
             },
             "db_sizes": {
@@ -571,14 +400,14 @@ class AdminService:
         now = self._now_fn()
         tokens = self._auth.read_tokens()
 
-        rec_enabled = os.environ.get("RECORDER") == "1"
+        rec_enabled = settings.recorder_enabled
         rec_alive = bool(self._recorder_alive_fn())
         rec_hb = self._kv.get("recorder_heartbeat")
         rec_hb_age = (now - float(rec_hb.get("ts") or 0)) if isinstance(rec_hb, dict) else None
         rec_hb_fresh = isinstance(rec_hb_age, (int, float)) and rec_hb_age < 900.0
         if rec_alive:
             rec_status = "ok"
-            rec_detail = f"Активен (@{os.environ.get('RECORDER_CHANNEL', 'danonsha')})"
+            rec_detail = f"Активен (@{settings.recorder_channel})"
         elif rec_hb_fresh and isinstance(rec_hb, dict):
             rec_status = "ok"
             free_s = f"{float(rec_hb.get('free_gb') or 0):.1f} ГБ" if rec_hb.get("free_gb") else "—"
@@ -831,9 +660,7 @@ class AdminService:
                         removed_files += 1
 
         if target in ("api", "all_caches"):
-            with self._api_cache_lock:
-                removed_files += len(self._api_cache)
-                self._api_cache.clear()
+            removed_files += self._api_cache.clear()
             self._collections.invalidate_cache()
         if target in ("img", "all_caches"):
             _purge_dir(settings.img_cache_dir, "img_*.*")
@@ -923,235 +750,11 @@ class AdminService:
             "broken": broken,
         }
 
-    def create_public_suggestion(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        raw_kind = text(body.get("kind"), 24).lower()
-        if raw_kind and raw_kind not in {"movie", "game", "other"}:
-            return 400, {"error": "invalid_kind"}
-        kind = raw_kind or "other"
-        title = text(body.get("title"), 180)
-        if len(title) < 2:
-            return 400, {"error": "title_too_short"}
-        raw_mt = re.sub(r"[^a-zа-яё0-9 _/-]", "", text(body.get("media_type"), 32).lower()).strip()
-        if kind == "game":
-            media_type = "game"
-        elif kind == "movie":
-            media_type = raw_mt if raw_mt in {"movie", "series", "anime"} else "movie"
-        else:
-            media_type = raw_mt or "other"
-        title_ru = text(body.get("title_ru"), 180)
-        year = text(body.get("year"), 16) or "-"
-        ext_id = text(body.get("ext_id"), 64)
-        image = clean_url(body.get("image")) or ""
-        raw_link = text(body.get("link"), 500)
-        link = ""
-        if raw_link:
-            parsed_link = urlsplit(raw_link)
-            if (
-                parsed_link.scheme not in {"http", "https"}
-                or not parsed_link.netloc
-                or any(ch in raw_link for ch in ("\r", "\n", "\t", " ", "<", ">", '"', "'"))
-            ):
-                return 400, {"error": "invalid_link"}
-            link = raw_link
-        note = text(body.get("note"), 260)
-        author = text(body.get("author"), 48) or "аноним"
-        now_i = int(self._now_fn())
-
-        self._suggestions.create(
-            kind=kind,
-            ext_id=ext_id,
-            title=title,
-            title_ru=title_ru,
-            year=year,
-            media_type=media_type,
-            image=image,
-            note=note,
-            author=author,
-            link=link,
-            created_at=now_i,
-        )
-        self._maybe_send_tg_alert_fn(
-            "new_suggestion",
-            f"[krafen.me] Новая предложка ({media_type}): {title}"
-            + (f" ({year})" if year and year != "-" else "")
-            + f" от {author}"
-            + (f"\nСсылка: {link}" if link else "")
-            + (f"\nКоммент: {note}" if note else ""),
-            cooldown_s=60.0,
-        )
-        return 200, {"ok": True}
-
-    def resolve_suggestion(
-        self,
-        body: dict[str, Any],
-        *,
-        owner: str,
-    ) -> tuple[int, dict[str, Any], str]:
-        sug_id = safe_int(body.get("id"), 0)
-        action = text(body.get("action"), 16).lower()
-        if sug_id <= 0 or action not in {"accept", "reject"}:
-            return 400, {"error": "invalid_request"}, ""
-
-        new_status = "accepted" if action == "accept" else "rejected"
-        sug = self._suggestions.resolve(sug_id, new_status)
-        if sug is None:
-            return 404, {"error": "not_found"}, ""
-
-        if action == "accept" and sug["kind"] in {"game", "movie"}:
-            target_col = "gamelist" if sug["kind"] == "game" else "watchlist"
-            state = self._collections.read_list(target_col, use_cache=False, owner=owner)
-            items = list(state.get("items") or [])
-            norm_title = re.sub(r"\s+", " ", str(sug["title"] or "").strip().lower())
-            exists = any(
-                re.sub(r"\s+", " ", str(x.get("title") or "").strip().lower()) == norm_title
-                for x in items
-            )
-            if not exists:
-                now_ms = int(self._now_fn() * 1000)
-                if target_col == "gamelist":
-                    new_item = normalize_gamelist_item(
-                        {
-                            "id": sug.get("ext_id") or f"sug_{sug_id}_{now_ms}",
-                            "title": sug["title"],
-                            "year": sug.get("year") or "-",
-                            "status": "wishlist",
-                            "rating": 0,
-                            "review": f"Предложено: {sug.get('author') or 'зритель'}. {sug.get('note') or ''}".strip(),
-                            "cover": sug.get("image") or None,
-                            "genres": [],
-                            "platforms": [],
-                            "addedAt": now_ms,
-                            "updatedAt": now_ms,
-                        }
-                    )
-                else:
-                    new_item = normalize_watchlist_item(
-                        {
-                            "id": sug.get("ext_id") or f"sug_{sug_id}_{now_ms}",
-                            "title": sug["title"],
-                            "titleRu": sug.get("title_ru") or None,
-                            "year": sug.get("year") or "-",
-                            "type": sug.get("media_type") if sug.get("media_type") in VALID_TYPES else "movie",
-                            "status": "planned",
-                            "poster": sug.get("image") or None,
-                            "rating": 0,
-                            "review": f"Предложено: {sug.get('author') or 'зритель'}. {sug.get('note') or ''}".strip(),
-                            "addedAt": now_ms,
-                            "updatedAt": now_ms,
-                        }
-                    )
-                if new_item:
-                    items.insert(0, new_item)
-                    self._collections.update_list_atomic(target_col, int(state["revision"]), items, owner=owner)
-
-        detail = f"#{sug_id} {action}: {sug.get('title')}"
-        return 200, {"ok": True}, detail
-
-    def import_list(
-        self,
-        body: dict[str, Any],
-        *,
-        owner: str,
-    ) -> tuple[int, dict[str, Any], str]:
-        target = text(body.get("target"), 20).lower()
-        if target not in {"watchlist", "gamelist"}:
-            return 400, {"error": "invalid_target"}, ""
-        raw = str(body.get("raw") or "")
-        enrich = bool(body.get("enrich", True))
-        parsed = parse_import_rows(target, raw)
-        if not parsed:
-            return 400, {"error": "empty_or_unrecognized"}, ""
-
-        state = self._collections.read_list(target, use_cache=False, owner=owner)
-        existing_items = list(state.get("items") or [])
-        seen_titles = {re.sub(r"\s+", " ", str(i.get("title") or "").strip().lower()) for i in existing_items}
-
-        added_items: list[dict[str, Any]] = []
-        skipped = 0
-        enriched_cnt = 0
-        now_ms = int(self._now_fn() * 1000)
-
-        for idx, row in enumerate(parsed):
-            t_clean = text(row.get("title"), 180)
-            t_norm = re.sub(r"\s+", " ", t_clean.lower())
-            if not t_clean or t_norm in seen_titles:
-                skipped += 1
-                continue
-            seen_titles.add(t_norm)
-            poster = row.get("poster")
-            year_v = row.get("year") or "-"
-            title_ru = row.get("titleRu")
-            ext_id = f"imp_{target}_{now_ms}_{idx}"
-
-            if enrich and not poster and enriched_cnt < 15:
-                try:
-                    resp = None
-                    if target == "gamelist" and self._search_igdb_fn is not None:
-                        resp = self._search_igdb_fn(t_clean)
-                    elif row.get("type") == "anime" and self._search_shikimori_fn is not None:
-                        resp = self._search_shikimori_fn(t_clean)
-                    elif self._search_tmdb_fn is not None:
-                        tp = row.get("type") if row.get("type") in {"movie", "series"} else "movie"
-                        resp = self._search_tmdb_fn(t_clean, tp)
-                    if resp is not None and getattr(resp, "status_code", 500) == 200:
-                        res_data = json.loads(resp.body.decode("utf-8"))
-                        first = (res_data.get("results") or [None])[0]
-                        if isinstance(first, dict):
-                            ext_id = first.get("id") or ext_id
-                            poster = first.get("cover") or first.get("poster") or poster
-                            year_v = first.get("year") or year_v
-                            title_ru = first.get("titleRu") or title_ru
-                            enriched_cnt += 1
-                except Exception:
-                    pass
-
-            if target == "gamelist":
-                norm_item = normalize_gamelist_item(
-                    {
-                        "id": ext_id,
-                        "title": t_clean,
-                        "year": year_v,
-                        "status": row.get("status") or "wishlist",
-                        "rating": row.get("rating") or 0,
-                        "review": "",
-                        "cover": poster,
-                        "addedAt": now_ms + idx,
-                        "updatedAt": now_ms + idx,
-                    }
-                )
-            else:
-                norm_item = normalize_watchlist_item(
-                    {
-                        "id": ext_id,
-                        "title": t_clean,
-                        "titleRu": title_ru,
-                        "year": year_v,
-                        "type": row.get("type") if row.get("type") in VALID_TYPES else "movie",
-                        "status": row.get("status") or "planned",
-                        "poster": poster,
-                        "rating": row.get("rating") or 0,
-                        "review": "",
-                        "addedAt": now_ms + idx,
-                        "updatedAt": now_ms + idx,
-                    }
-                )
-            if norm_item:
-                added_items.append(norm_item)
-
-        if added_items:
-            merged = (added_items + existing_items)[: LIST_SPECS[target]["max_items"]]
-            self._collections.update_list_atomic(target, int(state["revision"]), merged, owner=owner)
-
-        detail = f"{owner}/{target}: +{len(added_items)}, skip {skipped}"
-        return 200, {"ok": True, "added": len(added_items), "skipped": skipped, "enriched": enriched_cnt}, detail
-
     def disconnect_spotify(self) -> dict[str, Any]:
         tokens = self._auth.read_tokens()
         tokens.pop("spotify_refresh_token", None)
         self._auth.write_tokens(tokens)
-        with self._api_cache_lock:
-            for key in ("spotify", "spotify_now", "spotify_recent", "lastfm"):
-                self._api_cache.pop(key, None)
+        self._api_cache.invalidate("spotify", "spotify_now", "spotify_recent", "lastfm")
         return {"ok": True}
 
     def read_logs(self, lines: int = 150) -> dict[str, Any]:

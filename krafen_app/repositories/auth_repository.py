@@ -1,9 +1,8 @@
-"""Репозиторий базы auth.db: kv, токены, отозванные сессии и Web Push подписки."""
+"""Репозиторий таблиц авторизации в auth.db: revoked_sessions и push_subscriptions."""
 
 from __future__ import annotations
 
 import json
-import secrets
 import threading
 import time
 from collections.abc import Callable
@@ -31,7 +30,7 @@ def _parse_channels(raw_json: Any) -> list[str]:
 
 
 class AuthRepository:
-    """Инкапсулирует все SQL-операции над `auth.db` без возврата `sqlite3.Row`."""
+    """Инкапсулирует SQL-операции над `revoked_sessions` и `push_subscriptions` в `auth.db`."""
 
     def __init__(
         self,
@@ -45,20 +44,10 @@ class AuthRepository:
     def _connect(self):
         return sqlite_connect(resolve_db_path(self._auth_db_path), restrict_permissions=True)
 
-    # ---------- Инициализация схемы и миграция ----------
-
-    def init_schema_and_migrate(self, data_dir: Path, *, now: int | None = None) -> None:
-        ts = int(time.time()) if now is None else now
+    def init_schema(self, *, now: int | None = None) -> None:
+        """Создаёт таблицы `push_subscriptions` и `revoked_sessions` и удаляет истёкшие отзывы."""
+        ts = int(time.time()) if now is None else int(now)
         with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS kv (
-                    key TEXT PRIMARY KEY,
-                    value_json TEXT NOT NULL,
-                    updated_at INTEGER NOT NULL
-                )
-                """
-            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS push_subscriptions (
@@ -80,65 +69,6 @@ class AuthRepository:
                 """
             )
             conn.execute("DELETE FROM revoked_sessions WHERE expires_at <= ?", (ts,))
-            legacy_tokens = data_dir / "tokens.json"
-            if legacy_tokens.is_file():
-                existing = conn.execute("SELECT 1 FROM kv WHERE key = 'tokens'").fetchone()
-                if not existing:
-                    try:
-                        parsed = json.loads(legacy_tokens.read_text(encoding="utf-8"))
-                        if isinstance(parsed, dict):
-                            conn.execute(
-                                "INSERT INTO kv (key, value_json, updated_at) VALUES ('tokens', ?, ?)",
-                                (json.dumps(parsed, ensure_ascii=False, separators=(",", ":")), ts),
-                            )
-                    except Exception:
-                        pass
-
-    # ---------- KV и токены ----------
-
-    def kv_get(self, key: str, default: Any = None) -> Any:
-        with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT value_json FROM kv WHERE key = ?", (key,)).fetchone()
-            if not row:
-                return default
-            try:
-                return json.loads(row["value_json"])
-            except Exception:
-                return default
-
-    def kv_set(self, key: str, value: Any) -> None:
-        payload = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-        now = int(time.time())
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO kv (key, value_json, updated_at) VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
-                """,
-                (key, payload, now),
-            )
-
-    def get_or_create_session_secret(self) -> str:
-        stored = self.kv_get("session_secret")
-        if isinstance(stored, str) and len(stored) >= 32:
-            return stored
-        generated = secrets.token_hex(32)
-        self.kv_set("session_secret", generated)
-        return generated
-
-    def read_tokens(self) -> dict[str, Any]:
-        val = self.kv_get("tokens", {})
-        return val if isinstance(val, dict) else {}
-
-    def write_tokens(self, value: dict[str, Any]) -> None:
-        self.kv_set("tokens", value)
-
-    def read_vod_overrides(self) -> dict[str, dict[str, Any]]:
-        val = self.kv_get("vod_overrides", {})
-        return val if isinstance(val, dict) else {}
-
-    def write_vod_overrides(self, overrides: dict[str, dict[str, Any]]) -> None:
-        self.kv_set("vod_overrides", overrides)
 
     # ---------- Отозванные сессии ----------
 

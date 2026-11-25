@@ -15,12 +15,16 @@ from krafen_app.security.sessions import constant_time_equal
 from krafen_app.security.url_safety import text
 from krafen_app.services.admin_service import AdminService, AuthTokensPort
 from krafen_app.services.backup_service import BackupService
+from krafen_app.services.list_import_service import ListImportService
+from krafen_app.services.suggestions_service import SuggestionsService
 
 
 def create_admin_router(
     admin_service: AdminService,
     backup_service: BackupService,
     *,
+    suggestions_service: SuggestionsService,
+    list_import_service: ListImportService,
     auth_repo: AuthTokensPort,
     request_profile: Callable[[Request], str],
     require_same_origin: Callable[[Request], None],
@@ -231,7 +235,7 @@ def create_admin_router(
     def public_create_suggestion(request: Request, body: dict[str, Any]) -> JSONResponse:
         require_same_origin(request)
         rate_limit(request, "public_suggest", 5, 600)
-        status, resp_body = admin_service.create_public_suggestion(body)
+        status, resp_body = suggestions_service.create_public_suggestion(body)
         return json_response(resp_body, status)
 
     @router.post("/api/admin/suggestions/resolve")
@@ -240,7 +244,7 @@ def create_admin_router(
         require_admin(request, DEFAULT_PROFILE)
         rate_limit(request, "admin_sug_resolve", 30, 60)
         owner = request_profile(request)
-        status, resp_body, detail = admin_service.resolve_suggestion(body, owner=owner)
+        status, resp_body, detail = suggestions_service.resolve_suggestion(body, owner=owner)
         if status == 200:
             log_admin_event(request, "suggestion_resolve", "ok", detail)
         return json_response(resp_body, status)
@@ -251,7 +255,7 @@ def create_admin_router(
         require_admin(request, DEFAULT_PROFILE)
         rate_limit(request, "admin_import_list", 10, 60)
         owner = request_profile(request)
-        status, resp_body, detail = admin_service.import_list(body, owner=owner)
+        status, resp_body, detail = list_import_service.import_list(body, owner=owner)
         if status == 200:
             log_admin_event(request, "list_import", "ok", detail)
         return json_response(resp_body, status)

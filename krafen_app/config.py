@@ -244,6 +244,7 @@ class Settings:
     telegram_bot_token: str
     telegram_admin_chat_id: str
     alert_min_free_gb: float
+    recorder_enabled: bool
     recorder_token: str
     tg_backup_daily: bool
     allow_e2b_preview: bool
@@ -325,6 +326,7 @@ def load_settings(root: Path = ROOT, env_file_path: Path | None = None) -> Setti
         telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_admin_chat_id=os.environ.get("TELEGRAM_ADMIN_CHAT_ID", "").strip(),
         alert_min_free_gb=_parse_float_env("ALERT_MIN_FREE_GB", 2.0, minimum=0.2),
+        recorder_enabled=os.environ.get("RECORDER", "").strip() == "1",
         recorder_token=os.environ.get("RECORDER_TOKEN", "").strip(),
         tg_backup_daily=_parse_bool_env("TG_BACKUP_DAILY", "0"),
         allow_e2b_preview=_parse_bool_env("ALLOW_E2B_PREVIEW", "0"),

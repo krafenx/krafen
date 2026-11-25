@@ -25,6 +25,7 @@ from starlette.requests import Request
 from krafen_app.config import Settings, load_settings
 from krafen_app.core.notifications import NotificationService, mask_secret
 from krafen_app.repositories.auth_repository import AuthRepository
+from krafen_app.repositories.kv_repository import KVRepository
 from krafen_app.security.csrf import SecurityContext, security_headers
 from krafen_app.security.rate_limit import RateLimiter
 from krafen_app.security.sessions import SessionManager
@@ -78,16 +79,18 @@ class P1SecuritySliceTests(unittest.TestCase):
             # Подготовка legacy tokens.json для проверки миграции
             (tmp_path / "tokens.json").write_text(json.dumps({"spotify_refresh_token": "legacy_tok"}), encoding="utf-8")
 
+            kv_repo = KVRepository(tmp_path / "auth.db")
+            kv_repo.init_schema_and_migrate(tmp_path, now=1000)
             repo = AuthRepository(tmp_path / "auth.db")
-            repo.init_schema_and_migrate(tmp_path, now=1000)
+            repo.init_schema(now=1000)
 
-            self.assertEqual(repo.read_tokens(), {"spotify_refresh_token": "legacy_tok"})
-            repo.write_tokens({"spotify_refresh_token": "new_tok"})
-            self.assertEqual(repo.read_tokens(), {"spotify_refresh_token": "new_tok"})
+            self.assertEqual(kv_repo.read_tokens(), {"spotify_refresh_token": "legacy_tok"})
+            kv_repo.write_tokens({"spotify_refresh_token": "new_tok"})
+            self.assertEqual(kv_repo.read_tokens(), {"spotify_refresh_token": "new_tok"})
 
-            sec1 = repo.get_or_create_session_secret()
+            sec1 = kv_repo.get_or_create_session_secret()
             self.assertGreaterEqual(len(sec1), 32)
-            self.assertEqual(repo.get_or_create_session_secret(), sec1)
+            self.assertEqual(kv_repo.get_or_create_session_secret(), sec1)
 
             # Отозванные сессии: активные загружаются, истёкшие удаляются
             repo.save_revoked_session("nonce_expired", expires_at=900, now=1000)
@@ -124,7 +127,7 @@ class P1SecuritySliceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             repo = AuthRepository(tmp_path / "auth.db")
-            repo.init_schema_and_migrate(tmp_path, now=1000)
+            repo.init_schema(now=1000)
 
             now_box = [1000.0]
             mgr = SessionManager(

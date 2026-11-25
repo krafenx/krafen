@@ -17,15 +17,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import gzip
 import hashlib
 import html
-import hmac
 import io
-import ipaddress
 import json
 import os
-import platform
 import re
 import secrets
 import shutil
@@ -38,19 +34,16 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 import requests
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import (
     FileResponse,
-    HTMLResponse,
     JSONResponse,
     PlainTextResponse,
     RedirectResponse,
@@ -58,13 +51,12 @@ from fastapi.responses import (
 )
 
 import krafen_app.config as config
+from krafen_app.core.cache import ApiCache
 from krafen_app.core.notifications import NotificationService
-from krafen_app.integrations import geoip as _geoip_mod
 from krafen_app.integrations.geoip import COUNTRY_LABELS as _COUNTRY_LABELS
 from krafen_app.integrations.geoip import GeoIPService
-from krafen_app.repositories import analytics_repository as _analytics_repo_mod
 from krafen_app.repositories import collections_repository as _col_repo_mod
-from krafen_app.repositories.analytics_repository import ANALYTICS_SCHEMA_SQL, AnalyticsRepository
+from krafen_app.repositories.analytics_repository import AnalyticsRepository
 from krafen_app.repositories.auth_repository import AuthRepository
 from krafen_app.repositories.collections_repository import CollectionsRepository
 from krafen_app.repositories.db import analytics_db_lock as _analytics_db_lock
@@ -76,22 +68,22 @@ from krafen_app.routes.admin import create_admin_router
 from krafen_app.routes.analytics import create_analytics_router, handle_http_telemetry
 from krafen_app.routes.collections import create_collections_router
 from krafen_app.security import csrf as _csrf_mod
-from krafen_app.security import sessions as _sessions_mod
 from krafen_app.security import url_safety as _url_safety_mod
 from krafen_app.security.csrf import SecurityContext, security_headers
 from krafen_app.security.rate_limit import RateLimiter
-from krafen_app.security.sessions import SessionManager, b64url, b64url_decode, constant_time_equal
+from krafen_app.security.sessions import SessionManager, b64url, constant_time_equal
 from krafen_app.security.url_safety import clean_url, text
 from krafen_app.services import admin_service as _admin_svc_mod
 from krafen_app.services import analytics_service as _analytics_svc_mod
 from krafen_app.services import backup_service as _backup_svc_mod
 from krafen_app.services import collections_service as _col_svc_mod
+from krafen_app.services import list_import_service as _list_import_mod
 from krafen_app.services.admin_service import AdminService
 from krafen_app.services.analytics_service import AnalyticsService, VodTrafficRecorder
-from krafen_app.services.analytics_service import BOT_UA_RE as _BOT_UA_RE
-from krafen_app.services.analytics_service import TRACKED_PAGES as _TRACKED_PAGES
 from krafen_app.services.backup_service import BackupService
 from krafen_app.services.collections_service import CollectionsService
+from krafen_app.services.list_import_service import ListImportService
+from krafen_app.services.suggestions_service import SuggestionsService
 from krafen_app.services.wrapped_service import WrappedService
 
 try:
@@ -1205,8 +1197,7 @@ MAX_WATCHLIST_RATING = config.MAX_WATCHLIST_RATING
 MIME = config.MIME
 LIST_SPECS = config.LIST_SPECS
 
-_api_cache_lock = threading.Lock()
-_api_cache: dict[str, tuple[float, int, dict[str, Any]]] = {}
+_api_cache = ApiCache()
 _twitch_token: dict[str, Any] = {}
 _igdb_token: dict[str, Any] = {}
 
@@ -1276,6 +1267,36 @@ def _set_drive_sync_ts(ts: float) -> None:
         _drive_sync_ts = ts
 
 
+class _ServerMediaSearchAdapter:
+    """Адаптер поиска медиаконтента для ListImportService до выделения интеграций в Срезе 5."""
+
+    def find_first(self, *, target: str, media_type: str, query: str) -> dict[str, Any] | None:
+        if target == "gamelist":
+            resp = search_igdb(query)
+        elif media_type == "anime":
+            resp = search_shikimori(query)
+        else:
+            tp = media_type if media_type in {"movie", "series"} else "movie"
+            resp = search_tmdb(query, tp)
+        if getattr(resp, "status_code", 500) != 200:
+            return None
+        data = json.loads(resp.body.decode("utf-8"))
+        first = (data.get("results") or [None])[0]
+        return first if isinstance(first, dict) else None
+
+
+_suggestions_service = SuggestionsService(
+    _suggestions_repo,
+    collections_service=_collections_service,
+    maybe_send_tg_alert_fn=lambda kind, msg, cooldown_s=3600.0: _notifications.maybe_send_alert(
+        kind, msg, cooldown_s=cooldown_s
+    ),
+)
+_list_import_service = ListImportService(
+    collections_service=_collections_service,
+    media_search=_ServerMediaSearchAdapter(),
+    list_specs=LIST_SPECS,
+)
 _wrapped_service = WrappedService(
     _collections_repo,
     analytics_repository=_analytics_repo,
@@ -1299,11 +1320,10 @@ _admin_service = AdminService(
     settings_provider=lambda: _SETTINGS,
     analytics_service=_analytics_service,
     collections_service=_collections_service,
-    suggestions_repo=_suggestions_repo,
-    auth_repo=_auth_repo,
+    suggestions_service=_suggestions_service,
+    auth_repo=_kv_repo,
     kv_repo=_kv_repo,
     api_cache=_api_cache,
-    api_cache_lock=_api_cache_lock,
     rate_buckets_count_fn=lambda: len(_rate_buckets),
     list_vods_fn=lambda **kw: list_vods(**kw),
     vod_cache_stem_fn=lambda vid: _vod_cache_stem(vid),
@@ -1313,12 +1333,6 @@ _admin_service = AdminService(
     recorder_alive_fn=lambda: bool(_ACTIVE_REC_PROC is not None and _ACTIVE_REC_PROC.poll() is None),
     safe_name_fn=lambda v: safe_name(v),
     send_tg_message_fn=lambda msg: _notifications.send_message(msg),
-    maybe_send_tg_alert_fn=lambda kind, msg, cooldown_s=3600.0: _notifications.maybe_send_alert(
-        kind, msg, cooldown_s=cooldown_s
-    ),
-    search_igdb_fn=lambda q: search_igdb(q),
-    search_shikimori_fn=lambda q: search_shikimori(q),
-    search_tmdb_fn=lambda q, tp: search_tmdb(q, tp),
 )
 
 
@@ -1354,14 +1368,15 @@ def kv_set(key: str, value: Any) -> None:
 
 
 def init_auth_db() -> None:
-    _auth_repo.init_schema_and_migrate(DATA_DIR)
+    _kv_repo.init_schema_and_migrate(DATA_DIR)
+    _auth_repo.init_schema()
 
 
 def resolve_secret_key() -> str:
     env_secret = os.environ.get("SECRET_KEY", "").strip()
     if env_secret:
         return env_secret
-    return _auth_repo.get_or_create_session_secret()
+    return _kv_repo.get_or_create_session_secret()
 
 
 def ensure_secret_key() -> str:
@@ -1526,22 +1541,11 @@ def j(body: Any, status: int = 200, headers: dict[str, str] | None = None) -> JS
 
 
 def cached_api_get(key: str) -> tuple[int, dict[str, Any]] | None:
-    now = time.time()
-    with _api_cache_lock:
-        entry = _api_cache.get(key)
-        if entry and entry[0] > now:
-            return entry[1], entry[2]
-    return None
+    return _api_cache.get(key)
 
 
 def cached_api_set(key: str, ttl: float, status: int, payload: dict[str, Any]) -> None:
-    now = time.time()
-    with _api_cache_lock:
-        if len(_api_cache) > 512:
-            expired = [k for k, v in _api_cache.items() if v[0] <= now]
-            for k in expired:
-                _api_cache.pop(k, None)
-        _api_cache[key] = (now + ttl, status, payload)
+    _api_cache.set(key, ttl, status, payload)
 
 
 # ----------------------------- нормализация списков (делегировано в krafen_app.services) -----------------------------
@@ -1879,7 +1883,9 @@ app.include_router(
     create_admin_router(
         _admin_service,
         _backup_service,
-        auth_repo=_auth_repo,
+        suggestions_service=_suggestions_service,
+        list_import_service=_list_import_service,
+        auth_repo=_kv_repo,
         request_profile=request_profile,
         require_same_origin=require_same_origin,
         require_admin=require_admin,
@@ -2026,7 +2032,7 @@ def recorder_vod_ready(request: Request, body: dict[str, Any]) -> JSONResponse:
     return j({"ok": True, "vod_id": vod_id, "push": push_res})
 
 
-_parse_import_rows = _admin_svc_mod.parse_import_rows
+_parse_import_rows = _list_import_mod.parse_import_rows
 _LOG_REDACT_RE = _admin_svc_mod.LOG_REDACT_RE
 
 
@@ -5120,7 +5126,7 @@ def main() -> None:
         print("ВНИМАНИЕ: ADMIN_PASSWORD оставлен как 'change-me' из примера — вход в админ-режим отключён до смены пароля", flush=True)
     elif not ADMIN_PASSWORD:
         print("ВНИМАНИЕ: ADMIN_PASSWORD не задан, вход в админ-режим отключён", flush=True)
-    rec_proc = start_recorder() if os.environ.get("RECORDER") == "1" else None
+    rec_proc = start_recorder() if _SETTINGS.recorder_enabled else None
     _ACTIVE_REC_PROC = rec_proc
     ssl_certfile = _SETTINGS.ssl_certfile
     ssl_keyfile = _SETTINGS.ssl_keyfile
