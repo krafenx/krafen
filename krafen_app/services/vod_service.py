@@ -1,0 +1,547 @@
+"""Доменный сервис управления VOD-каталогом, метаданными, пользовательскими правками и превью."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import secrets
+import threading
+import time
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any, Protocol
+from urllib.parse import quote
+
+from krafen_app.config import Settings
+from krafen_app.security.url_safety import text
+from krafen_app.services.analytics_service import VodTrafficRecorder
+from krafen_app.services.collections_service import safe_int
+
+
+class VodRepositoryPort(Protocol):
+    """Узкий интерфейс хранилища таблицы `drive_vods`."""
+
+    def list_all(self) -> list[dict[str, Any]]: ...
+    def list_folder_indexed(self) -> dict[str, dict[str, Any]]: ...
+    def get_by_id(self, vod_id: str) -> dict[str, Any] | None: ...
+    def get_drive_id(self, vod_id: str) -> str | None: ...
+    def upsert(self, row_data: dict[str, Any]) -> None: ...
+    def delete_by_id(self, vod_id: str) -> bool: ...
+    def apply_sync_batch(
+        self,
+        prepared_rows: Sequence[dict[str, Any]],
+        *,
+        delete_ids: Sequence[str] = (),
+    ) -> None: ...
+
+
+class VodOverridesPort(Protocol):
+    """Узкий интерфейс хранения пользовательских правок `vod_overrides`."""
+
+    def read_vod_overrides(self) -> dict[str, dict[str, Any]]: ...
+    def write_vod_overrides(self, overrides: dict[str, dict[str, Any]]) -> None: ...
+
+
+class VodNotificationsPort(Protocol):
+    """Узкий интерфейс уведомлений для событий VOD без привязки к Admin/Routes."""
+
+    def maybe_send_alert(
+        self,
+        kind: str,
+        text_msg: str,
+        cooldown_s: float = 3600.0,
+    ) -> bool: ...
+
+
+def is_safe_vod_name(value: str) -> bool:
+    """Проверяет, что имя файла или идентификатор VOD не содержит обхода путей и управляющих символов."""
+    if not value or len(value) > 200 or "\x00" in value:
+        return False
+    if (
+        value in {".", ".."}
+        or ".." in value
+        or "/" in value
+        or "\\" in value
+        or value.startswith((".", " "))
+        or value.endswith((".", " "))
+    ):
+        return False
+    return re.fullmatch(r"[\w. -]+", value, flags=re.UNICODE) is not None
+
+
+def vod_cache_stem(vod_id: str) -> str:
+    """Возвращает безопасное имя файла кэша для заданного `vod_id`."""
+    if re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", vod_id) and ".." not in vod_id:
+        return vod_id
+    prefix = re.sub(r"[^A-Za-z0-9_-]+", "_", vod_id)[:48].strip("_") or "vod"
+    digest = hashlib.sha1(vod_id.encode("utf-8")).hexdigest()[:12]
+    return f"{prefix}_{digest}"
+
+
+def parse_vod_chapters(raw_chapters: Any) -> list[dict[str, Any]]:
+    """Нормализует и сортирует главы VOD из `meta.json`."""
+    if not isinstance(raw_chapters, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in raw_chapters[:40]:
+        if isinstance(entry, dict):
+            sec = max(0, safe_int(entry.get("t") if "t" in entry else entry.get("time"), 0))
+            title = text(entry.get("title") or entry.get("label") or entry.get("name"), 120)
+            if title:
+                out.append({"t": sec, "title": title})
+    return sorted(out, key=lambda x: x["t"])
+
+
+def parse_vtt_seconds(raw_ts: str) -> float:
+    """Преобразует временную метку WebVTT (`HH:MM:SS.mmm`) в секунды."""
+    part = raw_ts.strip().replace(",", ".")
+    segs = part.split(":")
+    try:
+        if len(segs) == 3:
+            return int(segs[0]) * 3600 + int(segs[1]) * 60 + float(segs[2])
+        if len(segs) == 2:
+            return int(segs[0]) * 60 + float(segs[1])
+        return float(segs[0])
+    except ValueError:
+        return 0.0
+
+
+def parse_webvtt_cues(vtt_text: str) -> list[dict[str, Any]]:
+    """Разбирает WebVTT-субтитры в список реплик с таймкодами."""
+    cues: list[dict[str, Any]] = []
+    blocks = re.split(r"\r?\n\s*\r?\n", vtt_text.strip())
+    for block in blocks:
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if not lines or lines[0].upper().startswith(("WEBVTT", "NOTE", "STYLE")):
+            continue
+        ts_idx = 0 if "-->" in lines[0] else (1 if len(lines) > 1 and "-->" in lines[1] else -1)
+        if ts_idx < 0:
+            continue
+        start_s, _, end_rest = lines[ts_idx].partition("-->")
+        end_s = end_rest.strip().split()[0] if end_rest.strip() else "0"
+        cue_txt = " ".join(lines[ts_idx + 1 :]).strip()
+        if not cue_txt:
+            continue
+        cues.append(
+            {
+                "start": round(parse_vtt_seconds(start_s), 2),
+                "end": round(parse_vtt_seconds(end_s), 2),
+                "text": cue_txt[:300],
+            }
+        )
+    return cues[:6000]
+
+
+def atomic_write_jpeg(dest: Path, payload: bytes) -> bool:
+    """Атомарно записывает JPEG-превью через временный файл."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.stem}.{secrets.token_hex(4)}.jpg")
+    try:
+        tmp.write_bytes(payload)
+        tmp.replace(dest)
+        return True
+    except OSError:
+        return dest.is_file() and dest.stat().st_size > 1024
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def _apply_vod_override(
+    entry: dict[str, Any],
+    ov: dict[str, Any] | None,
+    *,
+    include_hidden: bool,
+) -> dict[str, Any] | None:
+    """Применяет `vod_overrides` к записи каталога и возвращает её либо `None` для скрытой записи."""
+    is_hidden = bool(ov and ov.get("hidden"))
+    if is_hidden and not include_hidden:
+        return None
+    out = dict(entry)
+    orig_title = str(out.get("title") or "")
+    orig_note = str(out.get("note") or "")
+    custom_title = text(ov.get("custom_title"), 260) if ov else ""
+    custom_note = text(ov.get("custom_note"), 180) if ov else ""
+    if custom_title:
+        out["title"] = custom_title
+    if custom_note:
+        out["note"] = custom_note
+    if include_hidden:
+        out["orig_title"] = orig_title
+        out["orig_note"] = orig_note
+        out["custom_title"] = custom_title
+        out["custom_note"] = custom_note
+        out["hidden"] = is_hidden
+    return out
+
+
+def _drive_row_to_vod_entry(row: dict[str, Any]) -> dict[str, Any]:
+    """Преобразует строку таблицы `drive_vods` в элемент публичного API-ответа."""
+    vid = str(row["id"])
+    q_vid = quote(vid, safe="")
+    drive_id = str(row["drive_id"])
+    thumb_drive_id = str(row.get("thumb_drive_id") or "")
+    chat_drive_id = str(row.get("chat_drive_id") or "")
+    folder_drive_id = str(row.get("folder_drive_id") or "")
+
+    raw_fallbacks: list[str] = []
+    if thumb_drive_id:
+        raw_fallbacks.append(f"https://drive.google.com/thumbnail?id={thumb_drive_id}&sz=w960")
+        raw_fallbacks.append(f"https://lh3.googleusercontent.com/d/{thumb_drive_id}=w960")
+    raw_fallbacks.append(f"https://drive.google.com/thumbnail?id={drive_id}&sz=w960")
+    raw_fallbacks.append(f"https://lh3.googleusercontent.com/d/{drive_id}=w960")
+    fallbacks = [f"/api/img?u={quote(u, safe='')}" for u in raw_fallbacks]
+
+    return {
+        "id": vid,
+        "source": "gdrive",
+        "drive_id": drive_id,
+        "folder_drive_id": folder_drive_id,
+        "title": row["title"],
+        "game": row.get("game") or "",
+        "duration_s": int(row.get("duration_s") or 0),
+        "started_at": row.get("started_at") or "",
+        "size_label": row.get("size_label") or "",
+        "note": row.get("note") or "",
+        "stream_url": f"/api/vods/{q_vid}/stream",
+        "download_url": f"/api/vods/{q_vid}/stream?download=1",
+        "embed_url": f"https://drive.google.com/file/d/{drive_id}/preview",
+        "view_url": (
+            f"https://drive.google.com/drive/folders/{folder_drive_id}"
+            if folder_drive_id
+            else f"https://drive.google.com/file/d/{drive_id}/view"
+        ),
+        "thumb_url": f"/api/vods/{q_vid}/thumb",
+        "thumb_fallbacks": fallbacks,
+        "has_chat": bool(chat_drive_id),
+        "has_transcript": bool(str(row.get("transcript_drive_id") or "").strip()),
+        "has_video": True,
+        "sort_key": row["sort_key"],
+    }
+
+
+def _local_folder_to_vod_entry(folder: Path) -> dict[str, Any] | None:
+    """Читает `meta.json` локальной папки записи и строит элемент каталога VOD."""
+    if not folder.is_dir() or not is_safe_vod_name(folder.name):
+        return None
+    meta_file = folder / "meta.json"
+    if not meta_file.is_file():
+        return None
+    try:
+        raw_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(raw_meta, dict):
+        return None
+
+    raw_vfile = text(raw_meta.get("video_file"), 120) or "video.mp4"
+    video_file = raw_vfile if is_safe_vod_name(raw_vfile) else "video.mp4"
+    raw_tfile = text(raw_meta.get("thumb_file"), 120) or "thumb.jpg"
+    thumb_file = raw_tfile if is_safe_vod_name(raw_tfile) else "thumb.jpg"
+    q_id = quote(folder.name, safe="")
+    return {
+        "id": folder.name,
+        "source": "local",
+        "title": text(raw_meta.get("title"), 260) or folder.name,
+        "game": text(raw_meta.get("game"), 120),
+        "duration_s": max(0, safe_int(raw_meta.get("duration_s"), 0)),
+        "started_at": text(raw_meta.get("started_at") or raw_meta.get("record_started_at"), 64),
+        "size_label": text(raw_meta.get("size_label"), 40),
+        "note": text(raw_meta.get("note"), 180),
+        "video_file": video_file,
+        "thumb_file": thumb_file,
+        "has_chat": (folder / "chat.jsonl").is_file(),
+        "has_transcript": any((folder / fn).is_file() for fn in ("transcript.vtt", "subtitles.vtt")),
+        "has_video": (folder / video_file).is_file() or (folder / "video.mp4").is_file(),
+        "has_thumb": (folder / thumb_file).is_file() or (folder / "thumb.jpg").is_file(),
+        "thumb_url": f"/api/vods/{q_id}/thumb",
+        "thumb_fallbacks": [],
+        "chapters": parse_vod_chapters(raw_meta.get("chapters")),
+        "sort_key": folder.name,
+    }
+
+
+class VodService:
+    """Координирует каталог VOD, локальные метаданные, `vod_overrides` и операции с превью."""
+
+    def __init__(
+        self,
+        vod_repository: VodRepositoryPort,
+        *,
+        kv_repo: VodOverridesPort,
+        settings_provider: Callable[[], Settings],
+        maybe_sync_fn: Callable[[bool], None] | None = None,
+        traffic_recorder: VodTrafficRecorder | None = None,
+        notifications: VodNotificationsPort | None = None,
+        now_fn: Callable[[], float] = time.time,
+    ) -> None:
+        self._repo = vod_repository
+        self._kv = kv_repo
+        self._settings_provider = settings_provider
+        self._maybe_sync_fn = maybe_sync_fn
+        self._traffic_recorder = traffic_recorder
+        self._notifications = notifications
+        self._now_fn = now_fn
+        self._thumb_locks_guard = threading.Lock()
+        self._thumb_locks: dict[str, threading.Lock] = {}
+
+    # ---------- Идентификаторы, локальные папки и превью-блокировки ----------
+
+    def is_safe_name(self, value: str) -> bool:
+        return is_safe_vod_name(value)
+
+    def vod_cache_stem(self, vod_id: str) -> str:
+        return vod_cache_stem(vod_id)
+
+    def find_local_vod(self, vod_id: str) -> Path | None:
+        if not is_safe_vod_name(vod_id):
+            return None
+        folder = self._settings_provider().record_dir / vod_id
+        return folder if folder.is_dir() else None
+
+    def resolve_video_file(self, folder: Path, filename: str = "video.mp4") -> Path | None:
+        if not is_safe_vod_name(filename):
+            return None
+        direct = folder / filename
+        if direct.is_file():
+            return direct
+        fallback = folder / "video.mp4"
+        return fallback if fallback.is_file() else None
+
+    def read_local_meta(self, vod_id: str) -> dict[str, Any] | None:
+        folder = self.find_local_vod(vod_id)
+        if not folder:
+            return None
+        return _local_folder_to_vod_entry(folder)
+
+    def get_thumb_lock(self, vod_id: str) -> threading.Lock:
+        with self._thumb_locks_guard:
+            if len(self._thumb_locks) > 512:
+                for k in list(self._thumb_locks.keys())[:256]:
+                    if not self._thumb_locks[k].locked():
+                        self._thumb_locks.pop(k, None)
+            lk = self._thumb_locks.get(vod_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._thumb_locks[vod_id] = lk
+            return lk
+
+    # ---------- Координация VodRepository ----------
+
+    def get_drive_vod(self, vod_id: str) -> dict[str, Any] | None:
+        if not is_safe_vod_name(vod_id):
+            return None
+        return self._repo.get_by_id(vod_id)
+
+    def resolve_drive_id(self, vod_id: str) -> str | None:
+        if not is_safe_vod_name(vod_id):
+            return None
+        return self._repo.get_drive_id(vod_id)
+
+    def list_folder_indexed(self) -> dict[str, dict[str, Any]]:
+        return self._repo.list_folder_indexed()
+
+    def upsert_vod(self, row_data: dict[str, Any]) -> None:
+        self._repo.upsert(row_data)
+
+    def delete_vod(self, vod_id: str) -> bool:
+        if not is_safe_vod_name(vod_id):
+            return False
+        return self._repo.delete_by_id(vod_id)
+
+    def apply_sync_batch(
+        self,
+        prepared_rows: Sequence[dict[str, Any]],
+        *,
+        delete_ids: Sequence[str] = (),
+    ) -> None:
+        self._repo.apply_sync_batch(prepared_rows, delete_ids=delete_ids)
+
+    # ---------- Каталог VOD и информация о конкретном VOD ----------
+
+    def list_vods(self, *, force_sync: bool = False, include_hidden: bool = False) -> list[dict[str, Any]]:
+        """Собирает каталог локальных и Drive VOD, применяет `vod_overrides` и сортирует по новизне."""
+        if force_sync and self._maybe_sync_fn is not None:
+            self._maybe_sync_fn(True)
+
+        vods_by_id: dict[str, dict[str, Any]] = {}
+        record_dir = self._settings_provider().record_dir
+        if record_dir.exists():
+            for folder in sorted(record_dir.iterdir(), reverse=True):
+                local_entry = _local_folder_to_vod_entry(folder)
+                if local_entry is not None:
+                    local_entry.pop("thumb_file", None)
+                    vods_by_id[local_entry["id"]] = local_entry
+
+        for r in self._repo.list_all():
+            vid = str(r["id"])
+            if vid in vods_by_id:
+                continue
+            vods_by_id[vid] = _drive_row_to_vod_entry(r)
+
+        overrides = self._kv.read_vod_overrides()
+        final_vods: list[dict[str, Any]] = []
+        for vid, entry in vods_by_id.items():
+            ov = overrides.get(vid) if isinstance(overrides.get(vid), dict) else None
+            resolved = _apply_vod_override(entry, ov, include_hidden=include_hidden)
+            if resolved is not None:
+                final_vods.append(resolved)
+
+        if not force_sync and self._maybe_sync_fn is not None:
+            self._maybe_sync_fn(False)
+        return sorted(final_vods, key=lambda x: str(x.get("sort_key") or x.get("id") or ""), reverse=True)
+
+    def get_vod(self, vod_id: str, *, include_hidden: bool = True) -> dict[str, Any] | None:
+        """Возвращает подробную запись конкретного VOD с учётом `vod_overrides` или `None`."""
+        if not is_safe_vod_name(vod_id):
+            return None
+        base_entry = self.read_local_meta(vod_id)
+        if base_entry is not None:
+            base_entry.pop("thumb_file", None)
+        else:
+            row = self._repo.get_by_id(vod_id)
+            if row is None:
+                return None
+            base_entry = _drive_row_to_vod_entry(row)
+
+        overrides = self._kv.read_vod_overrides()
+        ov = overrides.get(vod_id) if isinstance(overrides.get(vod_id), dict) else None
+        return _apply_vod_override(base_entry, ov, include_hidden=include_hidden)
+
+    # ---------- Пользовательские правки VOD (vod_overrides в KVRepository) ----------
+
+    def read_overrides(self) -> dict[str, dict[str, Any]]:
+        return self._kv.read_vod_overrides()
+
+    def override_vod(self, body: dict[str, Any]) -> tuple[int, dict[str, Any], str]:
+        """Применяет или сбрасывает пользовательские название, заметку и скрытие VOD."""
+        vod_id = text(body.get("vod_id"), 160)
+        if not is_safe_vod_name(vod_id):
+            return 400, {"error": "invalid_vod_id"}, ""
+
+        overrides = self._kv.read_vod_overrides()
+        if body.get("reset"):
+            overrides.pop(vod_id, None)
+            self._kv.write_vod_overrides(overrides)
+            return 200, {"ok": True, "vod_id": vod_id, "override": None}, f"Сброшены правки VOD {vod_id}"
+
+        custom_title = text(body.get("custom_title"), 260)
+        custom_note = text(body.get("custom_note"), 180)
+        hidden = bool(body.get("hidden"))
+        if not custom_title and not custom_note and not hidden:
+            overrides.pop(vod_id, None)
+        else:
+            overrides[vod_id] = {
+                "custom_title": custom_title,
+                "custom_note": custom_note,
+                "hidden": hidden,
+                "updated_at": int(self._now_fn()),
+            }
+        self._kv.write_vod_overrides(overrides)
+        detail = f"VOD {vod_id}: hidden={hidden}, note={bool(custom_note)}, title={bool(custom_title)}"
+        return 200, {"ok": True, "vod_id": vod_id, "override": overrides.get(vod_id)}, detail
+
+    def update_vod_override_fields(
+        self,
+        vod_id: str,
+        *,
+        custom_title: str | None = None,
+        custom_note: str | None = None,
+        hidden: bool | None = None,
+    ) -> tuple[int, dict[str, Any], str]:
+        """Точечно обновляет выбранные поля `vod_overrides` с сохранением остальных значений."""
+        existing = self._kv.read_vod_overrides().get(vod_id) or {}
+        payload = {
+            "vod_id": vod_id,
+            "custom_title": existing.get("custom_title", "") if custom_title is None else custom_title,
+            "custom_note": existing.get("custom_note", "") if custom_note is None else custom_note,
+            "hidden": bool(existing.get("hidden")) if hidden is None else bool(hidden),
+        }
+        return self.override_vod(payload)
+
+    def set_vod_visibility(self, vod_id: str, *, hidden: bool) -> tuple[int, dict[str, Any], str]:
+        """Скрывает или отображает VOD, не теряя пользовательские название и описание."""
+        return self.update_vod_override_fields(vod_id, hidden=hidden)
+
+    # ---------- Операции с превью и thumbnail overrides ----------
+
+    def resolve_thumb_cache_path(self, vod_id: str) -> Path:
+        return self._settings_provider().thumb_cache_dir / f"{vod_cache_stem(vod_id)}.jpg"
+
+    def resolve_legacy_thumb_cache_path(self, vod_id: str) -> Path:
+        return self._settings_provider().thumb_cache_dir / f"thumb_{vod_cache_stem(vod_id)}.jpg"
+
+    def has_cached_thumb(self, vod_id: str) -> bool:
+        return self.resolve_thumb_cache_path(vod_id).is_file() or self.resolve_legacy_thumb_cache_path(vod_id).is_file()
+
+    def resolve_thumb_upload_target(self, vod_id: str) -> Path | None:
+        """Возвращает путь сохранения превью (локальная папка или кэш Drive VOD) либо `None`."""
+        if not is_safe_vod_name(vod_id):
+            return None
+        folder = self.find_local_vod(vod_id)
+        if folder:
+            return folder / "thumb.jpg"
+        if self.resolve_drive_id(vod_id):
+            return self.resolve_thumb_cache_path(vod_id)
+        return None
+
+    def save_client_thumb(
+        self,
+        vod_id: str,
+        raw: bytes,
+        *,
+        force_override: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        """Проверяет JPEG и атомарно сохраняет клиентское/ручное превью VOD."""
+        dest = self.resolve_thumb_upload_target(vod_id)
+        if dest is None:
+            return 404, {"error": "not found"}
+        if not force_override and dest.is_file() and dest.stat().st_size > 1024:
+            return 200, {"cached": True, "already": True}
+        if len(raw) < 1024 or len(raw) > 524288:
+            return 400, {"error": "invalid_size"}
+        if raw[:3] != b"\xff\xd8\xff" or raw[-2:] != b"\xff\xd9":
+            return 400, {"error": "invalid_jpeg"}
+        with self.get_thumb_lock(vod_id):
+            if force_override or not (dest.is_file() and dest.stat().st_size > 1024):
+                atomic_write_jpeg(dest, raw)
+        return 200, {"cached": True}
+
+    def reset_vod_thumbs(self, raw_vod_id: Any) -> tuple[int, dict[str, Any], str]:
+        """Сбрасывает кэшированное превью конкретного VOD или весь каталог превью."""
+        thumb_dir = self._settings_provider().thumb_cache_dir
+        target = text(raw_vod_id, 160)
+        removed = 0
+        if target == "all":
+            if thumb_dir.is_dir():
+                for p in thumb_dir.glob("*.jpg"):
+                    if p.is_file() and not p.name.startswith("."):
+                        try:
+                            p.unlink()
+                            removed += 1
+                        except OSError:
+                            pass
+            return 200, {"ok": True, "removed": removed}, f"Сброшены все превью ({removed} шт.)"
+
+        if not is_safe_vod_name(target):
+            return 400, {"error": "invalid_vod_id"}, ""
+        for cand in (self.resolve_thumb_cache_path(target), self.resolve_legacy_thumb_cache_path(target)):
+            if cand.is_file():
+                try:
+                    cand.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+        return 200, {"ok": True, "removed": removed}, f"Сброшено превью {target}"
+
+    # ---------- Аналитика и уведомления ----------
+
+    def record_stream_traffic(self, vod_id: str, byte_count: int) -> None:
+        if self._traffic_recorder is not None:
+            self._traffic_recorder(vod_id, byte_count)
+
+    def notify_alert(self, kind: str, message: str, *, cooldown_s: float = 3600.0) -> bool:
+        if self._notifications is None:
+            return False
+        return bool(self._notifications.maybe_send_alert(kind, message, cooldown_s=cooldown_s))

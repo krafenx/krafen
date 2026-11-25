@@ -80,12 +80,14 @@ from krafen_app.services import analytics_service as _analytics_svc_mod
 from krafen_app.services import backup_service as _backup_svc_mod
 from krafen_app.services import collections_service as _col_svc_mod
 from krafen_app.services import list_import_service as _list_import_mod
+from krafen_app.services import vod_service as _vod_svc_mod
 from krafen_app.services.admin_service import AdminService
 from krafen_app.services.analytics_service import AnalyticsService, VodTrafficRecorder
 from krafen_app.services.backup_service import BackupService
 from krafen_app.services.collections_service import CollectionsService
 from krafen_app.services.list_import_service import ListImportService
 from krafen_app.services.suggestions_service import SuggestionsService
+from krafen_app.services.vod_service import VodService
 from krafen_app.services.wrapped_service import CompositeWrappedSourceProvider, WrappedService
 
 try:
@@ -1251,6 +1253,14 @@ _analytics_service = AnalyticsService(
     country_labels=_COUNTRY_LABELS,
 )
 _vod_traffic_recorder: VodTrafficRecorder = _analytics_service.record_vod_stream_bytes
+_vod_service = VodService(
+    _vod_repo,
+    kv_repo=_kv_repo,
+    settings_provider=lambda: _SETTINGS,
+    maybe_sync_fn=lambda force: maybe_sync_drive_vods(force=force),
+    traffic_recorder=_vod_traffic_recorder,
+    notifications=_notifications,
+)
 _analytics_buf_lock = _analytics_service.buf_lock
 _buf_daily = _analytics_service.buf_daily
 _buf_hourly = _analytics_service.buf_hourly
@@ -1325,17 +1335,15 @@ _admin_service = AdminService(
     analytics_service=_analytics_service,
     collections_service=_collections_service,
     suggestions_service=_suggestions_service,
+    vod_service=_vod_service,
     auth_repo=_kv_repo,
     kv_repo=_kv_repo,
     api_cache=_api_cache,
     rate_buckets_count_fn=lambda: len(_rate_buckets),
-    list_vods_fn=lambda **kw: list_vods(**kw),
-    vod_cache_stem_fn=lambda vid: _vod_cache_stem(vid),
     sync_drive_vods_fn=lambda fid, force: _sync_drive_vods_worker(fid, force=force),
     drive_sync_ts_provider=lambda: _drive_sync_ts,
     set_drive_sync_ts_fn=_set_drive_sync_ts,
     recorder_alive_fn=lambda: bool(_ACTIVE_REC_PROC is not None and _ACTIVE_REC_PROC.poll() is None),
-    safe_name_fn=lambda v: safe_name(v),
     send_tg_message_fn=lambda msg: _notifications.send_message(msg),
 )
 
@@ -3528,27 +3536,8 @@ def proxy_external_image(request: Request, u: str = "") -> Response:
 # ----------------------------- VOD архив -----------------------------
 
 
-def safe_name(value: str) -> bool:
-    if not value or len(value) > 200 or "\x00" in value:
-        return False
-    if (
-        value in {".", ".."}
-        or ".." in value
-        or "/" in value
-        or "\\" in value
-        or value.startswith((".", " "))
-        or value.endswith((".", " "))
-    ):
-        return False
-    return re.fullmatch(r"[\w. -]+", value, flags=re.UNICODE) is not None
-
-
-def _vod_cache_stem(vod_id: str) -> str:
-    if re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", vod_id) and ".." not in vod_id:
-        return vod_id
-    prefix = re.sub(r"[^A-Za-z0-9_-]+", "_", vod_id)[:48].strip("_") or "vod"
-    digest = hashlib.sha1(vod_id.encode("utf-8")).hexdigest()[:12]
-    return f"{prefix}_{digest}"
+safe_name = _vod_svc_mod.is_safe_vod_name
+_vod_cache_stem = _vod_svc_mod.vod_cache_stem
 
 
 def _format_size_bytes(num_bytes: int | float) -> str:
@@ -3839,7 +3828,7 @@ def _download_gdrive_small_bytes(drive_id: str, max_bytes: int = 8 * 1024 * 1024
 
 
 def _upsert_drive_vod(row_data: dict[str, Any]) -> None:
-    _vod_repo.upsert(row_data)
+    _vod_service.upsert_vod(row_data)
 
 
 def _inspect_drive_vod_subfolder(
@@ -3994,7 +3983,7 @@ def _sync_drive_vods_worker(folder_id: str, force: bool = False) -> None:
             return
         _drive_sync_failures = 0
 
-        existing_rows = _vod_repo.list_folder_indexed()
+        existing_rows = _vod_service.list_folder_indexed()
 
         prepared_rows: list[dict[str, Any]] = []
         seen_folder_ids: set[str] = set()
@@ -4049,7 +4038,7 @@ def _sync_drive_vods_worker(folder_id: str, force: bool = False) -> None:
             if top_entries
             else []
         )
-        _vod_repo.apply_sync_batch(prepared_rows, delete_ids=delete_ids)
+        _vod_service.apply_sync_batch(prepared_rows, delete_ids=delete_ids)
     except Exception:
         pass
     finally:
@@ -4090,147 +4079,19 @@ def maybe_sync_drive_vods(force: bool = False) -> None:
         threading.Thread(target=_sync_drive_vods_worker, args=(GDRIVE_FOLDER_ID, False), daemon=True).start()
 
 
-def _parse_vod_chapters(raw_chapters: Any) -> list[dict[str, Any]]:
-    if not isinstance(raw_chapters, list):
-        return []
-    out: list[dict[str, Any]] = []
-    for entry in raw_chapters[:40]:
-        if isinstance(entry, dict):
-            sec = max(0, _safe_int(entry.get("t") if "t" in entry else entry.get("time"), 0))
-            title = text(entry.get("title") or entry.get("label") or entry.get("name"), 120)
-            if title:
-                out.append({"t": sec, "title": title})
-    return sorted(out, key=lambda x: x["t"])
+_parse_vod_chapters = _vod_svc_mod.parse_vod_chapters
 
 
 def list_vods(force_sync: bool = False, *, include_hidden: bool = False) -> list[dict[str, Any]]:
-    if force_sync:
-        maybe_sync_drive_vods(force=True)
-
-    vods_by_id: dict[str, dict[str, Any]] = {}
-
-    if RECORD_DIR.exists():
-        for folder in sorted(RECORD_DIR.iterdir(), reverse=True):
-            if not folder.is_dir() or not safe_name(folder.name):
-                continue
-            meta_file = folder / "meta.json"
-            if not meta_file.is_file():
-                continue
-            try:
-                raw_meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            if not isinstance(raw_meta, dict):
-                continue
-            raw_vfile = text(raw_meta.get("video_file"), 120) or "video.mp4"
-            video_file = raw_vfile if safe_name(raw_vfile) else "video.mp4"
-            raw_tfile = text(raw_meta.get("thumb_file"), 120) or "thumb.jpg"
-            thumb_file = raw_tfile if safe_name(raw_tfile) else "thumb.jpg"
-            q_id = quote(folder.name, safe="")
-            vods_by_id[folder.name] = {
-                "id": folder.name,
-                "source": "local",
-                "title": text(raw_meta.get("title"), 260) or folder.name,
-                "game": text(raw_meta.get("game"), 120),
-                "duration_s": max(0, _safe_int(raw_meta.get("duration_s"), 0)),
-                "started_at": text(raw_meta.get("started_at") or raw_meta.get("record_started_at"), 64),
-                "size_label": text(raw_meta.get("size_label"), 40),
-                "note": text(raw_meta.get("note"), 180),
-                "video_file": video_file,
-                "has_chat": (folder / "chat.jsonl").is_file(),
-                "has_transcript": any((folder / fn).is_file() for fn in ("transcript.vtt", "subtitles.vtt")),
-                "has_video": (folder / video_file).is_file() or (folder / "video.mp4").is_file(),
-                "has_thumb": (folder / thumb_file).is_file() or (folder / "thumb.jpg").is_file(),
-                "thumb_url": f"/api/vods/{q_id}/thumb",
-                "thumb_fallbacks": [],
-                "chapters": _parse_vod_chapters(raw_meta.get("chapters")),
-                "sort_key": folder.name,
-            }
-
-    for r in _vod_repo.list_all():
-        vid = r["id"]
-        if vid in vods_by_id:
-            continue
-        q_vid = quote(vid, safe="")
-        drive_id = r["drive_id"]
-        thumb_drive_id = r["thumb_drive_id"] or ""
-        chat_drive_id = r["chat_drive_id"] or ""
-        folder_drive_id = r["folder_drive_id"] or ""
-
-        raw_fallbacks: list[str] = []
-        if thumb_drive_id:
-            raw_fallbacks.append(f"https://drive.google.com/thumbnail?id={thumb_drive_id}&sz=w960")
-            raw_fallbacks.append(f"https://lh3.googleusercontent.com/d/{thumb_drive_id}=w960")
-        raw_fallbacks.append(f"https://drive.google.com/thumbnail?id={drive_id}&sz=w960")
-        raw_fallbacks.append(f"https://lh3.googleusercontent.com/d/{drive_id}=w960")
-        fallbacks = [f"/api/img?u={quote(u, safe='')}" for u in raw_fallbacks]
-
-        vods_by_id[vid] = {
-            "id": vid,
-            "source": "gdrive",
-            "drive_id": drive_id,
-            "folder_drive_id": folder_drive_id,
-            "title": r["title"],
-            "game": r["game"] or "",
-            "duration_s": int(r["duration_s"] or 0),
-            "started_at": r["started_at"] or "",
-            "size_label": r["size_label"] or "",
-            "note": r["note"] or "",
-            "stream_url": f"/api/vods/{q_vid}/stream",
-            "download_url": f"/api/vods/{q_vid}/stream?download=1",
-            "embed_url": f"https://drive.google.com/file/d/{drive_id}/preview",
-            "view_url": (
-                f"https://drive.google.com/drive/folders/{folder_drive_id}"
-                if folder_drive_id
-                else f"https://drive.google.com/file/d/{drive_id}/view"
-            ),
-            "thumb_url": f"/api/vods/{q_vid}/thumb",
-            "thumb_fallbacks": fallbacks,
-            "has_chat": bool(chat_drive_id),
-            "has_transcript": bool((r.get("transcript_drive_id") or "").strip()),
-            "has_video": True,
-            "sort_key": r["sort_key"],
-        }
-
-    overrides = read_vod_overrides()
-    final_vods: list[dict[str, Any]] = []
-    for vid, entry in vods_by_id.items():
-        ov = overrides.get(vid) if isinstance(overrides.get(vid), dict) else None
-        is_hidden = bool(ov and ov.get("hidden"))
-        if is_hidden and not include_hidden:
-            continue
-        orig_title = str(entry.get("title") or "")
-        orig_note = str(entry.get("note") or "")
-        custom_title = text(ov.get("custom_title"), 260) if ov else ""
-        custom_note = text(ov.get("custom_note"), 180) if ov else ""
-        if custom_title:
-            entry["title"] = custom_title
-        if custom_note:
-            entry["note"] = custom_note
-        if include_hidden:
-            entry["orig_title"] = orig_title
-            entry["orig_note"] = orig_note
-            entry["custom_title"] = custom_title
-            entry["custom_note"] = custom_note
-            entry["hidden"] = is_hidden
-        final_vods.append(entry)
-
-    if not force_sync:
-        maybe_sync_drive_vods(force=False)
-    return sorted(final_vods, key=lambda x: str(x.get("sort_key") or x.get("id") or ""), reverse=True)
+    return _vod_service.list_vods(force_sync=force_sync, include_hidden=include_hidden)
 
 
 def find_vod(vod_id: str) -> Path | None:
-    if not safe_name(vod_id):
-        return None
-    folder = RECORD_DIR / vod_id
-    return folder if folder.is_dir() else None
+    return _vod_service.find_local_vod(vod_id)
 
 
 def _get_drive_vod_row(vod_id: str) -> dict[str, Any] | None:
-    if not safe_name(vod_id):
-        return None
-    return _vod_repo.get_by_id(vod_id)
+    return _vod_service.get_drive_vod(vod_id)
 
 
 @app.get("/api/vods")
@@ -4284,41 +4145,8 @@ def vod_chat(vod_id: str, request: Request):
     return FileResponse(cached_chat, media_type=MIME[".jsonl"], headers=pub_chat_headers)
 
 
-def _parse_vtt_seconds(raw_ts: str) -> float:
-    parts = raw_ts.strip().replace(",", ".").split(":")
-    try:
-        if len(parts) == 3:
-            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
-        if len(parts) == 2:
-            return int(parts[0]) * 60 + float(parts[1])
-        return float(parts[0])
-    except ValueError:
-        return 0.0
-
-
-def _parse_webvtt_cues(vtt_text: str) -> list[dict[str, Any]]:
-    cues: list[dict[str, Any]] = []
-    blocks = re.split(r"\r?\n\s*\r?\n", vtt_text.strip())
-    for block in blocks:
-        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
-        if not lines or lines[0].upper().startswith(("WEBVTT", "NOTE", "STYLE")):
-            continue
-        ts_idx = 0 if "-->" in lines[0] else (1 if len(lines) > 1 and "-->" in lines[1] else -1)
-        if ts_idx < 0:
-            continue
-        start_s, _, end_rest = lines[ts_idx].partition("-->")
-        end_s = end_rest.strip().split()[0] if end_rest.strip() else "0"
-        cue_txt = " ".join(lines[ts_idx + 1 :]).strip()
-        if not cue_txt:
-            continue
-        cues.append(
-            {
-                "start": round(_parse_vtt_seconds(start_s), 2),
-                "end": round(_parse_vtt_seconds(end_s), 2),
-                "text": cue_txt[:300],
-            }
-        )
-    return cues[:6000]
+_parse_vtt_seconds = _vod_svc_mod.parse_vtt_seconds
+_parse_webvtt_cues = _vod_svc_mod.parse_webvtt_cues
 
 
 @app.get("/api/vods/{vod_id}/transcript")
@@ -4357,13 +4185,7 @@ def vod_transcript(vod_id: str, request: Request, format: str = "json") -> Respo
 
 
 def video_file_for(folder: Path, filename: str) -> Path | None:
-    if not safe_name(filename):
-        return None
-    direct = folder / filename
-    if direct.is_file():
-        return direct
-    fallback = folder / "video.mp4"
-    return fallback if fallback.is_file() else None
+    return _vod_service.resolve_video_file(folder, filename)
 
 
 @app.api_route("/vods/{vod_id}/{filename}", methods=["GET", "HEAD"])
@@ -4431,36 +4253,9 @@ def vod_video(vod_id: str, filename: str, request: Request) -> Response:
 _gdrive_uuid_cache: dict[str, tuple[float, str]] = {}
 _gdrive_uuid_lock = threading.Lock()
 _gdrive_unreachable_until: float = 0.0
-_thumb_locks_guard = threading.Lock()
-_thumb_locks: dict[str, threading.Lock] = {}
 _thumb_sem = threading.BoundedSemaphore(2)
-
-
-def _get_thumb_lock(vod_id: str) -> threading.Lock:
-    with _thumb_locks_guard:
-        if len(_thumb_locks) > 512:
-            for k in list(_thumb_locks.keys())[:256]:
-                if not _thumb_locks[k].locked():
-                    _thumb_locks.pop(k, None)
-        lk = _thumb_locks.get(vod_id)
-        if lk is None:
-            lk = threading.Lock()
-            _thumb_locks[vod_id] = lk
-        return lk
-
-
-def _atomic_write_bytes(dest: Path, payload: bytes) -> bool:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f".{dest.stem}.{secrets.token_hex(4)}.jpg")
-    try:
-        tmp.write_bytes(payload)
-        tmp.replace(dest)
-        return True
-    except OSError:
-        return dest.is_file() and dest.stat().st_size > 1024
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
+_get_thumb_lock = _vod_service.get_thumb_lock
+_atomic_write_bytes = _vod_svc_mod.atomic_write_jpeg
 
 
 def _find_ffmpeg_bin() -> str | None:
@@ -4656,36 +4451,19 @@ async def cache_client_vod_thumb(vod_id: str, request: Request) -> JSONResponse:
     require_admin(request, DEFAULT_PROFILE)
     rate_limit(request, "vod_thumb_cache", 24, 60)
 
-    folder = find_vod(vod_id)
-    if folder:
-        dest = folder / "thumb.jpg"
-    elif _resolve_drive_id(vod_id):
-        dest = THUMB_CACHE_DIR / f"{_vod_cache_stem(vod_id)}.jpg"
-    else:
+    dest = _vod_service.resolve_thumb_upload_target(vod_id)
+    if dest is None:
         return j({"error": "not found"}, 404)
-
     if dest.is_file() and dest.stat().st_size > 1024:
         return j({"cached": True, "already": True})
 
     raw = await request.body()
-    if len(raw) < 1024 or len(raw) > 524288:
-        return j({"error": "invalid_size"}, 400)
-    if raw[:3] != b"\xff\xd8\xff" or raw[-2:] != b"\xff\xd9":
-        return j({"error": "invalid_jpeg"}, 400)
-
-    def _save_thumb_sync() -> None:
-        with _get_thumb_lock(vod_id):
-            if not (dest.is_file() and dest.stat().st_size > 1024):
-                _atomic_write_bytes(dest, raw)
-
-    await asyncio.to_thread(_save_thumb_sync)
-    return j({"cached": True})
+    status, payload = await asyncio.to_thread(_vod_service.save_client_thumb, vod_id, raw)
+    return j(payload, status)
 
 
 def _resolve_drive_id(vod_id: str) -> str | None:
-    if not safe_name(vod_id):
-        return None
-    return _vod_repo.get_drive_id(vod_id)
+    return _vod_service.resolve_drive_id(vod_id)
 
 
 @app.api_route("/api/vods/{vod_id}/stream", methods=["GET", "HEAD"])

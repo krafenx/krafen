@@ -29,6 +29,7 @@ from krafen_app.security.url_safety import (
 from krafen_app.services.analytics_service import AnalyticsService
 from krafen_app.services.collections_service import CollectionsService
 from krafen_app.services.suggestions_service import SuggestionsService
+from krafen_app.services.vod_service import VodService
 
 LOG_REDACT_RE = re.compile(
     r"(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9_]+)",
@@ -43,8 +44,6 @@ class AuthTokensPort(Protocol):
 
 class KVStorePort(Protocol):
     def get(self, key: str, default: Any = None) -> Any: ...
-    def read_vod_overrides(self) -> dict[str, dict[str, Any]]: ...
-    def write_vod_overrides(self, overrides: dict[str, dict[str, Any]]) -> None: ...
 
 
 def dir_usage_stats(directory: Path, pattern: str = "*") -> dict[str, int]:
@@ -127,17 +126,15 @@ class AdminService:
         analytics_service: AnalyticsService,
         collections_service: CollectionsService,
         suggestions_service: SuggestionsService,
+        vod_service: VodService,
         auth_repo: AuthTokensPort,
         kv_repo: KVStorePort,
         api_cache: ApiCache,
         rate_buckets_count_fn: Callable[[], int],
-        list_vods_fn: Callable[..., list[dict[str, Any]]],
-        vod_cache_stem_fn: Callable[[str], str],
         sync_drive_vods_fn: Callable[[str, bool], None],
         drive_sync_ts_provider: Callable[[], float],
         set_drive_sync_ts_fn: Callable[[float], None],
         recorder_alive_fn: Callable[[], bool],
-        safe_name_fn: Callable[[str], bool],
         send_tg_message_fn: Callable[[str], tuple[bool, str]],
         now_fn: Callable[[], float] = time.time,
     ) -> None:
@@ -145,17 +142,15 @@ class AdminService:
         self._analytics = analytics_service
         self._collections = collections_service
         self._suggestions = suggestions_service
+        self._vods = vod_service
         self._auth = auth_repo
         self._kv = kv_repo
         self._api_cache = api_cache
         self._rate_buckets_count_fn = rate_buckets_count_fn
-        self._list_vods_fn = list_vods_fn
-        self._vod_cache_stem_fn = vod_cache_stem_fn
         self._sync_drive_vods_fn = sync_drive_vods_fn
         self._drive_sync_ts_provider = drive_sync_ts_provider
         self._set_drive_sync_ts_fn = set_drive_sync_ts_fn
         self._recorder_alive_fn = recorder_alive_fn
-        self._safe_name_fn = safe_name_fn
         self._send_tg_message_fn = send_tg_message_fn
         self._now_fn = now_fn
 
@@ -274,7 +269,7 @@ class AdminService:
 
     def get_vod_summary(self, vod_stat_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
         settings = self._settings_provider()
-        all_vods = self._list_vods_fn(force_sync=False, include_hidden=True)
+        all_vods = self._vods.list_vods(force_sync=False, include_hidden=True)
         enriched_vods: list[dict[str, Any]] = []
         tot_vod_plays = 0
         tot_vod_dls = 0
@@ -289,8 +284,7 @@ class AdminService:
             tot_vod_plays += plays
             tot_vod_dls += dls
             tot_vod_bytes += b_streamed
-            stem = self._vod_cache_stem_fn(vid)
-            has_cached_thumb = (settings.thumb_cache_dir / f"thumb_{stem}.jpg").is_file()
+            has_cached_thumb = self._vods.has_cached_thumb(vid)
             enriched_vods.append(
                 {
                     "id": vid,
@@ -590,57 +584,14 @@ class AdminService:
             return 400, {"error": "gdrive_not_configured"}, 0
         self._set_drive_sync_ts_fn(self._now_fn())
         self._sync_drive_vods_fn(folder_id, True)
-        vods = self._list_vods_fn(force_sync=False, include_hidden=True)
+        vods = self._vods.list_vods(force_sync=False, include_hidden=True)
         return 200, {"ok": True, "count": len(vods)}, len(vods)
 
     def override_vod(self, body: dict[str, Any]) -> tuple[int, dict[str, Any], str]:
-        vod_id = text(body.get("vod_id"), 160)
-        if not self._safe_name_fn(vod_id):
-            return 400, {"error": "invalid_vod_id"}, ""
-
-        overrides = self._kv.read_vod_overrides()
-        if body.get("reset"):
-            overrides.pop(vod_id, None)
-            self._kv.write_vod_overrides(overrides)
-            return 200, {"ok": True, "vod_id": vod_id, "override": None}, f"Сброшены правки VOD {vod_id}"
-
-        custom_title = text(body.get("custom_title"), 260)
-        custom_note = text(body.get("custom_note"), 180)
-        hidden = bool(body.get("hidden"))
-        if not custom_title and not custom_note and not hidden:
-            overrides.pop(vod_id, None)
-        else:
-            overrides[vod_id] = {
-                "custom_title": custom_title,
-                "custom_note": custom_note,
-                "hidden": hidden,
-                "updated_at": int(self._now_fn()),
-            }
-        self._kv.write_vod_overrides(overrides)
-        detail = f"VOD {vod_id}: hidden={hidden}, note={bool(custom_note)}, title={bool(custom_title)}"
-        return 200, {"ok": True, "vod_id": vod_id, "override": overrides.get(vod_id)}, detail
+        return self._vods.override_vod(body)
 
     def reset_vod_thumbs(self, raw_vod_id: Any) -> tuple[int, dict[str, Any], str]:
-        thumb_dir = self._settings_provider().thumb_cache_dir
-        target = text(raw_vod_id, 160)
-        removed = 0
-        if target == "all":
-            if thumb_dir.is_dir():
-                for p in thumb_dir.glob("thumb_*.jpg"):
-                    with contextlib.suppress(OSError):
-                        p.unlink()
-                        removed += 1
-            return 200, {"ok": True, "removed": removed}, f"Сброшены все превью ({removed} шт.)"
-
-        if not self._safe_name_fn(target):
-            return 400, {"error": "invalid_vod_id"}, ""
-        stem = self._vod_cache_stem_fn(target)
-        tpath = thumb_dir / f"thumb_{stem}.jpg"
-        if tpath.is_file():
-            with contextlib.suppress(OSError):
-                tpath.unlink()
-                removed = 1
-        return 200, {"ok": True, "removed": removed}, f"Сброшено превью {target}"
+        return self._vods.reset_vod_thumbs(raw_vod_id)
 
     def clear_cache(self, raw_target: Any) -> dict[str, Any]:
         settings = self._settings_provider()
