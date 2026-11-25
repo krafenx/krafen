@@ -71,6 +71,8 @@ from krafen_app.repositories.db import analytics_db_lock as _analytics_db_lock
 from krafen_app.repositories.db import db_lock as _db_lock
 from krafen_app.repositories.db import sqlite_connect
 from krafen_app.repositories.kv_repository import KVRepository
+from krafen_app.repositories.suggestions_repository import SuggestionsRepository
+from krafen_app.routes.admin import create_admin_router
 from krafen_app.routes.analytics import create_analytics_router, handle_http_telemetry
 from krafen_app.routes.collections import create_collections_router
 from krafen_app.security import csrf as _csrf_mod
@@ -80,12 +82,17 @@ from krafen_app.security.csrf import SecurityContext, security_headers
 from krafen_app.security.rate_limit import RateLimiter
 from krafen_app.security.sessions import SessionManager, b64url, b64url_decode, constant_time_equal
 from krafen_app.security.url_safety import clean_url, text
+from krafen_app.services import admin_service as _admin_svc_mod
 from krafen_app.services import analytics_service as _analytics_svc_mod
+from krafen_app.services import backup_service as _backup_svc_mod
 from krafen_app.services import collections_service as _col_svc_mod
+from krafen_app.services.admin_service import AdminService
 from krafen_app.services.analytics_service import AnalyticsService, VodTrafficRecorder
 from krafen_app.services.analytics_service import BOT_UA_RE as _BOT_UA_RE
 from krafen_app.services.analytics_service import TRACKED_PAGES as _TRACKED_PAGES
+from krafen_app.services.backup_service import BackupService
 from krafen_app.services.collections_service import CollectionsService
+from krafen_app.services.wrapped_service import WrappedService
 
 try:
     from cryptography.hazmat.primitives import serialization as _crypto_ser
@@ -1198,8 +1205,6 @@ MAX_WATCHLIST_RATING = config.MAX_WATCHLIST_RATING
 MIME = config.MIME
 LIST_SPECS = config.LIST_SPECS
 
-_list_cache_lock = threading.Lock()
-_list_cache: dict[str, dict[str, Any]] = {}
 _api_cache_lock = threading.Lock()
 _api_cache: dict[str, tuple[float, int, dict[str, Any]]] = {}
 _twitch_token: dict[str, Any] = {}
@@ -1211,9 +1216,10 @@ _collections_repo = CollectionsRepository(lambda: DB_PATH, lock=_db_lock)
 _collections_service = CollectionsService(
     _collections_repo,
     list_specs=LIST_SPECS,
-    cache=_list_cache,
-    cache_lock=_list_cache_lock,
 )
+_list_cache = _collections_service._cache
+_list_cache_lock = _collections_service._cache_lock
+_suggestions_repo = SuggestionsRepository(lambda: DB_PATH, lock=_db_lock)
 _session_mgr = SessionManager(
     _auth_repo,
     secret_key_provider=lambda: get_secret_key(),
@@ -1262,6 +1268,58 @@ _buf_devices = _analytics_service.buf_devices
 _buf_vods = _analytics_service.buf_vods
 _active_visitors = _analytics_service.active_visitors
 _recent_vod_events = _analytics_service.recent_vod_events
+
+
+def _set_drive_sync_ts(ts: float) -> None:
+    global _drive_sync_ts
+    with _drive_sync_lock:
+        _drive_sync_ts = ts
+
+
+_wrapped_service = WrappedService(
+    _collections_repo,
+    analytics_repository=_analytics_repo,
+    analytics_service=_analytics_service,
+)
+_backup_service = BackupService(
+    root_dir=lambda: ROOT,
+    db_path_provider=lambda: DB_PATH,
+    analytics_db_path_provider=lambda: ANALYTICS_DB_PATH,
+    img_cache_dir_provider=lambda: IMG_CACHE_DIR,
+    collections_service=_collections_service,
+    kv_repo=_kv_repo,
+    list_specs=LIST_SPECS,
+    safe_name_fn=lambda v: safe_name(v),
+    tg_bot_token_provider=lambda: TELEGRAM_BOT_TOKEN,
+    tg_chat_id_provider=lambda: TELEGRAM_ADMIN_CHAT_ID,
+    tg_backup_daily_provider=lambda: TG_BACKUP_DAILY,
+    audit_log_fn=lambda req, action, status="ok", detail="": _analytics_service.log_admin_event(req, action, status, detail),
+)
+_admin_service = AdminService(
+    settings_provider=lambda: _SETTINGS,
+    analytics_service=_analytics_service,
+    collections_service=_collections_service,
+    suggestions_repo=_suggestions_repo,
+    auth_repo=_auth_repo,
+    kv_repo=_kv_repo,
+    api_cache=_api_cache,
+    api_cache_lock=_api_cache_lock,
+    rate_buckets_count_fn=lambda: len(_rate_buckets),
+    list_vods_fn=lambda **kw: list_vods(**kw),
+    vod_cache_stem_fn=lambda vid: _vod_cache_stem(vid),
+    sync_drive_vods_fn=lambda fid, force: _sync_drive_vods_worker(fid, force=force),
+    drive_sync_ts_provider=lambda: _drive_sync_ts,
+    set_drive_sync_ts_fn=_set_drive_sync_ts,
+    recorder_alive_fn=lambda: bool(_ACTIVE_REC_PROC is not None and _ACTIVE_REC_PROC.poll() is None),
+    safe_name_fn=lambda v: safe_name(v),
+    send_tg_message_fn=lambda msg: _notifications.send_message(msg),
+    maybe_send_tg_alert_fn=lambda kind, msg, cooldown_s=3600.0: _notifications.maybe_send_alert(
+        kind, msg, cooldown_s=cooldown_s
+    ),
+    search_igdb_fn=lambda q: search_igdb(q),
+    search_shikimori_fn=lambda q: search_shikimori(q),
+    search_tmdb_fn=lambda q, tp: search_tmdb(q, tp),
+)
 
 
 # ----------------------------- SQLite хранилище (делегировано в krafen_app.repositories) -----------------------------
@@ -1809,175 +1867,42 @@ app.include_router(
         json_response=j,
     )
 )
-app.include_router(create_analytics_router(_analytics_service))
+app.include_router(
+    create_analytics_router(
+        _analytics_service,
+        wrapped_service=_wrapped_service,
+        request_profile=request_profile,
+        json_response=j,
+    )
+)
+app.include_router(
+    create_admin_router(
+        _admin_service,
+        _backup_service,
+        auth_repo=_auth_repo,
+        request_profile=request_profile,
+        require_same_origin=require_same_origin,
+        require_admin=require_admin,
+        verify_session=verify_session,
+        create_session=create_session,
+        revoke_session=revoke_session,
+        cookie_header=cookie_header,
+        rate_limit=rate_limit,
+        check_failed_login_guard=_check_admin_failed_login_guard,
+        record_failed_login=_record_admin_failed_login,
+        log_admin_event=log_admin_event,
+        json_response=j,
+        profile_passwords_provider=lambda: PROFILE_PASSWORDS,
+        session_ttl_provider=lambda: SESSION_TTL_SECONDS,
+        server_started_at=_SERVER_STARTED_AT,
+        perform_update_fn=perform_github_update,
+        reexec_fn=_reexec_current_process,
+    )
+)
 
 
 def get_wrapped_stats(owner: str = "krafen", target_year: str = "all") -> dict[str, Any]:
-    with _db_lock, db_connect() as conn:
-        w_rows = conn.execute(
-            "SELECT title, title_ru, year, type, status, poster, rating, review, tags_json, favorite, added_at "
-            "FROM watchlist_items WHERE owner = ?",
-            (owner,),
-        ).fetchall()
-        g_rows = conn.execute(
-            "SELECT title, year, status, rating, review, cover, genres_json, platforms_json, favorite, added_at "
-            "FROM gamelist_items WHERE owner = ?",
-            (owner,),
-        ).fetchall()
-        vod_rows = conn.execute(
-            "SELECT id, title, game, duration_s, started_at FROM drive_vods"
-        ).fetchall()
-
-    all_years: set[str] = set()
-
-    def _extract_year(ts: Any, fallback_year: Any) -> str | None:
-        if ts:
-            try:
-                num = float(ts)
-                sec = num / 1000.0 if num > 2e10 else num
-                y = datetime.fromtimestamp(sec).year
-                if 2000 <= y <= 2100:
-                    sy = str(y)
-                    all_years.add(sy)
-                    return sy
-            except Exception:
-                pass
-        fy = str(fallback_year or "").strip()
-        if len(fy) >= 4 and fy[:4].isdigit():
-            y_str = fy[:4]
-            if 2000 <= int(y_str) <= 2100:
-                all_years.add(y_str)
-                return y_str
-        return None
-
-    w_parsed = []
-    for r in w_rows:
-        d = dict(r)
-        d["act_year"] = _extract_year(d.get("added_at"), d.get("year"))
-        w_parsed.append(d)
-
-    g_parsed = []
-    for r in g_rows:
-        d = dict(r)
-        d["act_year"] = _extract_year(d.get("added_at"), d.get("year"))
-        try:
-            d["platforms"] = json.loads(d.get("platforms_json") or "[]")
-        except Exception:
-            d["platforms"] = []
-        try:
-            d["genres"] = json.loads(d.get("genres_json") or "[]")
-        except Exception:
-            d["genres"] = []
-        g_parsed.append(d)
-
-    vod_parsed = []
-    for r in vod_rows:
-        d = dict(r)
-        st = str(d.get("started_at") or "")
-        if len(st) >= 4 and st[:4].isdigit():
-            y_str = st[:4]
-            all_years.add(y_str)
-            d["act_year"] = y_str
-        else:
-            d["act_year"] = None
-        vod_parsed.append(d)
-
-    years_list = sorted(list(all_years), reverse=True)
-    if "all" not in years_list:
-        years_list.append("all")
-
-    if not target_year or target_year not in years_list:
-        target_year = years_list[0] if years_list else "all"
-
-    def _match(it: dict[str, Any]) -> bool:
-        return True if target_year == "all" else it.get("act_year") == target_year
-
-    filtered_w = [w for w in w_parsed if _match(w)]
-    filtered_g = [g for g in g_parsed if _match(g)]
-    filtered_v = [v for v in vod_parsed if _match(v)]
-
-    movies_count = sum(1 for w in filtered_w if w.get("type") == "movie")
-    series_count = sum(1 for w in filtered_w if w.get("type") in ("tv", "series", "serial"))
-    anime_count = sum(1 for w in filtered_w if w.get("type") == "anime")
-
-    games_completed = sum(1 for g in filtered_g if g.get("status") in ("completed", "passed", "finished"))
-    total_vod_s = sum(int(v.get("duration_s") or 0) for v in filtered_v)
-
-    w_ratings = [float(w["rating"]) for w in filtered_w if float(w.get("rating") or 0) > 0]
-    avg_w = round(sum(w_ratings) / len(w_ratings), 1) if w_ratings else 0.0
-
-    g_ratings = [float(g["rating"]) for g in filtered_g if float(g.get("rating") or 0) > 0]
-    avg_g = round(sum(g_ratings) / len(g_ratings), 1) if g_ratings else 0.0
-
-    p_counter = Counter()
-    for g in filtered_g:
-        for p in g.get("platforms", []):
-            p_counter[p] += 1
-
-    gen_counter = Counter()
-    for g in filtered_g:
-        for gen in g.get("genres", []):
-            gen_counter[gen] += 1
-
-    top_m = sorted(
-        [w for w in filtered_w if w.get("poster")],
-        key=lambda x: (x.get("favorite") or 0, float(x.get("rating") or 0)),
-        reverse=True,
-    )[:6]
-
-    top_g = sorted(
-        [g for g in filtered_g if g.get("cover")],
-        key=lambda x: (x.get("favorite") or 0, float(x.get("rating") or 0)),
-        reverse=True,
-    )[:6]
-
-    return {
-        "available_years": years_list,
-        "selected_year": target_year,
-        "summary": {
-            "total_watched": len(filtered_w),
-            "movies_count": movies_count,
-            "series_count": series_count,
-            "anime_count": anime_count,
-            "games_total": len(filtered_g),
-            "games_completed": games_completed,
-            "vods_count": len(filtered_v),
-            "total_vod_hours": round(total_vod_s / 3600.0, 1),
-            "avg_w_rating": avg_w,
-            "avg_g_rating": avg_g,
-        },
-        "top_platforms": [{"name": p, "count": c} for p, c in p_counter.most_common(6)],
-        "top_genres": [{"name": gn, "count": c} for gn, c in gen_counter.most_common(8)],
-        "top_movies": [
-            {
-                "title": m.get("title_ru") or m.get("title"),
-                "year": m.get("year"),
-                "rating": m.get("rating"),
-                "poster": m.get("poster"),
-                "favorite": bool(m.get("favorite")),
-                "type": m.get("type"),
-            }
-            for m in top_m
-        ],
-        "top_games": [
-            {
-                "title": g.get("title"),
-                "year": g.get("year"),
-                "rating": g.get("rating"),
-                "cover": g.get("cover"),
-                "favorite": bool(g.get("favorite")),
-                "status": g.get("status"),
-            }
-            for g in top_g
-        ],
-    }
-
-
-@app.get("/api/wrapped")
-def api_wrapped(request: Request, year: str = "") -> JSONResponse:
-    profile = request_profile(request)
-    data = get_wrapped_stats(owner=profile, target_year=year)
-    return j(data)
+    return _wrapped_service.get_wrapped_stats(owner=owner, target_year=target_year)
 
 
 @app.get("/api/health")
@@ -1985,651 +1910,9 @@ def health() -> JSONResponse:
     return j({"ok": True})
 
 
-@app.get("/api/admin")
-def admin_check(request: Request) -> JSONResponse:
-    tokens = read_tokens()
-    profile = request_profile(request)
-    cookie_name = profile_spec(profile)["cookie"]
-    return j(
-        {
-            "ok": verify_session(request.cookies.get(cookie_name), profile),
-            "profile": profile,
-            "configured": bool(PROFILE_PASSWORDS.get(profile)),
-            "spotifyConnected": bool(tokens.get("spotify_refresh_token")),
-        }
-    )
-
-
-@app.delete("/api/admin")
-def admin_logout(request: Request) -> JSONResponse:
-    require_same_origin(request)
-    profile = request_profile(request)
-    cookie_name = profile_spec(profile)["cookie"]
-    token = request.cookies.get(cookie_name)
-    was_admin = verify_session(token, profile)
-    revoke_session(token, profile)
-    if was_admin:
-        log_admin_event(request, "logout", "ok", f"Выход из админ-сессии ({profile})")
-    response = j({"ok": True})
-    response.headers["Set-Cookie"] = cookie_header(request, cookie_name, "", 0)
-    return response
-
-
-@app.post("/api/admin")
-def admin_login(request: Request, body: dict[str, Any]) -> JSONResponse:
-    require_same_origin(request)
-    # Профиль выбирается полем login (значение по умолчанию — основной профиль).
-    login_value = str(body.get("login") or "").strip().lower()
-    profile = login_value if login_value in PROFILES else DEFAULT_PROFILE
-    password = PROFILE_PASSWORDS.get(profile, "")
-    cookie_name = profile_spec(profile)["cookie"]
-    rate_limit(request, f"admin_login_{profile}", 10, 60)
-    _check_admin_failed_login_guard(request, profile)
-    if not password:
-        return j({"error": "admin_password_missing", "profile": profile}, 503)
-    if not constant_time_equal(text(body.get("password"), 512), password):
-        _record_admin_failed_login(request, profile)
-        log_admin_event(request, "login", "denied", f"Неверный пароль ({profile})")
-        return j({"error": "invalid_password", "profile": profile}, 401)
-    log_admin_event(request, "login", "ok", f"Успешный вход в админ-панель ({profile})")
-    response = j({"ok": True, "profile": profile})
-    response.headers["Set-Cookie"] = cookie_header(
-        request, cookie_name, create_session(profile), SESSION_TTL_SECONDS
-    )
-    return response
-
-
-@app.post("/api/admin/update")
-def admin_trigger_update(request: Request) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request, DEFAULT_PROFILE)
-    rate_limit(request, "admin_update", 6, 60)
-    result = perform_github_update(force=True, allow_zip_fallback_on_api_error=True)
-    status = 200 if result.get("ok") else 502
-    log_admin_event(
-        request,
-        "github_update",
-        "ok" if result.get("ok") else "error",
-        f"updated={result.get('updated_files', 0)}, sha={str(result.get('sha') or '')[:8]}",
-    )
-    if result.get("ok") and result.get("server_changed"):
-        threading.Timer(1.0, _reexec_current_process).start()
-    return j(result, status)
-
-
-def _dir_usage_stats(directory: Path, pattern: str = "*") -> dict[str, int]:
-    count = 0
-    size_bytes = 0
-    if not directory.is_dir():
-        return {"count": 0, "bytes": 0}
-    with contextlib.suppress(OSError):
-        for p in directory.glob(pattern):
-            if p.is_file() and not p.name.startswith(".tmp_"):
-                count += 1
-                with contextlib.suppress(OSError):
-                    size_bytes += p.stat().st_size
-    return {"count": count, "bytes": size_bytes}
-
-
-def _file_size_safe(path: Path) -> int:
-    try:
-        total = path.stat().st_size if path.is_file() else 0
-        for suffix in ("-wal", "-shm"):
-            side = Path(str(path) + suffix)
-            if side.is_file():
-                total += side.stat().st_size
-        return total
-    except OSError:
-        return 0
-
-
-def _process_rss_bytes() -> int:
-    # Linux /proc/self/status
-    status_file = Path("/proc/self/status")
-    if status_file.is_file():
-        with contextlib.suppress(OSError, ValueError):
-            for line in status_file.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if line.startswith("VmRSS:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        return int(parts[1]) * 1024
-    # Windows GetProcessMemoryInfo
-    if sys.platform == "win32":
-        with contextlib.suppress(Exception):
-            import ctypes
-            from ctypes import wintypes
-
-            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
-                _fields_ = [
-                    ("cb", wintypes.DWORD),
-                    ("PageFaultCount", wintypes.DWORD),
-                    ("PeakWorkingSetSize", ctypes.c_size_t),
-                    ("WorkingSetSize", ctypes.c_size_t),
-                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                    ("PagefileUsage", ctypes.c_size_t),
-                    ("PeakPagefileUsage", ctypes.c_size_t),
-                ]
-
-            pmc = _PROCESS_MEMORY_COUNTERS()
-            pmc.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
-            hproc = ctypes.windll.kernel32.GetCurrentProcess()
-            if ctypes.windll.psapi.GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb):
-                return int(pmc.WorkingSetSize)
-    # POSIX resource fallback
-    with contextlib.suppress(Exception):
-        import resource
-
-        rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-        return rss if sys.platform == "darwin" else rss * 1024
-    return 0
-
-
-@app.get("/api/admin/overview")
-def admin_overview(request: Request, days: int = 14) -> JSONResponse:
-    overview_profile = DEFAULT_PROFILE
-    require_admin(request, overview_profile)
-    rate_limit(request, "admin_overview", 120, 60)
-    span_days = max(7, min(90, int(days or 14)))
-    now = time.time()
-
-    analytics_data = _analytics_service.get_analytics_summary(
-        span_days=span_days,
-        server_started_at=_SERVER_STARTED_AT,
-        flush=True,
-    )
-    vod_stat_map = analytics_data["vod_stat_map"]
-    audit_rows = analytics_data["audit_log"]
-
-    # Статистика коллекций
-    with _db_lock, db_connect() as conn:
-        meta_rows = {
-            r["name"]: {"revision": int(r["revision"] or 0), "updated_at": int(r["updated_at"] or 0)}
-            for r in conn.execute(
-                "SELECT name, revision, updated_at FROM collection_meta WHERE owner = ?", (overview_profile,)
-            ).fetchall()
-        }
-
-    wl_state = read_list("watchlist", owner=overview_profile)
-    gl_state = read_list("gamelist", owner=overview_profile)
-    st_state = read_list("setup", owner=overview_profile)
-    ws_state = read_list("wishlist", owner=overview_profile)
-
-    wl_items = wl_state["items"]
-    gl_items = gl_state["items"]
-    st_items = st_state["items"]
-    ws_items = ws_state["items"]
-
-    rated_games = [float(g.get("rating") or 0) for g in gl_items if float(g.get("rating") or 0) > 0]
-    avg_game_rating = round(sum(rated_games) / len(rated_games), 2) if rated_games else 0.0
-    rated_titles = [float(i.get("rating") or 0) for i in wl_items if float(i.get("rating") or 0) > 0]
-    avg_title_rating = round(sum(rated_titles) / len(rated_titles), 2) if rated_titles else 0.0
-    wl_tags: dict[str, int] = {}
-    for item in wl_items:
-        for tag in item.get("tags") or []:
-            wl_tags[tag] = wl_tags.get(tag, 0) + 1
-    gl_tags: dict[str, int] = {}
-    for item in gl_items:
-        for tag in item.get("tags") or []:
-            gl_tags[tag] = gl_tags.get(tag, 0) + 1
-    ws_tags: dict[str, int] = {}
-    for item in ws_items:
-        for tag in item.get("tags") or []:
-            ws_tags[tag] = ws_tags.get(tag, 0) + 1
-
-    def _top_tags(counter: dict[str, int], limit: int = 6) -> list[dict[str, Any]]:
-        return [
-            {"tag": tag, "count": count}
-            for tag, count in sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
-        ]
-    wish_budget: dict[str, float] = {"RUB": 0.0, "USD": 0.0, "EUR": 0.0}
-    for w in ws_items:
-        if w.get("status") != "bought":
-            cur = w.get("currency") if w.get("currency") in wish_budget else "RUB"
-            price_val = float(w.get("price") or 0)
-            if price_val > 0:
-                wish_budget[cur] += price_val
-
-    collections_summary = {
-        "total_items": len(wl_items) + len(gl_items) + len(st_items) + len(ws_items),
-        "watchlist": {
-            "total": len(wl_items),
-            "revision": wl_state["revision"],
-            "updated_at": meta_rows.get("watchlist", {}).get("updated_at", 0),
-            "by_type": {
-                "anime": sum(1 for i in wl_items if i.get("type") == "anime"),
-                "movie": sum(1 for i in wl_items if i.get("type") == "movie"),
-                "series": sum(1 for i in wl_items if i.get("type") == "series"),
-            },
-            "by_status": {
-                "watched": sum(1 for i in wl_items if i.get("status") == "watched"),
-                "planned": sum(1 for i in wl_items if i.get("status") == "planned"),
-                "dropped": sum(1 for i in wl_items if i.get("status") == "dropped"),
-            },
-            "avg_rating": avg_title_rating,
-            "rated_count": len(rated_titles),
-            "reviews_count": sum(1 for i in wl_items if str(i.get("review") or "").strip()),
-            "favorites": sum(1 for i in wl_items if i.get("favorite")),
-            "top_tags": _top_tags(wl_tags),
-        },
-        "gamelist": {
-            "total": len(gl_items),
-            "revision": gl_state["revision"],
-            "updated_at": meta_rows.get("gamelist", {}).get("updated_at", 0),
-            "avg_rating": avg_game_rating,
-            "reviews_count": sum(1 for i in gl_items if str(i.get("review") or "").strip()),
-            "rated_count": len(rated_games),
-            "favorites": sum(1 for i in gl_items if i.get("favorite")),
-            "top_tags": _top_tags(gl_tags),
-            "by_status": {
-                "completed": sum(1 for i in gl_items if i.get("status") == "completed"),
-                "playing": sum(1 for i in gl_items if i.get("status") == "playing"),
-                "paused": sum(1 for i in gl_items if i.get("status") == "paused"),
-                "wishlist": sum(1 for i in gl_items if i.get("status") == "wishlist"),
-                "dropped": sum(1 for i in gl_items if i.get("status") == "dropped"),
-            },
-        },
-        "setup": {
-            "total": len(st_items),
-            "revision": st_state["revision"],
-            "updated_at": meta_rows.get("setup", {}).get("updated_at", 0),
-            "pc_count": sum(1 for i in st_items if i.get("group") == "pc"),
-            "gear_count": sum(1 for i in st_items if i.get("group") == "gear"),
-        },
-        "wishlist": {
-            "total": len(ws_items),
-            "revision": ws_state["revision"],
-            "updated_at": meta_rows.get("wishlist", {}).get("updated_at", 0),
-            "by_status": {
-                "want": sum(1 for i in ws_items if i.get("status") == "want"),
-                "saving": sum(1 for i in ws_items if i.get("status") == "saving"),
-                "bought": sum(1 for i in ws_items if i.get("status") == "bought"),
-            },
-            "budget": {k: round(v, 2) for k, v in wish_budget.items()},
-            "favorites": sum(1 for i in ws_items if i.get("favorite")),
-            "tagged": sum(1 for i in ws_items if i.get("tags")),
-            "top_tags": _top_tags(ws_tags),
-        },
-    }
-
-    # Статистика VOD-архива
-    all_vods = list_vods(force_sync=False, include_hidden=True)
-    enriched_vods: list[dict[str, Any]] = []
-    tot_vod_plays = 0
-    tot_vod_dls = 0
-    tot_vod_bytes = 0
-    for v in all_vods:
-        vid = str(v.get("id") or "")
-        vst = vod_stat_map.get(vid, {})
-        plays = int(vst.get("plays") or 0)
-        dls = int(vst.get("downloads") or 0)
-        chats = int(vst.get("chat_loads") or 0)
-        b_streamed = int(vst.get("bytes_streamed") or 0)
-        tot_vod_plays += plays
-        tot_vod_dls += dls
-        tot_vod_bytes += b_streamed
-        stem = _vod_cache_stem(vid)
-        has_cached_thumb = (THUMB_CACHE_DIR / f"thumb_{stem}.jpg").is_file()
-        enriched_vods.append(
-            {
-                "id": vid,
-                "source": v.get("source"),
-                "title": v.get("title"),
-                "orig_title": v.get("orig_title") or v.get("title"),
-                "custom_title": v.get("custom_title") or "",
-                "note": v.get("note") or "",
-                "orig_note": v.get("orig_note") or "",
-                "custom_note": v.get("custom_note") or "",
-                "hidden": bool(v.get("hidden")),
-                "game": v.get("game") or "",
-                "size_label": v.get("size_label") or "",
-                "duration_s": int(v.get("duration_s") or 0),
-                "has_chat": bool(v.get("has_chat")),
-                "has_cached_thumb": has_cached_thumb,
-                "thumb_url": v.get("thumb_url"),
-                "view_url": v.get("view_url") or "",
-                "plays": plays,
-                "downloads": dls,
-                "chat_loads": chats,
-                "bytes_streamed": b_streamed,
-                "last_played_at": int(vst.get("last_played_at") or 0),
-            }
-        )
-
-    # Кэши и файловая система
-    thumb_stats = _dir_usage_stats(THUMB_CACHE_DIR, "thumb_*.jpg")
-    chat_stats = _dir_usage_stats(CHAT_CACHE_DIR, "chat_*.jsonl")
-    img_stats = _dir_usage_stats(IMG_CACHE_DIR, "img_*.*")
-    with _api_cache_lock:
-        api_cache_count = sum(1 for exp, _, _ in _api_cache.values() if exp > now)
-    with _rate_lock:
-        rate_buckets_count = len(_rate_buckets)
-
-    disk_total, disk_used, disk_free = 0, 0, 0
-    with contextlib.suppress(OSError):
-        du = shutil.disk_usage(DATA_DIR)
-        disk_total, disk_used, disk_free = int(du.total), int(du.used), int(du.free)
-
-    load_1m = None
-    if hasattr(os, "getloadavg"):
-        with contextlib.suppress(OSError):
-            load_1m = round(os.getloadavg()[0], 2)
-
-    cur_sha = ""
-    with contextlib.suppress(OSError):
-        if UPDATE_SHA_PATH.is_file():
-            cur_sha = UPDATE_SHA_PATH.read_text(encoding="utf-8").strip()[:12]
-
-    tokens = read_tokens()
-    rec_enabled = os.environ.get("RECORDER") == "1"
-    rec_alive = bool(_ACTIVE_REC_PROC is not None and _ACTIVE_REC_PROC.poll() is None)
-    rec_hb = kv_get("recorder_heartbeat")
-    rec_hb_age = (now - float(rec_hb.get("ts") or 0)) if isinstance(rec_hb, dict) else None
-    rec_hb_fresh = isinstance(rec_hb_age, (int, float)) and rec_hb_age < 900.0
-    if rec_alive:
-        rec_status = "ok"
-        rec_detail = f"Активен (@{os.environ.get('RECORDER_CHANNEL', 'danonsha')})"
-    elif rec_hb_fresh and isinstance(rec_hb, dict):
-        rec_status = "ok"
-        free_s = f"{float(rec_hb.get('free_gb') or 0):.1f} ГБ" if rec_hb.get("free_gb") else "—"
-        rec_detail = (
-            f"Домашний ПК · {rec_hb.get('state') or 'онлайн'} "
-            f"({int(rec_hb_age // 60)}м назад) · диск {free_s}"
-        )
-    elif isinstance(rec_hb, dict) and rec_hb.get("ts"):
-        rec_status = "warn"
-        rec_detail = f"Домашний ПК офлайн > {max(15, int((rec_hb_age or 0) // 60))} мин"
-    elif rec_enabled:
-        rec_status = "warn"
-        rec_detail = "Включён в .env, но процесс остановлен"
-    else:
-        rec_status = "muted"
-        rec_detail = "Домашний ПК (настройте RECORDER_VPS_URL + RECORDER_TOKEN для статуса)"
-
-    with _db_lock, db_connect() as sconn:
-        sug_rows = [
-            dict(sr)
-            for sr in sconn.execute(
-                "SELECT * FROM suggestions WHERE status = 'pending' ORDER BY id DESC LIMIT 60"
-            ).fetchall()
-        ]
-
-    return j(
-        {
-            "ok": True,
-            "span_days": span_days,
-            "realtime": analytics_data["realtime"],
-            "kpis": analytics_data["kpis"],
-            "charts": analytics_data["charts"],
-            "breakdowns": analytics_data["breakdowns"],
-            "collections": collections_summary,
-            "vods": {
-                "total": len(enriched_vods),
-                "visible_count": sum(1 for v in enriched_vods if not v["hidden"]),
-                "hidden_count": sum(1 for v in enriched_vods if v["hidden"]),
-                "gdrive_count": sum(1 for v in enriched_vods if v["source"] == "gdrive"),
-                "local_count": sum(1 for v in enriched_vods if v["source"] == "local"),
-                "total_plays": tot_vod_plays,
-                "total_downloads": tot_vod_dls,
-                "total_bytes_streamed": tot_vod_bytes,
-                "last_sync_ts": int(_drive_sync_ts or 0),
-                "folder_id": GDRIVE_FOLDER_ID,
-                "folder_url": f"https://drive.google.com/drive/folders/{GDRIVE_FOLDER_ID}" if GDRIVE_FOLDER_ID else "",
-                "items": enriched_vods,
-            },
-            "caches": {
-                "vod_thumbs": thumb_stats,
-                "vod_chats": chat_stats,
-                "img_proxy": img_stats,
-                "api_mem_entries": api_cache_count,
-                "rate_buckets": rate_buckets_count,
-            },
-            "geo": analytics_data["geo"],
-            "system": {
-                "python": platform.python_version(),
-                "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
-                "pid": os.getpid(),
-                "cpu_count": os.cpu_count() or 1,
-                "load_1m": load_1m,
-                "rss_bytes": _process_rss_bytes(),
-                "disk_total_bytes": disk_total,
-                "disk_used_bytes": disk_used,
-                "disk_free_bytes": disk_free,
-                "disk_used_pct": round(disk_used * 100.0 / disk_total, 1) if disk_total > 0 else 0.0,
-                "db_sizes": {
-                    "krafen_db": _file_size_safe(DB_PATH),
-                    "auth_db": _file_size_safe(AUTH_DB_PATH),
-                    "analytics_db": _file_size_safe(ANALYTICS_DB_PATH),
-                    "server_log": _file_size_safe(HEADLESS_LOG_PATH),
-                },
-                "is_pterodactyl": _is_pterodactyl_env(),
-                "auto_update_enabled": is_auto_update_enabled(),
-                "auto_update_repo": f"{AUTO_UPDATE_REPO}@{AUTO_UPDATE_BRANCH}",
-                "current_sha": cur_sha,
-            },
-            "integrations": [
-                {
-                    "id": "admin_auth",
-                    "name": "Админ-защита и сессии",
-                    "status": "ok" if ADMIN_PASSWORD else "error",
-                    "detail": "Пароль задан, HMAC + CSRF активны" if ADMIN_PASSWORD else "Пароль не задан или равен change-me",
-                },
-                {
-                    "id": "public_origin",
-                    "name": "PUBLIC_ORIGIN",
-                    "status": "ok" if PUBLIC_ORIGIN else "warn",
-                    "detail": PUBLIC_ORIGIN or "Автоопределение по заголовку Host",
-                },
-                {
-                    "id": "spotify",
-                    "name": "Spotify Web API",
-                    "status": (
-                        "ok"
-                        if (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET and tokens.get("spotify_refresh_token"))
-                        else ("warn" if (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET) else "muted")
-                    ),
-                    "detail": (
-                        "Аккаунт привязан (живой трек активен)"
-                        if tokens.get("spotify_refresh_token")
-                        else ("Ключи есть, требуется привязка OAuth" if SPOTIFY_CLIENT_ID else "Не настроено (работает Last.fm)")
-                    ),
-                    "connected": bool(tokens.get("spotify_refresh_token")),
-                },
-                {
-                    "id": "lastfm",
-                    "name": "Last.fm Scrobbler",
-                    "status": "ok" if LASTFM_API_KEY else "muted",
-                    "detail": f"Профиль @{LASTFM_USER}" if LASTFM_API_KEY else "Ключ LASTFM_API_KEY не указан",
-                },
-                {
-                    "id": "twitch",
-                    "name": "Twitch Helix & IGDB",
-                    "status": "ok" if (TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET) else "warn",
-                    "detail": f"Канал @{TWITCH_CHANNEL}" if TWITCH_CLIENT_ID else "Ключи TWITCH_CLIENT_ID/SECRET не заданы",
-                },
-                {
-                    "id": "tmdb",
-                    "name": "TMDB + Shikimori",
-                    "status": "ok" if (TMDB_ACCESS_TOKEN or TMDB_API_KEY) else "warn",
-                    "detail": "Поиск фильмов, сериалов и аниме готов" if (TMDB_ACCESS_TOKEN or TMDB_API_KEY) else "Shikimori работает, TMDB без ключа",
-                },
-                {
-                    "id": "discord",
-                    "name": "Discord Виджет",
-                    "status": "ok" if DISCORD_INVITE_CODE else "muted",
-                    "detail": f"Инвайт discord.gg/{DISCORD_INVITE_CODE}" if DISCORD_INVITE_CODE else "Не задан код приглашения",
-                },
-                {
-                    "id": "gdrive",
-                    "name": "Google Drive VOD-архив",
-                    "status": "ok" if GDRIVE_FOLDER_ID else "muted",
-                    "detail": (
-                        f"Папка подключена ({'API v3' if GDRIVE_API_KEY else 'публичный режим'})"
-                        if GDRIVE_FOLDER_ID
-                        else "Папка не задана"
-                    ),
-                },
-                {
-                    "id": "github_update",
-                    "name": "Автообновление GitHub",
-                    "status": "ok" if is_auto_update_enabled() else "muted",
-                    "detail": (
-                        f"Включено ({'токен задан' if _resolve_github_token() else 'публичный доступ'})"
-                        if is_auto_update_enabled()
-                        else "Отключено (локальная git-рабочая копия)"
-                    ),
-                },
-                {
-                    "id": "recorder",
-                    "name": "Рекордер стримов",
-                    "status": rec_status,
-                    "detail": rec_detail,
-                },
-                {
-                    "id": "tg_alerts",
-                    "name": "Telegram-алерты VPS",
-                    "status": "ok" if (TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_CHAT_ID) else "muted",
-                    "detail": (
-                        f"Активны (порог диска < {ALERT_MIN_FREE_GB:.1f} ГБ, 5xx и Drive)"
-                        if (TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_CHAT_ID)
-                        else "Задайте TELEGRAM_BOT_TOKEN и TELEGRAM_ADMIN_CHAT_ID"
-                    ),
-                    "configured": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_CHAT_ID),
-                },
-            ],
-            "backup": {
-                "last_tg_backup_ts": int(float(kv_get("last_tg_backup_ts") or 0)),
-                "last_tg_backup_msk_day": str(kv_get("last_tg_backup_msk_day") or ""),
-                "daily_enabled": bool(TG_BACKUP_DAILY),
-                "telegram_configured": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_CHAT_ID),
-            },
-            "suggestions": sug_rows,
-            "audit_log": audit_rows,
-        }
-    )
-
-
-@app.post("/api/admin/vods/sync")
-def admin_sync_vods(request: Request) -> JSONResponse:
-    global _drive_sync_ts
-    require_same_origin(request)
-    require_admin(request, DEFAULT_PROFILE)
-    rate_limit(request, "admin_vod_sync", 12, 60)
-    if not GDRIVE_FOLDER_ID:
-        return j({"error": "gdrive_not_configured"}, 400)
-    with _drive_sync_lock:
-        _drive_sync_ts = time.time()
-    _sync_drive_vods_worker(GDRIVE_FOLDER_ID, force=True)
-    vods = list_vods(force_sync=False, include_hidden=True)
-    log_admin_event(request, "vod_sync", "ok", f"Синхронизировано записей: {len(vods)}")
-    return j({"ok": True, "count": len(vods)})
-
-
-@app.post("/api/admin/vods/override")
-def admin_vod_override(request: Request, body: dict[str, Any]) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request, DEFAULT_PROFILE)
-    rate_limit(request, "admin_vod_override", 60, 60)
-    vod_id = text(body.get("vod_id"), 160)
-    if not safe_name(vod_id):
-        return j({"error": "invalid_vod_id"}, 400)
-
-    overrides = read_vod_overrides()
-    if body.get("reset"):
-        overrides.pop(vod_id, None)
-        write_vod_overrides(overrides)
-        log_admin_event(request, "vod_override", "ok", f"Сброшены правки VOD {vod_id}")
-        return j({"ok": True, "vod_id": vod_id, "override": None})
-
-    custom_title = text(body.get("custom_title"), 260)
-    custom_note = text(body.get("custom_note"), 180)
-    hidden = bool(body.get("hidden"))
-    if not custom_title and not custom_note and not hidden:
-        overrides.pop(vod_id, None)
-    else:
-        overrides[vod_id] = {
-            "custom_title": custom_title,
-            "custom_note": custom_note,
-            "hidden": hidden,
-            "updated_at": int(time.time()),
-        }
-    write_vod_overrides(overrides)
-    log_admin_event(
-        request,
-        "vod_override",
-        "ok",
-        f"VOD {vod_id}: hidden={hidden}, note={bool(custom_note)}, title={bool(custom_title)}",
-    )
-    return j({"ok": True, "vod_id": vod_id, "override": overrides.get(vod_id)})
-
-
-@app.post("/api/admin/vods/reset-thumb")
-def admin_vod_reset_thumb(request: Request, body: dict[str, Any]) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request, DEFAULT_PROFILE)
-    rate_limit(request, "admin_reset_thumb", 30, 60)
-    target = text(body.get("vod_id"), 160)
-    removed = 0
-    if target == "all":
-        if THUMB_CACHE_DIR.is_dir():
-            for p in THUMB_CACHE_DIR.glob("thumb_*.jpg"):
-                with contextlib.suppress(OSError):
-                    p.unlink()
-                    removed += 1
-        log_admin_event(request, "reset_thumb", "ok", f"Сброшены все превью ({removed} шт.)")
-        return j({"ok": True, "removed": removed})
-
-    if not safe_name(target):
-        return j({"error": "invalid_vod_id"}, 400)
-    stem = _vod_cache_stem(target)
-    tpath = THUMB_CACHE_DIR / f"thumb_{stem}.jpg"
-    if tpath.is_file():
-        with contextlib.suppress(OSError):
-            tpath.unlink()
-            removed = 1
-    log_admin_event(request, "reset_thumb", "ok", f"Сброшено превью {target}")
-    return j({"ok": True, "removed": removed})
-
-
-@app.post("/api/admin/cache/clear")
-def admin_clear_cache(request: Request, body: dict[str, Any]) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request, DEFAULT_PROFILE)
-    rate_limit(request, "admin_cache_clear", 20, 60)
-    target = text(body.get("target"), 40) or "api"
-    freed_bytes = 0
-    removed_files = 0
-
-    def _purge_dir(directory: Path, pattern: str) -> None:
-        nonlocal freed_bytes, removed_files
-        if not directory.is_dir():
-            return
-        for p in directory.glob(pattern):
-            if p.is_file():
-                with contextlib.suppress(OSError):
-                    freed_bytes += p.stat().st_size
-                    p.unlink()
-                    removed_files += 1
-
-    if target in ("api", "all_caches"):
-        with _api_cache_lock:
-            removed_files += len(_api_cache)
-            _api_cache.clear()
-        with _list_cache_lock:
-            _list_cache.clear()
-    if target in ("img", "all_caches"):
-        _purge_dir(IMG_CACHE_DIR, "img_*.*")
-    if target in ("thumbs", "all_caches"):
-        _purge_dir(THUMB_CACHE_DIR, "thumb_*.jpg")
-    if target in ("chats", "all_caches"):
-        _purge_dir(CHAT_CACHE_DIR, "chat_*.jsonl")
-    if target == "analytics":
-        _analytics_service.clear_analytics()
-
-    log_admin_event(request, "cache_clear", "ok", f"target={target}, removed={removed_files}, bytes={freed_bytes}")
-    return j({"ok": True, "target": target, "removed": removed_files, "freed_bytes": freed_bytes})
+_dir_usage_stats = _admin_svc_mod.dir_usage_stats
+_file_size_safe = _admin_svc_mod.file_size_safe
+_process_rss_bytes = _admin_svc_mod.process_rss_bytes
 
 
 _drive_sync_failures = 0
@@ -2656,179 +1939,22 @@ def _check_vps_disk_alert() -> None:
     )
 
 
-def _next_msk_midnight(now_msk: datetime | None = None) -> datetime:
-    cur = now_msk or datetime.now(MSK_TZ)
-    return (cur + timedelta(days=1)).replace(hour=0, minute=0, second=5, microsecond=0)
-
-
-_daily_tg_backup_started = False
+_next_msk_midnight = _backup_svc_mod.next_msk_midnight
 
 
 def _start_daily_tg_backup_scheduler() -> None:
-    global _daily_tg_backup_started
-    if _daily_tg_backup_started:
-        return
-    _daily_tg_backup_started = True
-
-    def _worker() -> None:
-        while True:
-            try:
-                now_msk = datetime.now(MSK_TZ)
-                target_msk = _next_msk_midnight(now_msk)
-                while True:
-                    rem = (target_msk - datetime.now(MSK_TZ)).total_seconds()
-                    if rem <= 0:
-                        break
-                    time.sleep(min(30.0, rem))
-                if TG_BACKUP_DAILY and TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_CHAT_ID:
-                    today_key = target_msk.strftime("%Y-%m-%d")
-                    if kv_get("last_tg_backup_msk_day") != today_key:
-                        ok, detail = _send_telegram_backup_zip()
-                        if ok:
-                            kv_set("last_tg_backup_msk_day", today_key)
-                        log_admin_event(None, "tg_backup", "ok" if ok else "error", f"Плановый (00:00 МСК): {detail}")
-            except Exception as exc:
-                print(f"[backup] ошибка планировщика: {type(exc).__name__}", flush=True)
-                time.sleep(60)
-
-    threading.Thread(target=_worker, name="daily-msk-tg-backup", daemon=True).start()
+    _backup_service.start_daily_tg_backup_scheduler()
 
 
 def _build_full_server_backup_zip() -> bytes:
-    """Формирует ZIP-бэкап сервера без секретов (код, БД коллекций и аналитики, ассеты, кэши VOD/чатов)."""
-    import tempfile
-
-    buf = io.BytesIO()
-    max_zip_raw = 42 * 1024 * 1024  # запас под лимит Telegram sendDocument 50 МБ
-    added_raw = 0
-    skip_dirs = {
-        ".git", ".venv", "venv", "__pycache__", "node_modules",
-        ".pytest_cache", ".ruff_cache", ".cache", ".local", "etc",
-        "vods", "brain", "scratch",
-    }
-    skip_names = {"ipinfo_lite.mmdb", "server.pid", "recorder.pid", "server.log", "server.log.old", "recorder.log", "rclone.conf"}
-    code_prefixes = ("danonsha/", "krafen_app/", "recorder/", "tests/", "images/")
-
-    def _is_secret_file(rel: str, fname: str) -> bool:
-        low = fname.lower()
-        if low == ".env" or (low.startswith(".env.") and low != ".env.example"):
-            return True
-        if low.startswith(".tg_session") or ".tg_session" in rel.lower():
-            return True
-        if low.endswith((".key", ".pem", ".pyc", ".pyo", ".exe")):
-            return True
-        return False
-
-    def _add_path(zf: zipfile.ZipFile, src: Path, arc: str, limit: int = max_zip_raw) -> None:
-        nonlocal added_raw
-        if not src.is_file():
-            return
-        with contextlib.suppress(OSError):
-            sz = src.stat().st_size
-            if sz > 30 * 1024 * 1024 or added_raw + sz > limit:
-                return
-            zf.write(src, arcname=arc)
-            added_raw += sz
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_root = Path(tmpdir)
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-            seen_arcs: set[str] = set()
-            # 1. Сначала код сайта, тесты, конфиги-примеры и ассеты (чтобы кэши в data/ не вытесняли код)
-            root_and_code_files: list[tuple[str, Path]] = []
-            vod_cache_files: list[tuple[str, Path]] = []
-            for fpath in sorted(ROOT.rglob("*")):
-                if not fpath.is_file():
-                    continue
-                try:
-                    rel = fpath.relative_to(ROOT).as_posix()
-                except ValueError:
-                    continue
-                parts = rel.split("/")
-                if any(p in skip_dirs for p in parts):
-                    continue
-                fname = parts[-1]
-                if fname in skip_names or _is_secret_file(rel, fname):
-                    continue
-                if rel.startswith("data/"):
-                    if rel.startswith(("data/krafen.db", "data/auth.db", "data/analytics.db", "data/img_cache/")) or ".db-" in fname:
-                        continue
-                    if rel == "data/seed.sql":
-                        root_and_code_files.append((rel, fpath))
-                    elif rel.startswith(("data/vod_chats/", "data/vod_thumbs/")):
-                        vod_cache_files.append((rel, fpath))
-                elif "/" not in rel or rel.startswith(code_prefixes):
-                    root_and_code_files.append((rel, fpath))
-
-            for rel, fpath in root_and_code_files:
-                if rel not in seen_arcs:
-                    _add_path(zf, fpath, rel, max_zip_raw)
-                    seen_arcs.add(rel)
-
-            # 2. Консистентные снимки публичных SQLite БД (без auth.db)
-            for src_db in (DB_PATH, ANALYTICS_DB_PATH):
-                if not src_db.is_file():
-                    continue
-                dst_db = tmp_root / src_db.name
-                try:
-                    with (
-                        contextlib.closing(sqlite3.connect(src_db, timeout=15)) as sconn,
-                        contextlib.closing(sqlite3.connect(dst_db)) as dconn,
-                    ):
-                        sconn.backup(dconn)
-                    arc = f"data/{src_db.name}"
-                    if arc not in seen_arcs:
-                        _add_path(zf, dst_db, arc, max_zip_raw)
-                        seen_arcs.add(arc)
-                except Exception:
-                    continue
-
-            # 3. В оставшийся бюджет докладываем кэши чатов/превью VOD и прокси-обложек
-            for rel, fpath in vod_cache_files:
-                if rel not in seen_arcs:
-                    _add_path(zf, fpath, rel, max_zip_raw)
-                    seen_arcs.add(rel)
-            if IMG_CACHE_DIR.is_dir():
-                for img_f in sorted(IMG_CACHE_DIR.iterdir()):
-                    arc = f"data/img_cache/{img_f.name}"
-                    if arc not in seen_arcs:
-                        _add_path(zf, img_f, arc, max_zip_raw)
-                        seen_arcs.add(arc)
-    return buf.getvalue()
+    return _backup_service.build_full_server_backup_zip()
 
 
 _build_sqlite_backup_zip = _build_full_server_backup_zip
 
 
 def _send_telegram_backup_zip() -> tuple[bool, str]:
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_ADMIN_CHAT_ID:
-        return False, "telegram_not_configured"
-    zip_bytes = _build_full_server_backup_zip()
-    if not zip_bytes:
-        return False, "empty_backup"
-    if len(zip_bytes) > 49 * 1024 * 1024:
-        print(f"[backup] размер ZIP ({len(zip_bytes)} байт) превышает лимит Telegram 50 МБ", flush=True)
-        return False, "backup_too_large"
-    now_msk = datetime.now(MSK_TZ)
-    stamp = now_msk.strftime("%Y-%m-%d_%H-%M")
-    filename = f"krafen-server-backup-{stamp}-msk.zip"
-    size_kb = max(1, len(zip_bytes) // 1024)
-    try:
-        res = requests.post(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument",
-            data={
-                "chat_id": TELEGRAM_ADMIN_CHAT_ID,
-                "caption": f"[krafen.me] Полный бэкап сервера ({stamp} МСК · {size_kb} КБ)",
-            },
-            files={"document": (filename, zip_bytes, "application/zip")},
-            timeout=30,
-        )
-        if res.ok:
-            kv_set("last_tg_backup_ts", time.time())
-            return True, filename
-        return False, f"http_{res.status_code}"
-    except Exception:
-        return False, "request_failed"
+    return _backup_service.send_telegram_backup_zip()
 
 
 def _start_health_alert_poller() -> None:
@@ -2838,102 +1964,6 @@ def _start_health_alert_poller() -> None:
 _is_safe_public_http_url = _url_safety_mod.is_safe_public_http_url
 _unwrap_checkable_url = _url_safety_mod.unwrap_checkable_url
 _check_single_external_url = _url_safety_mod.check_single_external_url
-
-
-@app.post("/api/admin/alerts/test")
-def admin_test_tg_alert(request: Request) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request, DEFAULT_PROFILE)
-    rate_limit(request, "admin_alert_test", 10, 60)
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_ADMIN_CHAT_ID:
-        return j({"ok": False, "error": "telegram_not_configured"}, 400)
-    ok, detail = _send_telegram_admin_message(
-        "[krafen.me] Тестовый алерт из /admin: Telegram-уведомления VPS работают."
-    )
-    log_admin_event(request, "tg_alert_test", "ok" if ok else "error", f"Результат: {detail}")
-    if not ok:
-        return j({"ok": False, "error": detail}, 502)
-    return j({"ok": True})
-
-
-@app.post("/api/admin/links/check")
-def admin_check_links(request: Request) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request, DEFAULT_PROFILE)
-    rate_limit(request, "admin_links_check", 6, 60)
-
-    field_map = {
-        "watchlist": ("poster",),
-        "gamelist": ("cover",),
-        "setup": ("link",),
-        "wishlist": ("link", "image"),
-    }
-    refs_by_url: dict[str, list[dict[str, str]]] = {}
-    total_items = 0
-
-    for owner in ("krafen", "danonsha"):
-        for coll, fields in field_map.items():
-            state = read_list(coll, owner=owner)
-            items = state.get("items") or []
-            total_items += len(items)
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                item_title = text(item.get("title") or item.get("name"), 140) or "Без названия"
-                for fld in fields:
-                    target_url = _unwrap_checkable_url(item.get(fld))
-                    if not target_url:
-                        continue
-                    refs_by_url.setdefault(target_url, []).append(
-                        {
-                            "collection": coll,
-                            "owner": owner,
-                            "title": item_title,
-                            "field": fld,
-                        }
-                    )
-
-    unique_urls = list(refs_by_url.keys())[:250]
-    results: dict[str, dict[str, Any]] = {}
-    if unique_urls:
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            for url_str, res in zip(unique_urls, pool.map(_check_single_external_url, unique_urls)):
-                results[url_str] = res
-
-    broken: list[dict[str, Any]] = []
-    for url_str in unique_urls:
-        res = results.get(url_str) or {}
-        if res.get("ok"):
-            continue
-        for ref in refs_by_url.get(url_str, []):
-            broken.append(
-                {
-                    **ref,
-                    "url": url_str[:300],
-                    "status": int(res.get("status") or 0),
-                    "reason": str(res.get("reason") or "Ошибка"),
-                }
-            )
-            if len(broken) >= 200:
-                break
-        if len(broken) >= 200:
-            break
-
-    log_admin_event(
-        request,
-        "links_check",
-        "ok",
-        f"Проверено URL: {len(unique_urls)}, проблемных: {len(broken)}",
-    )
-    return j(
-        {
-            "ok": True,
-            "total_items": total_items,
-            "unique_urls": len(unique_urls),
-            "broken_count": len(broken),
-            "broken": broken,
-        }
-    )
 
 
 def _require_recorder_auth(request: Request) -> None:
@@ -2996,521 +2026,8 @@ def recorder_vod_ready(request: Request, body: dict[str, Any]) -> JSONResponse:
     return j({"ok": True, "vod_id": vod_id, "push": push_res})
 
 
-@app.post("/api/admin/backup/telegram")
-def admin_backup_telegram(request: Request) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request, DEFAULT_PROFILE)
-    rate_limit(request, "admin_tg_backup", 6, 60)
-    ok, detail = _send_telegram_backup_zip()
-    log_admin_event(request, "tg_backup", "ok" if ok else "error", f"Принудительно: {detail}")
-    if not ok:
-        status = 400 if detail == "telegram_not_configured" else 502
-        return j({"ok": False, "error": detail}, status)
-    return j({"ok": True, "filename": detail})
-
-
-@app.get("/api/admin/backup/zip")
-def admin_download_backup_zip(request: Request) -> Response:
-    require_admin(request, DEFAULT_PROFILE)
-    rate_limit(request, "admin_backup_zip", 10, 60)
-    zip_bytes = _build_full_server_backup_zip()
-    stamp = datetime.now(MSK_TZ).strftime("%Y-%m-%d_%H-%M")
-    fname = f"krafen-server-backup-{stamp}-msk.zip"
-    log_admin_event(request, "backup_export_zip", "ok", f"ZIP {fname} ({len(zip_bytes)} байт)")
-    return Response(
-        content=zip_bytes,
-        status_code=200,
-        media_type="application/zip",
-        headers={
-            "Cache-Control": "no-store",
-            "Content-Length": str(len(zip_bytes)),
-            "Content-Disposition": f'attachment; filename="{fname}"',
-        },
-    )
-
-
-@app.post("/api/suggestions")
-def public_create_suggestion(request: Request, body: dict[str, Any]) -> JSONResponse:
-    require_same_origin(request)
-    rate_limit(request, "public_suggest", 5, 600)
-    raw_kind = text(body.get("kind"), 24).lower()
-    if raw_kind and raw_kind not in {"movie", "game", "other"}:
-        return j({"error": "invalid_kind"}, 400)
-    kind = raw_kind or "other"
-    title = text(body.get("title"), 180)
-    if len(title) < 2:
-        return j({"error": "title_too_short"}, 400)
-    raw_mt = re.sub(r"[^a-zа-яё0-9 _/-]", "", text(body.get("media_type"), 32).lower()).strip()
-    if kind == "game":
-        media_type = "game"
-    elif kind == "movie":
-        media_type = raw_mt if raw_mt in {"movie", "series", "anime"} else "movie"
-    else:
-        media_type = raw_mt or "other"
-    title_ru = text(body.get("title_ru"), 180)
-    year = text(body.get("year"), 16) or "-"
-    ext_id = text(body.get("ext_id"), 64)
-    image = clean_url(body.get("image")) or ""
-    raw_link = text(body.get("link"), 500)
-    link = ""
-    if raw_link:
-        parsed_link = urlsplit(raw_link)
-        if (
-            parsed_link.scheme not in {"http", "https"}
-            or not parsed_link.netloc
-            or any(ch in raw_link for ch in ("\r", "\n", "\t", " ", "<", ">", '"', "'"))
-        ):
-            return j({"error": "invalid_link"}, 400)
-        link = raw_link
-    note = text(body.get("note"), 260)
-    author = text(body.get("author"), 48) or "аноним"
-    now_i = int(time.time())
-
-    with _db_lock, db_connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO suggestions (kind, ext_id, title, title_ru, year, media_type, image, note, author, link, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-            """,
-            (kind, ext_id, title, title_ru, year, media_type, image, note, author, link, now_i),
-        )
-    _maybe_send_admin_tg_alert(
-        "new_suggestion",
-        f"[krafen.me] Новая предложка ({media_type}): {title}"
-        + (f" ({year})" if year and year != "-" else "")
-        + f" от {author}"
-        + (f"\nСсылка: {link}" if link else "")
-        + (f"\nКоммент: {note}" if note else ""),
-        cooldown_s=60.0,
-    )
-    return j({"ok": True})
-
-
-@app.post("/api/admin/suggestions/resolve")
-def admin_resolve_suggestion(request: Request, body: dict[str, Any]) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request, DEFAULT_PROFILE)
-    rate_limit(request, "admin_sug_resolve", 30, 60)
-    sug_id = _safe_int(body.get("id"), 0)
-    action = text(body.get("action"), 16).lower()
-    if sug_id <= 0 or action not in {"accept", "reject"}:
-        return j({"error": "invalid_request"}, 400)
-
-    owner = request_profile(request)
-    with _db_lock, db_connect() as conn:
-        row = conn.execute("SELECT * FROM suggestions WHERE id = ?", (sug_id,)).fetchone()
-        if not row:
-            return j({"error": "not_found"}, 404)
-        sug = dict(row)
-        conn.execute("UPDATE suggestions SET status = ? WHERE id = ?", ("accepted" if action == "accept" else "rejected", sug_id))
-
-    if action == "accept" and sug["kind"] in {"game", "movie"}:
-        target_col = "gamelist" if sug["kind"] == "game" else "watchlist"
-        state = read_list(target_col, use_cache=False, owner=owner)
-        items = list(state.get("items") or [])
-        norm_title = re.sub(r"\s+", " ", str(sug["title"] or "").strip().lower())
-        exists = any(re.sub(r"\s+", " ", str(x.get("title") or "").strip().lower()) == norm_title for x in items)
-        if not exists:
-            now_ms = int(time.time() * 1000)
-            if target_col == "gamelist":
-                new_item = normalize_gamelist_item(
-                    {
-                        "id": sug.get("ext_id") or f"sug_{sug_id}_{now_ms}",
-                        "title": sug["title"],
-                        "year": sug.get("year") or "-",
-                        "status": "wishlist",
-                        "rating": 0,
-                        "review": f"Предложено: {sug.get('author') or 'зритель'}. {sug.get('note') or ''}".strip(),
-                        "cover": sug.get("image") or None,
-                        "genres": [],
-                        "platforms": [],
-                        "addedAt": now_ms,
-                        "updatedAt": now_ms,
-                    }
-                )
-            else:
-                new_item = normalize_watchlist_item(
-                    {
-                        "id": sug.get("ext_id") or f"sug_{sug_id}_{now_ms}",
-                        "title": sug["title"],
-                        "titleRu": sug.get("title_ru") or None,
-                        "year": sug.get("year") or "-",
-                        "type": sug.get("media_type") if sug.get("media_type") in VALID_TYPES else "movie",
-                        "status": "planned",
-                        "poster": sug.get("image") or None,
-                        "rating": 0,
-                        "review": f"Предложено: {sug.get('author') or 'зритель'}. {sug.get('note') or ''}".strip(),
-                        "addedAt": now_ms,
-                        "updatedAt": now_ms,
-                    }
-                )
-            if new_item:
-                items.insert(0, new_item)
-                update_list_atomic(target_col, int(state["revision"]), items, owner=owner)
-
-    log_admin_event(request, "suggestion_resolve", "ok", f"#{sug_id} {action}: {sug.get('title')}")
-    return j({"ok": True})
-
-
-def _parse_import_rows(target: str, raw_text: str) -> list[dict[str, Any]]:
-    raw = (raw_text or "").strip()
-    if not raw:
-        return []
-    out: list[dict[str, Any]] = []
-    status_wl_map = {
-        "completed": "watched", "watched": "watched", "просмотрено": "watched", "2": "watched",
-        "planned": "planned", "plan_to_watch": "planned", "watching": "planned", "в планах": "planned", "1": "planned", "0": "planned",
-        "dropped": "dropped", "брошено": "dropped", "4": "dropped",
-    }
-    status_gl_map = {
-        "completed": "completed", "played": "completed", "пройдено": "completed",
-        "playing": "playing", "играю": "playing",
-        "paused": "paused", "on_hold": "paused",
-        "dropped": "dropped", "брошено": "dropped",
-        "wishlist": "wishlist", "planned": "wishlist", "в планах": "wishlist",
-    }
-
-    # 1) JSON (Shikimori user_rates export, Steam GetOwnedGames, generic list)
-    if raw.startswith(("[", "{")):
-        try:
-            parsed = json.loads(raw)
-            rows = parsed if isinstance(parsed, list) else (
-                parsed.get("items") or parsed.get("response", {}).get("games") or parsed.get("games") or []
-            )
-            if isinstance(rows, list):
-                for row in rows[:250]:
-                    if not isinstance(row, dict):
-                        continue
-                    anime_obj = row.get("anime") if isinstance(row.get("anime"), dict) else {}
-                    title = text(
-                        row.get("title") or row.get("name") or anime_obj.get("name") or row.get("target_title"),
-                        180,
-                    )
-                    if not title:
-                        continue
-                    title_ru = text(row.get("titleRu") or anime_obj.get("russian"), 180)
-                    raw_st = str(row.get("status") or "").strip().lower()
-                    if target == "gamelist":
-                        playtime = int(row.get("playtime_forever") or 0)
-                        st = status_gl_map.get(raw_st) or ("completed" if playtime >= 120 else "wishlist")
-                    else:
-                        st = status_wl_map.get(raw_st) or "planned"
-                    raw_type = str(row.get("type") or ("anime" if anime_obj else ("game" if target == "gamelist" else "movie"))).lower()
-                    out.append(
-                        {
-                            "title": title,
-                            "titleRu": title_ru or None,
-                            "year": text(row.get("year"), 10) or year_from(anime_obj.get("aired_on")) or "-",
-                            "type": raw_type,
-                            "status": st,
-                            "rating": float(row.get("score") or row.get("rating") or 0),
-                            "poster": clean_url(row.get("poster") or row.get("cover") or row.get("image")),
-                        }
-                    )
-                return out
-        except Exception:
-            pass
-
-    # 2) XML (MyAnimeList / Shikimori XML export <anime>...</anime>)
-    if "<anime>" in raw.lower():
-        try:
-            import xml.etree.ElementTree as ET
-            root_xml = ET.fromstring(raw)
-            for node in root_xml.findall(".//anime")[:250]:
-                t_el = node.find("series_title") or node.find("title")
-                s_el = node.find("my_status")
-                sc_el = node.find("my_score")
-                title = text(t_el.text if t_el is not None else "", 180)
-                if not title:
-                    continue
-                st_raw = str((s_el.text if s_el is not None else "") or "").strip().lower()
-                st = status_wl_map.get(st_raw, "planned")
-                rating = _safe_int(sc_el.text if sc_el is not None else 0, 0)
-                out.append({"title": title, "year": "-", "type": "anime", "status": st, "rating": rating})
-            if out:
-                return out
-        except Exception:
-            pass
-
-    # 3) CSV / plain lines ("title,type,status,rating,year" or plain titles one per line)
-    import csv
-    lines = [ln for ln in raw.splitlines() if ln.strip()][:250]
-    if lines and ("," in lines[0] or ";" in lines[0]):
-        delim = ";" if lines[0].count(";") > lines[0].count(",") else ","
-        reader = csv.reader(lines, delimiter=delim)
-        for row_idx, cols in enumerate(reader):
-            if not cols or not cols[0].strip():
-                continue
-            first_low = cols[0].strip().lower()
-            if row_idx == 0 and first_low in {"title", "name", "название"}:
-                continue
-            title = text(cols[0], 180)
-            col1 = text(cols[1], 24).lower() if len(cols) > 1 else ""
-            col2 = text(cols[2], 24).lower() if len(cols) > 2 else ""
-            col3 = cols[3].strip() if len(cols) > 3 else "0"
-            col4 = text(cols[4], 10) if len(cols) > 4 else "-"
-            if target == "gamelist":
-                st = status_gl_map.get(col1) or status_gl_map.get(col2) or "completed"
-                out.append({"title": title, "type": "game", "status": st, "rating": col3, "year": col4 or "-"})
-            else:
-                tp = col1 if col1 in VALID_TYPES else "movie"
-                st = status_wl_map.get(col2) or status_wl_map.get(col1) or "watched"
-                out.append({"title": title, "type": tp, "status": st, "rating": col3, "year": col4 or "-"})
-        return out
-
-    for ln in lines:
-        out.append({
-            "title": text(ln, 180),
-            "type": "game" if target == "gamelist" else "movie",
-            "status": "wishlist" if target == "gamelist" else "planned",
-            "rating": 0,
-            "year": "-",
-        })
-    return out
-
-
-@app.post("/api/admin/import-list")
-def admin_import_list(request: Request, body: dict[str, Any]) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request)
-    rate_limit(request, "admin_import_list", 10, 60)
-    target = text(body.get("target"), 20).lower()
-    if target not in {"watchlist", "gamelist"}:
-        return j({"error": "invalid_target"}, 400)
-    raw = str(body.get("raw") or "")
-    enrich = bool(body.get("enrich", True))
-    parsed = _parse_import_rows(target, raw)
-    if not parsed:
-        return j({"error": "empty_or_unrecognized"}, 400)
-
-    owner = request_profile(request)
-    state = read_list(target, use_cache=False, owner=owner)
-    existing_items = list(state.get("items") or [])
-    seen_titles = {re.sub(r"\s+", " ", str(i.get("title") or "").strip().lower()) for i in existing_items}
-
-    added_items: list[dict[str, Any]] = []
-    skipped = 0
-    enriched_cnt = 0
-    now_ms = int(time.time() * 1000)
-
-    for idx, row in enumerate(parsed):
-        t_clean = text(row.get("title"), 180)
-        t_norm = re.sub(r"\s+", " ", t_clean.lower())
-        if not t_clean or t_norm in seen_titles:
-            skipped += 1
-            continue
-        seen_titles.add(t_norm)
-        poster = row.get("poster")
-        year_v = row.get("year") or "-"
-        title_ru = row.get("titleRu")
-        ext_id = f"imp_{target}_{now_ms}_{idx}"
-
-        if enrich and not poster and enriched_cnt < 15:
-            try:
-                if target == "gamelist":
-                    resp = search_igdb(t_clean)
-                elif row.get("type") == "anime":
-                    resp = search_shikimori(t_clean)
-                else:
-                    tp = row.get("type") if row.get("type") in {"movie", "series"} else "movie"
-                    resp = search_tmdb(t_clean, tp)
-                if getattr(resp, "status_code", 500) == 200:
-                    res_data = json.loads(resp.body.decode("utf-8"))
-                    first = (res_data.get("results") or [None])[0]
-                    if isinstance(first, dict):
-                        ext_id = first.get("id") or ext_id
-                        poster = first.get("cover") or first.get("poster") or poster
-                        year_v = first.get("year") or year_v
-                        title_ru = first.get("titleRu") or title_ru
-                        enriched_cnt += 1
-            except Exception:
-                pass
-
-        if target == "gamelist":
-            norm_item = normalize_gamelist_item(
-                {
-                    "id": ext_id,
-                    "title": t_clean,
-                    "year": year_v,
-                    "status": row.get("status") or "wishlist",
-                    "rating": row.get("rating") or 0,
-                    "review": "",
-                    "cover": poster,
-                    "addedAt": now_ms + idx,
-                    "updatedAt": now_ms + idx,
-                }
-            )
-        else:
-            norm_item = normalize_watchlist_item(
-                {
-                    "id": ext_id,
-                    "title": t_clean,
-                    "titleRu": title_ru,
-                    "year": year_v,
-                    "type": row.get("type") if row.get("type") in VALID_TYPES else "movie",
-                    "status": row.get("status") or "planned",
-                    "poster": poster,
-                    "rating": row.get("rating") or 0,
-                    "review": "",
-                    "addedAt": now_ms + idx,
-                    "updatedAt": now_ms + idx,
-                }
-            )
-        if norm_item:
-            added_items.append(norm_item)
-
-    if added_items:
-        merged = (added_items + existing_items)[: LIST_SPECS[target]["max_items"]]
-        update_list_atomic(target, int(state["revision"]), merged, owner=owner)
-    log_admin_event(request, "list_import", "ok", f"{owner}/{target}: +{len(added_items)}, skip {skipped}")
-    return j({"ok": True, "added": len(added_items), "skipped": skipped, "enriched": enriched_cnt})
-
-
-@app.post("/api/admin/spotify/disconnect")
-def admin_spotify_disconnect(request: Request) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request, DEFAULT_PROFILE)
-    rate_limit(request, "admin_spotify_disc", 10, 60)
-    tokens = read_tokens()
-    tokens.pop("spotify_refresh_token", None)
-    write_tokens(tokens)
-    with _api_cache_lock:
-        for key in ("spotify", "spotify_now", "spotify_recent", "lastfm"):
-            _api_cache.pop(key, None)
-    log_admin_event(request, "spotify_disconnect", "ok", "Отключён токен Spotify")
-    return j({"ok": True})
-
-
-@app.get("/api/admin/backup")
-def admin_export_backup(request: Request) -> Response:
-    profile = request_profile(request)
-    require_admin(request, profile)
-    rate_limit(request, "admin_backup", 15, 60)
-    snapshot: dict[str, Any] = {
-        "schema": "krafen-backup-v1",
-        "exported_at": int(time.time()),
-        "exported_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "collections": {
-            name: read_list(name, use_cache=False, owner=profile) for name in LIST_SPECS
-        },
-    }
-    if profile == DEFAULT_PROFILE:
-        snapshot["vod_overrides"] = read_vod_overrides()
-    raw = json.dumps(snapshot, ensure_ascii=False, indent=2).encode("utf-8")
-    fname = f"krafen-backup-{time.strftime('%Y-%m-%d')}.json"
-    log_admin_event(request, "backup_export", "ok", f"Экспорт {fname} ({len(raw)} байт)")
-    return Response(
-        content=raw,
-        status_code=200,
-        media_type="application/json; charset=utf-8",
-        headers={
-            "Cache-Control": "no-store",
-            "Content-Disposition": f'attachment; filename="{fname}"',
-        },
-    )
-
-
-@app.post("/api/admin/restore")
-def admin_import_backup(request: Request, body: dict[str, Any]) -> JSONResponse:
-    require_same_origin(request)
-    profile = request_profile(request)
-    require_admin(request, profile)
-    rate_limit(request, "admin_restore", 6, 60)
-    cols = body.get("collections")
-    if not isinstance(cols, dict):
-        return j({"error": "invalid_backup_format"}, 400)
-
-    restored_counts: dict[str, int] = {}
-    pending_cache: list[tuple[str, int, list[dict[str, Any]]]] = []
-    now = int(time.time())
-    with _db_lock, db_connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            for name, spec in LIST_SPECS.items():
-                if name not in cols:
-                    continue
-                entry = cols[name]
-                raw_items = entry.get("items") if isinstance(entry, dict) else (entry if isinstance(entry, list) else None)
-                if not isinstance(raw_items, list):
-                    continue
-                norm_fn = NORMALIZERS[spec["normalizer"]]
-                cleaned = [x for x in (norm_fn(it) for it in raw_items) if x is not None][: spec["max_items"]]
-                # Непустой бэкап, из которого не выжила ни одна запись, — это повреждённый
-                # файл, а не намеренная очистка: иначе импорт молча стирает коллекцию.
-                if raw_items and not cleaned:
-                    with contextlib.suppress(sqlite3.Error):
-                        conn.execute("ROLLBACK")
-                    return j({"error": "invalid_items", "collection": name}, 400)
-                row = conn.execute(
-                    "SELECT revision FROM collection_meta WHERE owner = ? AND name = ?", (profile, name)
-                ).fetchone()
-                next_rev = (max(0, int(row["revision"] or 0)) if row else 0) + 1
-                stored = _write_collection_items(conn, name, cleaned, profile)
-                conn.execute(
-                    """
-                    INSERT INTO collection_meta (owner, name, revision, updated_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(owner, name) DO UPDATE SET revision = excluded.revision, updated_at = excluded.updated_at
-                    """,
-                    (profile, name, next_rev, now),
-                )
-                pending_cache.append((name, next_rev, list(stored)))
-                restored_counts[name] = len(stored)
-            conn.execute("COMMIT")
-        except Exception:
-            with contextlib.suppress(sqlite3.Error):
-                conn.execute("ROLLBACK")
-            return j({"error": "restore_failed"}, 500)
-
-    with _list_cache_lock:
-        for name, next_rev, stored in pending_cache:
-            _list_cache[collection_key(profile, name)] = {"ts": time.time(), "revision": next_rev, "items": stored}
-
-    raw_overrides = body.get("vod_overrides")
-    if profile == DEFAULT_PROFILE and isinstance(raw_overrides, dict):
-        safe_ov: dict[str, dict[str, Any]] = {}
-        for k, v in list(raw_overrides.items())[:500]:
-            vid = text(k, 160)
-            if safe_name(vid) and isinstance(v, dict):
-                safe_ov[vid] = {
-                    "custom_title": text(v.get("custom_title"), 260),
-                    "custom_note": text(v.get("custom_note"), 180),
-                    "hidden": bool(v.get("hidden")),
-                    "updated_at": now,
-                }
-        write_vod_overrides(safe_ov)
-
-    summary_str = ", ".join(f"{k}:{v}" for k, v in restored_counts.items()) or "пусто"
-    log_admin_event(request, "backup_restore", "ok", f"Восстановлено ({summary_str})")
-    return j({"ok": True, "restored": restored_counts})
-
-
-_LOG_REDACT_RE = re.compile(
-    r"(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9_]+)",
-    flags=re.IGNORECASE,
-)
-
-
-@app.get("/api/admin/logs")
-def admin_read_logs(request: Request, lines: int = 150) -> JSONResponse:
-    require_admin(request, DEFAULT_PROFILE)
-    rate_limit(request, "admin_logs", 60, 60)
-    max_lines = max(20, min(600, int(lines or 150)))
-    if not HEADLESS_LOG_PATH.is_file():
-        return j({"ok": True, "exists": False, "size_bytes": 0, "lines": []})
-    try:
-        st_size = HEADLESS_LOG_PATH.stat().st_size
-        with open(HEADLESS_LOG_PATH, "rb") as fh:
-            if st_size > 196_608:
-                fh.seek(-196_608, os.SEEK_END)
-            raw_tail = fh.read().decode("utf-8", errors="replace")
-        tail_lines = [
-            _LOG_REDACT_RE.sub("[REDACTED]", ln)
-            for ln in raw_tail.splitlines()[-max_lines:]
-        ]
-        return j({"ok": True, "exists": True, "size_bytes": st_size, "lines": tail_lines})
-    except OSError:
-        return j({"ok": True, "exists": False, "size_bytes": 0, "lines": []})
+_parse_import_rows = _admin_svc_mod.parse_import_rows
+_LOG_REDACT_RE = _admin_svc_mod.LOG_REDACT_RE
 
 
 # ----------------------------- Поиск (TMDB / Shikimori / IGDB) -----------------------------

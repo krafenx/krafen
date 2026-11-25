@@ -266,8 +266,67 @@ class CollectionsService:
         cleaned = self.normalize_items(name, raw_items)
         return self.update_list_atomic(name, expected_revision, cleaned, owner=owner)
 
-    def invalidate_cache(self) -> int:
+    def get_meta_map(self, owner: str = DEFAULT_PROFILE) -> dict[str, dict[str, int]]:
+        """Возвращает метаданные ревизий и времени обновления коллекций профиля."""
+        return self._repo.get_meta_map(owner)
+
+    def get_wrapped_rows(self, owner: str = DEFAULT_PROFILE) -> dict[str, list[dict[str, Any]]]:
+        """Возвращает исходные строки коллекций и VOD для сервиса Wrapped."""
+        return self._repo.get_wrapped_rows(owner)
+
+    def restore_backup(
+        self,
+        raw_collections: dict[str, Any],
+        owner: str = DEFAULT_PROFILE,
+    ) -> tuple[bool, str | None, dict[str, int]]:
+        """Нормализует, атомарно восстанавливает коллекции и синхронно обновляет единый кэш."""
+        to_restore: dict[str, list[dict[str, Any]]] = {}
+        for name, spec in self._specs.items():
+            if name not in raw_collections:
+                continue
+            entry = raw_collections[name]
+            raw_items = (
+                entry.get("items")
+                if isinstance(entry, dict)
+                else (entry if isinstance(entry, list) else None)
+            )
+            if not isinstance(raw_items, list):
+                continue
+            cleaned = self.normalize_items(name, raw_items)
+            # Непустой бэкап, из которого не выжила ни одна запись, не должен стирать коллекцию.
+            if raw_items and not cleaned:
+                return False, name, {}
+            to_restore[name] = cleaned
+
+        restored = self._repo.restore_collections_atomic(to_restore, owner=owner)
+        now = time.time()
+        counts: dict[str, int] = {}
         with self._cache_lock:
-            count = len(self._cache)
-            self._cache.clear()
-            return count
+            for name, (next_rev, stored) in restored.items():
+                self._cache[collection_key(owner, name)] = {
+                    "ts": now,
+                    "revision": next_rev,
+                    "items": list(stored),
+                }
+                counts[name] = len(stored)
+        return True, None, counts
+
+    def cache_entry_count(self) -> int:
+        with self._cache_lock:
+            return len(self._cache)
+
+    def invalidate_cache(self, owner: str | None = None) -> int:
+        """Сбрасывает кэш коллекций целиком или для конкретного профиля."""
+        with self._cache_lock:
+            if owner is None:
+                count = len(self._cache)
+                self._cache.clear()
+                return count
+            prefix = f"{owner}:" if owner != DEFAULT_PROFILE else ""
+            if prefix:
+                keys = [k for k in self._cache if k.startswith(prefix)]
+            else:
+                keys = [k for k in self._cache if ":" not in k]
+            for k in keys:
+                self._cache.pop(k, None)
+            return len(keys)

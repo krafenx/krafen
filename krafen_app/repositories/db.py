@@ -38,3 +38,21 @@ def sqlite_connect(
         yield conn
     finally:
         conn.close()
+
+
+def verify_sqlite_file(path: Path) -> bool:
+    """Проверяет целостность SQLite-файла без изменения данных."""
+    if not path.is_file() or path.stat().st_size < 100:
+        return False
+    try:
+        with path.open("rb") as fh:
+            if fh.read(16) != b"SQLite format 3\x00":
+                return False
+        conn = sqlite3.connect(path, timeout=5.0)
+        try:
+            row = conn.execute("PRAGMA quick_check(1)").fetchone()
+            return bool(row and str(row[0]).lower() == "ok")
+        finally:
+            conn.close()
+    except Exception:
+        return False

@@ -643,3 +643,75 @@ class CollectionsRepository:
                         "INSERT INTO collection_meta (owner, name, revision, updated_at) VALUES (?, ?, 0, ?)",
                         (owner, name, now),
                     )
+
+    def get_meta_map(self, owner: str = DEFAULT_PROFILE) -> dict[str, dict[str, int]]:
+        """Возвращает ревизии и время обновления коллекций указанного профиля."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT name, revision, updated_at FROM collection_meta WHERE owner = ?",
+                (owner,),
+            ).fetchall()
+            return {
+                str(r["name"]): {"revision": int(r["revision"] or 0), "updated_at": int(r["updated_at"] or 0)}
+                for r in rows
+            }
+
+    def get_wrapped_rows(self, owner: str = DEFAULT_PROFILE) -> dict[str, list[dict[str, Any]]]:
+        """Считывает исходные строки watchlist, gamelist и drive_vods для расчёта Wrapped."""
+        with self._lock, self._connect() as conn:
+            w_rows = conn.execute(
+                "SELECT title, title_ru, year, type, status, poster, rating, review, tags_json, favorite, added_at "
+                "FROM watchlist_items WHERE owner = ?",
+                (owner,),
+            ).fetchall()
+            g_rows = conn.execute(
+                "SELECT title, year, status, rating, review, cover, genres_json, platforms_json, favorite, added_at "
+                "FROM gamelist_items WHERE owner = ?",
+                (owner,),
+            ).fetchall()
+            vod_rows = conn.execute(
+                "SELECT id, title, game, duration_s, started_at FROM drive_vods"
+            ).fetchall()
+            return {
+                "watchlist": [dict(r) for r in w_rows],
+                "gamelist": [dict(r) for r in g_rows],
+                "vods": [dict(r) for r in vod_rows],
+            }
+
+    def restore_collections_atomic(
+        self,
+        collections_items: dict[str, list[dict[str, Any]]],
+        owner: str = DEFAULT_PROFILE,
+        *,
+        now: int | None = None,
+    ) -> dict[str, tuple[int, list[dict[str, Any]]]]:
+        """Атомарно перезаписывает коллекции из резервной копии и инкрементирует ревизии."""
+        ts = int(time.time()) if now is None else int(now)
+        restored: dict[str, tuple[int, list[dict[str, Any]]]] = {}
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for name, cleaned in collections_items.items():
+                    row = conn.execute(
+                        "SELECT revision FROM collection_meta WHERE owner = ? AND name = ?",
+                        (owner, name),
+                    ).fetchone()
+                    next_rev = (max(0, int(row["revision"] or 0)) if row else 0) + 1
+                    stored = write_collection_items(conn, name, cleaned, owner)
+                    conn.execute(
+                        """
+                        INSERT INTO collection_meta (owner, name, revision, updated_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(owner, name) DO UPDATE SET
+                            revision = excluded.revision,
+                            updated_at = excluded.updated_at
+                        """,
+                        (owner, name, next_rev, ts),
+                    )
+                    restored[name] = (next_rev, list(stored))
+                conn.execute("COMMIT")
+                return restored
+            except Exception:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise

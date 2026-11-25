@@ -1,12 +1,13 @@
-"""HTTP-слой телеметрии и аналитических маршрутов."""
+"""HTTP-слой телеметрии, аналитических маршрутов и /api/wrapped."""
 
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from krafen_app.services.analytics_service import AnalyticsService
 
@@ -37,8 +38,23 @@ def handle_http_telemetry(
         analytics_service.record_request_telemetry(request, status_code, latency_ms, resp_len)
 
 
-def create_analytics_router(analytics_service: AnalyticsService) -> APIRouter:
-    """Создаёт APIRouter для аналитических маршрутов (расширяется в Срезе 4 для admin/overview)."""
+def create_analytics_router(
+    analytics_service: AnalyticsService,
+    *,
+    wrapped_service: Any = None,
+    request_profile: Callable[[Request], str] | None = None,
+    json_response: Callable[[Any, int], JSONResponse] | None = None,
+) -> APIRouter:
+    """Создаёт APIRouter для аналитики и `/api/wrapped`."""
     router = APIRouter()
     router.state_analytics_service = analytics_service  # ссылка без импорта server.py
+
+    if wrapped_service is not None and request_profile is not None and json_response is not None:
+
+        @router.get("/api/wrapped")
+        def api_wrapped(request: Request, year: str = "") -> JSONResponse:
+            profile = request_profile(request)
+            data = wrapped_service.get_wrapped_stats(owner=profile, target_year=year)
+            return json_response(data, 200)
+
     return router
