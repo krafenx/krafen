@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from fastapi import APIRouter, Request, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
+from krafen_app.services.vod_assets_service import VodAssetError, VodAssetsService
 from krafen_app.services.vod_stream_service import VodStreamError, VodStreamPlan, VodStreamService
 
 
@@ -35,9 +36,11 @@ def vod_stream_result_to_response(
 def create_vods_router(
     vod_stream_service: VodStreamService,
     *,
+    vod_assets_service: VodAssetsService | None = None,
+    rate_limit: Callable[[Request, str, int, int], None] | None = None,
     json_response: Callable[..., JSONResponse],
 ) -> APIRouter:
-    """Создаёт APIRouter для потоковой передачи `/api/vods/{vod_id}/stream`."""
+    """Создаёт APIRouter для потоковой передачи, чатов и транскриптов VOD."""
     router = APIRouter()
 
     @router.api_route("/api/vods/{vod_id}/stream", methods=["GET", "HEAD"])
@@ -51,5 +54,29 @@ def create_vods_router(
             download=want_download,
         )
         return vod_stream_result_to_response(result, json_response)
+
+    if vod_assets_service is not None:
+
+        @router.get("/api/vods/{vod_id}/chat")
+        def vod_chat(vod_id: str, request: Request) -> Response:
+            if rate_limit is not None:
+                rate_limit(request, "vod_chat", 60, 60)
+            res = vod_assets_service.get_chat_asset(vod_id)
+            if isinstance(res, VodAssetError):
+                return json_response({"error": res.error}, res.status_code)
+            if res.file_path is not None:
+                return FileResponse(res.file_path, media_type=res.media_type, headers=res.headers)
+            return Response(content=res.raw_bytes or b"", media_type=res.media_type, headers=res.headers)
+
+        @router.get("/api/vods/{vod_id}/transcript")
+        def vod_transcript(vod_id: str, request: Request, format: str = "json") -> Response:
+            if rate_limit is not None:
+                rate_limit(request, "vod_transcript", 60, 60)
+            res = vod_assets_service.get_transcript_asset(vod_id, output_format=format)
+            if isinstance(res, VodAssetError):
+                return json_response({"error": res.error}, res.status_code)
+            if res.is_vtt:
+                return Response(content=res.raw_vtt_bytes or b"", media_type="text/vtt; charset=utf-8")
+            return json_response({"cues": res.cues or []})
 
     return router

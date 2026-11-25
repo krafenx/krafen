@@ -89,6 +89,7 @@ from krafen_app.services.collections_service import CollectionsService
 from krafen_app.services.gdrive_service import GDriveService
 from krafen_app.services.list_import_service import ListImportService
 from krafen_app.services.suggestions_service import SuggestionsService
+from krafen_app.services.vod_assets_service import VodAssetsService
 from krafen_app.services.vod_service import VodService
 from krafen_app.services.vod_stream_service import VodStreamService
 from krafen_app.services.wrapped_service import CompositeWrappedSourceProvider, WrappedService
@@ -1277,6 +1278,12 @@ _vod_stream_service = VodStreamService(
     traffic_recorder=_vod_traffic_recorder,
     mime_map=MIME,
 )
+_vod_assets_service = VodAssetsService(
+    _vod_service,
+    _gdrive_client,
+    settings_provider=lambda: _SETTINGS,
+    mime_map=MIME,
+)
 _analytics_buf_lock = _analytics_service.buf_lock
 _buf_daily = _analytics_service.buf_daily
 _buf_hourly = _analytics_service.buf_hourly
@@ -1932,6 +1939,8 @@ app.include_router(
 app.include_router(
     create_vods_router(
         _vod_stream_service,
+        vod_assets_service=_vod_assets_service,
+        rate_limit=rate_limit,
         json_response=j,
     )
 )
@@ -3619,82 +3628,8 @@ def api_vods(request: Request, refresh: str = "") -> JSONResponse:
     )
 
 
-@app.get("/api/vods/{vod_id}/chat")
-def vod_chat(vod_id: str, request: Request):
-    rate_limit(request, "vod_chat", 60, 60)
-    if not safe_name(vod_id):
-        return j({"error": "not found"}, 404)
-    chat_headers = {"X-Content-Type-Options": "nosniff"}
-    folder = find_vod(vod_id)
-    chat = folder / "chat.jsonl" if folder else None
-    if chat and chat.is_file():
-        return FileResponse(chat, media_type=MIME[".jsonl"], headers=chat_headers)
-
-    row = _get_drive_vod_row(vod_id)
-    chat_drive_id = str(row.get("chat_drive_id") or "").strip() if row else ""
-    if not chat_drive_id:
-        return j({"error": "no chat"}, 404)
-
-    cached_chat = CHAT_CACHE_DIR / f"{_vod_cache_stem(vod_id)}.jsonl"
-    pub_chat_headers = {"Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff"}
-    if cached_chat.is_file() and cached_chat.stat().st_size > 0:
-        return FileResponse(cached_chat, media_type=MIME[".jsonl"], headers=pub_chat_headers)
-
-    raw_chat = _download_gdrive_small_bytes(chat_drive_id, max_bytes=20 * 1024 * 1024)
-    if not raw_chat:
-        return j({"error": "chat_unavailable"}, 502)
-
-    CHAT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp_chat = cached_chat.with_name(f".{cached_chat.stem}.{secrets.token_hex(4)}.jsonl")
-    try:
-        tmp_chat.write_bytes(raw_chat)
-        tmp_chat.replace(cached_chat)
-    except OSError:
-        return Response(content=raw_chat, media_type=MIME[".jsonl"], headers=chat_headers)
-    finally:
-        if tmp_chat.exists():
-            tmp_chat.unlink(missing_ok=True)
-
-    return FileResponse(cached_chat, media_type=MIME[".jsonl"], headers=pub_chat_headers)
-
-
 _parse_vtt_seconds = _vod_svc_mod.parse_vtt_seconds
 _parse_webvtt_cues = _vod_svc_mod.parse_webvtt_cues
-
-
-@app.get("/api/vods/{vod_id}/transcript")
-def vod_transcript(vod_id: str, request: Request, format: str = "json") -> Response:
-    rate_limit(request, "vod_transcript", 60, 60)
-    if not safe_name(vod_id):
-        return j({"error": "not found"}, 404)
-    raw_vtt: bytes | None = None
-    folder = find_vod(vod_id)
-    if folder:
-        for fn in ("transcript.vtt", "subtitles.vtt"):
-            cand = folder / fn
-            if cand.is_file():
-                raw_vtt = cand.read_bytes()
-                break
-    if raw_vtt is None:
-        row = _get_drive_vod_row(vod_id)
-        tr_drive_id = str(row.get("transcript_drive_id") or "").strip() if row else ""
-        if not tr_drive_id:
-            return j({"cues": []})
-        cached_vtt = CHAT_CACHE_DIR / f"sub_{_vod_cache_stem(vod_id)}.vtt"
-        if cached_vtt.is_file() and cached_vtt.stat().st_size > 0:
-            raw_vtt = cached_vtt.read_bytes()
-        else:
-            raw_vtt = _download_gdrive_small_bytes(tr_drive_id, max_bytes=10 * 1024 * 1024)
-            if raw_vtt:
-                CHAT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                with contextlib.suppress(OSError):
-                    cached_vtt.write_bytes(raw_vtt)
-    if not raw_vtt:
-        return j({"cues": []})
-    vtt_str = raw_vtt.decode("utf-8", errors="replace")
-    if format == "vtt":
-        return Response(content=vtt_str.encode("utf-8"), media_type="text/vtt; charset=utf-8")
-    return j({"cues": _parse_webvtt_cues(vtt_str)})
 
 
 def video_file_for(folder: Path, filename: str) -> Path | None:

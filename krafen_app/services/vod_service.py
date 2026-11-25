@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import secrets
 import threading
@@ -99,12 +100,16 @@ def parse_vtt_seconds(raw_ts: str) -> float:
     segs = part.split(":")
     try:
         if len(segs) == 3:
-            return int(segs[0]) * 3600 + int(segs[1]) * 60 + float(segs[2])
-        if len(segs) == 2:
-            return int(segs[0]) * 60 + float(segs[1])
-        return float(segs[0])
+            val = int(segs[0]) * 3600 + int(segs[1]) * 60 + float(segs[2])
+        elif len(segs) == 2:
+            val = int(segs[0]) * 60 + float(segs[1])
+        else:
+            val = float(segs[0])
     except ValueError:
         return 0.0
+    if not math.isfinite(val) or val < 0:
+        return 0.0
+    return val
 
 
 def parse_webvtt_cues(vtt_text: str) -> list[dict[str, Any]]:
