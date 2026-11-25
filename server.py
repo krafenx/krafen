@@ -58,13 +58,21 @@ from fastapi.responses import (
 )
 
 import krafen_app.config as config
+from krafen_app.core.notifications import NotificationService
 from krafen_app.repositories import collections_repository as _col_repo_mod
+from krafen_app.repositories.auth_repository import AuthRepository
 from krafen_app.repositories.collections_repository import CollectionsRepository
 from krafen_app.repositories.db import analytics_db_lock as _analytics_db_lock
 from krafen_app.repositories.db import db_lock as _db_lock
 from krafen_app.repositories.db import sqlite_connect
 from krafen_app.repositories.kv_repository import KVRepository
 from krafen_app.routes.collections import create_collections_router
+from krafen_app.security import csrf as _csrf_mod
+from krafen_app.security import sessions as _sessions_mod
+from krafen_app.security import url_safety as _url_safety_mod
+from krafen_app.security.csrf import SecurityContext, security_headers
+from krafen_app.security.rate_limit import RateLimiter
+from krafen_app.security.sessions import SessionManager, b64url, b64url_decode, constant_time_equal
 from krafen_app.security.url_safety import clean_url, text
 from krafen_app.services import collections_service as _col_svc_mod
 from krafen_app.services.collections_service import CollectionsService
@@ -248,6 +256,7 @@ def reload_runtime_settings() -> config.Settings:
     if new_settings.data_dir != prev_data_dir:
         SECRET_KEY = ""
         _storage_initialized = False
+        _session_mgr.reset_revoked_cache()
     return new_settings
 
 
@@ -1182,11 +1191,10 @@ _list_cache_lock = threading.Lock()
 _list_cache: dict[str, dict[str, Any]] = {}
 _api_cache_lock = threading.Lock()
 _api_cache: dict[str, tuple[float, int, dict[str, Any]]] = {}
-_rate_lock = threading.Lock()
-_rate_buckets: dict[str, list[float]] = {}
 _twitch_token: dict[str, Any] = {}
 _igdb_token: dict[str, Any] = {}
 
+_auth_repo = AuthRepository(lambda: AUTH_DB_PATH, lock=_db_lock)
 _kv_repo = KVRepository(lambda: AUTH_DB_PATH, lock=_db_lock)
 _collections_repo = CollectionsRepository(lambda: DB_PATH, lock=_db_lock)
 _collections_service = CollectionsService(
@@ -1195,6 +1203,25 @@ _collections_service = CollectionsService(
     cache=_list_cache,
     cache_lock=_list_cache_lock,
 )
+_session_mgr = SessionManager(
+    _auth_repo,
+    secret_key_provider=lambda: get_secret_key(),
+    profile_passwords_provider=lambda: PROFILE_PASSWORDS,
+    admin_password_provider=lambda: ADMIN_PASSWORD,
+    session_ttl_seconds=lambda: SESSION_TTL_SECONDS,
+    session_renew_after_seconds=lambda: SESSION_RENEW_AFTER_SECONDS,
+)
+_security_ctx = SecurityContext(lambda: _SETTINGS)
+_rate_limiter = RateLimiter()
+_rate_lock = _rate_limiter.lock
+_rate_buckets = _rate_limiter.buckets
+_notifications = NotificationService(
+    token_provider=lambda: TELEGRAM_BOT_TOKEN,
+    chat_id_provider=lambda: TELEGRAM_ADMIN_CHAT_ID,
+)
+_alert_lock = _notifications.lock
+_alert_cooldowns = _notifications.cooldowns
+_http_5xx_timestamps = _notifications.http_5xx_timestamps
 
 
 # ----------------------------- SQLite хранилище (делегировано в krafen_app.repositories) -----------------------------
@@ -1229,63 +1256,14 @@ def kv_set(key: str, value: Any) -> None:
 
 
 def init_auth_db() -> None:
-    now = int(time.time())
-    with _db_lock, auth_db_connect() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS kv (
-                key TEXT PRIMARY KEY,
-                value_json TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS push_subscriptions (
-                endpoint TEXT PRIMARY KEY,
-                p256dh TEXT NOT NULL,
-                auth TEXT NOT NULL,
-                channels_json TEXT NOT NULL DEFAULT '["krafen"]',
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS revoked_sessions (
-                nonce TEXT PRIMARY KEY,
-                expires_at INTEGER NOT NULL
-            )
-            """
-        )
-        conn.execute("DELETE FROM revoked_sessions WHERE expires_at <= ?", (now,))
-        legacy_tokens = DATA_DIR / "tokens.json"
-        if legacy_tokens.is_file():
-            existing = conn.execute("SELECT 1 FROM kv WHERE key = 'tokens'").fetchone()
-            if not existing:
-                try:
-                    parsed = json.loads(legacy_tokens.read_text(encoding="utf-8"))
-                    if isinstance(parsed, dict):
-                        conn.execute(
-                            "INSERT INTO kv (key, value_json, updated_at) VALUES ('tokens', ?, ?)",
-                            (json.dumps(parsed, ensure_ascii=False, separators=(",", ":")), now),
-                        )
-                except Exception:
-                    pass
+    _auth_repo.init_schema_and_migrate(DATA_DIR)
 
 
 def resolve_secret_key() -> str:
     env_secret = os.environ.get("SECRET_KEY", "").strip()
     if env_secret:
         return env_secret
-    stored = kv_get("session_secret")
-    if isinstance(stored, str) and len(stored) >= 32:
-        return stored
-    generated = secrets.token_hex(32)
-    kv_set("session_secret", generated)
-    return generated
+    return _auth_repo.get_or_create_session_secret()
 
 
 def ensure_secret_key() -> str:
@@ -1339,381 +1317,105 @@ def year_from_unix(value: Any) -> str:
         return "-"
 
 
-def b64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).decode().rstrip("=")
-
-
-def b64url_decode(value: str) -> bytes:
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-
-
 def _session_hmac_key(profile: str = DEFAULT_PROFILE) -> bytes:
-    secret_key = get_secret_key()
-    password = PROFILE_PASSWORDS.get(profile, ADMIN_PASSWORD)
-    pwd_fp = hashlib.sha256(password.encode("utf-8")).hexdigest() if password else ""
-    # Для основного профиля ключ остаётся прежним, чтобы уже выданные cookie не слетели.
-    if profile == DEFAULT_PROFILE:
-        return f"{secret_key}:{pwd_fp}".encode("utf-8")
-    return f"{secret_key}:{profile}:{pwd_fp}".encode("utf-8")
+    return _session_mgr.hmac_key(profile)
 
 
 def sign(value: str, profile: str = DEFAULT_PROFILE) -> str:
-    return b64url(hmac.new(_session_hmac_key(profile), value.encode(), hashlib.sha256).digest())
+    return _session_mgr.sign(value, profile)
 
 
-def constant_time_equal(a: str, b: str) -> bool:
-    return hmac.compare_digest(a.encode(), b.encode())
-
-
-_revoked_sessions_lock = threading.Lock()
-_revoked_sessions: dict[str, int] = {}
-_revoked_sessions_loaded = False
+_revoked_sessions_lock = _session_mgr._revoked_lock
+_revoked_sessions = _session_mgr._revoked_sessions
 
 
 def _ensure_revoked_sessions_loaded() -> None:
-    global _revoked_sessions_loaded
-    if _revoked_sessions_loaded:
-        return
-    now = int(time.time())
-    with _revoked_sessions_lock:
-        if _revoked_sessions_loaded:
-            return
-        with contextlib.suppress(Exception):
-            with _db_lock, auth_db_connect() as conn:
-                rows = conn.execute(
-                    "SELECT nonce, expires_at FROM revoked_sessions WHERE expires_at > ?", (now,)
-                ).fetchall()
-                for r in rows:
-                    _revoked_sessions[str(r["nonce"])] = int(r["expires_at"])
-        _revoked_sessions_loaded = True
+    _session_mgr.ensure_revoked_loaded()
 
 
 def create_session(profile: str = DEFAULT_PROFILE) -> str:
-    payload = b64url(
-        json.dumps(
-            {
-                "exp": int(time.time()) + SESSION_TTL_SECONDS,
-                "nonce": secrets.token_hex(16),
-                "p": profile,
-            },
-            separators=(",", ":"),
-        ).encode()
-    )
-    return f"{payload}.{sign(payload, profile)}"
+    return _session_mgr.create_session(profile)
 
 
 def verify_session(token: str | None, profile: str = DEFAULT_PROFILE) -> bool:
-    password = PROFILE_PASSWORDS.get(profile, "")
-    if not token or not password or len(token) > 512:
-        return False
-    _ensure_revoked_sessions_loaded()
-    try:
-        payload, signature = token.split(".", 1)
-        if not constant_time_equal(signature, sign(payload, profile)):
-            return False
-        data = json.loads(b64url_decode(payload))
-        now = int(time.time())
-        exp = int(data.get("exp", 0))
-        nonce = str(data.get("nonce") or "")
-        if exp <= now or not nonce:
-            return False
-        # Cookie другого профиля не должна давать доступ к этому.
-        if str(data.get("p") or DEFAULT_PROFILE) != profile:
-            return False
-        with _revoked_sessions_lock:
-            if nonce in _revoked_sessions:
-                return False
-        return True
-    except Exception:
-        return False
+    return _session_mgr.verify_session(token, profile)
 
 
 def session_needs_renewal(token: str | None, profile: str = DEFAULT_PROFILE) -> bool:
-    """True, если сессия валидна, но выдана достаточно давно для продления."""
-    if not token or len(token) > 512 or "." not in token:
-        return False
-    try:
-        payload, signature = token.split(".", 1)
-        if not constant_time_equal(signature, sign(payload, profile)):
-            return False
-        data = json.loads(b64url_decode(payload))
-        exp = int(data.get("exp", 0))
-        issued = exp - SESSION_TTL_SECONDS
-        return (time.time() - issued) > SESSION_RENEW_AFTER_SECONDS
-    except Exception:
-        return False
+    return _session_mgr.session_needs_renewal(token, profile)
 
 
 def revoke_session(token: str | None, profile: str = DEFAULT_PROFILE) -> None:
-    if not token or len(token) > 512 or "." not in token:
-        return
-    _ensure_revoked_sessions_loaded()
-    try:
-        payload, signature = token.split(".", 1)
-        if not constant_time_equal(signature, sign(payload, profile)):
-            return
-        data = json.loads(b64url_decode(payload))
-        nonce = str(data.get("nonce") or "")
-        exp = int(data.get("exp", 0))
-        now = int(time.time())
-        if not nonce or exp <= now:
-            return
-        with _revoked_sessions_lock:
-            expired = [k for k, v in _revoked_sessions.items() if v <= now]
-            for k in expired:
-                _revoked_sessions.pop(k, None)
-            if len(_revoked_sessions) >= 2048:
-                _revoked_sessions.pop(next(iter(_revoked_sessions)))
-            _revoked_sessions[nonce] = exp
-        with contextlib.suppress(Exception):
-            with _db_lock, auth_db_connect() as conn:
-                conn.execute("DELETE FROM revoked_sessions WHERE expires_at <= ?", (now,))
-                conn.execute(
-                    "INSERT OR REPLACE INTO revoked_sessions (nonce, expires_at) VALUES (?, ?)",
-                    (nonce, exp),
-                )
-    except Exception:
-        return
+    _session_mgr.revoke_session(token, profile)
 
 
 def request_profile(request: Request) -> str:
-    """Профиль, к которому относится запрос.
-
-    Определяется по заголовку-подсказке от страницы (X-Krafen-Profile) и проверяется
-    по cookie сессии этого профиля; без валидной сессии возвращается основной профиль.
-    """
-    hinted = str(request.headers.get("x-krafen-profile") or "").strip().lower()
-    return hinted if hinted in PROFILES else DEFAULT_PROFILE
+    return _session_mgr.request_profile(request)
 
 
 def session_cookie_name(request: Request) -> str:
-    return profile_spec(request_profile(request))["cookie"]
+    return _session_mgr.session_cookie_name(request)
 
 
 def require_admin(request: Request, profile: str | None = None) -> None:
-    profile = profile or request_profile(request)
-    cookie_name = profile_spec(profile)["cookie"]
-    if not verify_session(request.cookies.get(cookie_name), profile):
-        raise HTTPException(status_code=401, detail={"error": "unauthorized"})
+    _session_mgr.require_admin(request, profile)
 
 
-_CLOUDFLARE_NETS = tuple(
-    ipaddress.ip_network(cidr)
-    for cidr in (
-        "173.245.48.0/20",
-        "103.21.244.0/22",
-        "103.22.200.0/22",
-        "103.31.4.0/22",
-        "141.101.64.0/18",
-        "108.162.192.0/18",
-        "190.93.240.0/20",
-        "188.114.96.0/20",
-        "197.234.240.0/22",
-        "198.41.128.0/17",
-        "162.158.0.0/15",
-        "104.16.0.0/13",
-        "104.24.0.0/14",
-        "172.64.0.0/13",
-        "131.0.72.0/22",
-        "2400:cb00::/32",
-        "2606:4700::/32",
-        "2803:f800::/32",
-        "2405:b500::/32",
-        "2405:8100::/32",
-        "2a06:98c0::/29",
-        "2c0f:f248::/32",
-    )
-)
-
-
-def _parse_extra_trusted_nets(raw: str) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
-    if not raw or raw in {"0", "1", "true", "false", "yes", "no", "on", "off", "auto"}:
-        return ()
-    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
-    for part in raw.split(","):
-        item = part.strip()
-        if not item:
-            continue
-        with contextlib.suppress(ValueError):
-            nets.append(ipaddress.ip_network(item, strict=False))
-    return tuple(nets)
-
-
+_CLOUDFLARE_NETS = _csrf_mod.CLOUDFLARE_NETS
+_parse_extra_trusted_nets = _csrf_mod.parse_extra_trusted_nets
 _EXTRA_TRUSTED_PROXY_NETS = _parse_extra_trusted_nets(TRUST_PROXY_MODE)
+_SAFE_HOST_RE = _csrf_mod.SAFE_HOST_RE
 
 
 def _is_trusted_proxy_peer(request: Request) -> bool:
-    if TRUST_PROXY_MODE in {"0", "false", "no", "off"}:
-        return False
-    if TRUST_PROXY_MODE in {"1", "true", "yes", "on"}:
-        return True
-    peer = request.client.host if request.client else ""
-    if not peer:
-        return False
-    if peer in {"testclient", "localhost"}:
-        return True
-    try:
-        ip = ipaddress.ip_address(peer)
-        if _EXTRA_TRUSTED_PROXY_NETS:
-            return any(ip in net for net in _EXTRA_TRUSTED_PROXY_NETS) or ip.is_loopback
-        if ip.is_loopback or ip.is_private or ip.is_link_local:
-            return True
-        return any(ip in net for net in _CLOUDFLARE_NETS)
-    except ValueError:
-        return False
-
-
-_SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}(?::\d{1,5})?$")
+    return _security_ctx.is_trusted_proxy_peer(request)
 
 
 def _effective_request_host(request: Request) -> str:
-    candidates: list[str] = []
-    if _is_trusted_proxy_peer(request):
-        xfh = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
-        if xfh:
-            candidates.append(xfh)
-    raw_host = (request.headers.get("host") or request.url.netloc or "").split(",")[0].strip()
-    if raw_host:
-        candidates.append(raw_host)
-    for h in candidates:
-        if _SAFE_HOST_RE.fullmatch(h):
-            return h.lower()
-    return f"localhost:{PORT}"
+    return _security_ctx.effective_request_host(request)
 
 
 def _is_e2b_preview_request(request: Request) -> bool:
-    if not ALLOW_E2B_PREVIEW:
-        return False
-    host_only = _effective_request_host(request).split(":", 1)[0]
-    return host_only.endswith(".e2b.app")
+    return _security_ctx.is_e2b_preview_request(request)
 
 
 def _is_cloudflare_peer(request: Request) -> bool:
-    if TRUST_PROXY_MODE in {"0", "false", "no", "off"}:
-        return False
-    peer = request.client.host if request.client else ""
-    if not peer:
-        return False
-    with contextlib.suppress(ValueError):
-        ip = ipaddress.ip_address(peer)
-        return any(ip in net for net in _CLOUDFLARE_NETS)
-    return False
+    return _security_ctx.is_cloudflare_peer(request)
 
 
 def is_https_request(request: Request) -> bool:
-    if _is_trusted_proxy_peer(request):
-        proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-        if proto:
-            return proto == "https"
-    return request.url.scheme == "https"
+    return _security_ctx.is_https_request(request)
 
 
 def require_same_origin(request: Request) -> None:
-    """Защита от CSRF для state-changing запросов."""
-    allow_e2b_iframe = _is_e2b_preview_request(request)
-    sec_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
-    if sec_site and sec_site not in ("same-origin", "none") and not allow_e2b_iframe:
-        raise HTTPException(status_code=403, detail={"error": "csrf_blocked"})
-
-    origin = (request.headers.get("origin") or "").strip()
-    if origin == "null":
-        raise HTTPException(status_code=403, detail={"error": "csrf_blocked"})
-    if origin:
-        parsed_origin = urlsplit(origin)
-        origin_host = (parsed_origin.netloc or "").strip().lower()
-        allowed_hosts = {_effective_request_host(request)}
-        if PUBLIC_ORIGIN:
-            pub_host = (urlsplit(PUBLIC_ORIGIN).netloc or "").strip().lower()
-            if pub_host:
-                allowed_hosts.add(pub_host)
-        if not origin_host or (origin_host not in allowed_hosts and not allow_e2b_iframe):
-            raise HTTPException(status_code=403, detail={"error": "csrf_blocked"})
-    elif sec_site != "same-origin" and not allow_e2b_iframe:
-        raise HTTPException(status_code=403, detail={"error": "csrf_blocked"})
+    _security_ctx.require_same_origin(request)
 
 
 def cookie_header(request: Request, name: str, value: str, max_age: int, path: str = "/") -> str:
-    https = is_https_request(request)
-    if SECURE_COOKIES_MODE == "1":
-        secure = True
-    elif SECURE_COOKIES_MODE == "0":
-        secure = False
-    else:
-        secure = https
-
-    in_iframe = request.headers.get("sec-fetch-dest", "").lower() == "iframe"
-    same_site = "None" if (in_iframe and secure and _is_e2b_preview_request(request)) else "Lax"
-
-    parts = [f"{name}={value}", f"Max-Age={max_age}", f"Path={path}", "HttpOnly", f"SameSite={same_site}"]
-    if secure:
-        parts.append("Secure")
-    return "; ".join(parts)
+    return _security_ctx.cookie_header(request, name, value, max_age, path)
 
 
 def client_ip(request: Request) -> str:
-    if _is_trusted_proxy_peer(request):
-        forwarded = ""
-        if _is_cloudflare_peer(request):
-            forwarded = request.headers.get("cf-connecting-ip") or ""
-        if not forwarded:
-            forwarded = (
-                request.headers.get("x-real-ip")
-                or request.headers.get("x-forwarded-for")
-                or ""
-            )
-        if forwarded:
-            cand = forwarded.split(",")[0].strip()[:80]
-            with contextlib.suppress(ValueError):
-                return str(ipaddress.ip_address(cand))
-    return request.client.host if request.client else "unknown"
+    return _security_ctx.client_ip(request)
 
 
 _MAX_RATE_BUCKETS = 4096
 
 
 def _prune_rate_buckets_locked(now: float, max_age: float = 300.0) -> None:
-    if len(_rate_buckets) > 2048:
-        cutoff = now - max_age
-        stale = [k for k, v in _rate_buckets.items() if not v or v[-1] <= cutoff]
-        for k in stale:
-            _rate_buckets.pop(k, None)
-    if len(_rate_buckets) >= _MAX_RATE_BUCKETS:
-        # Защита памяти при массовом переборе ключей: вытесняем самые старые корзины
-        by_age = sorted(_rate_buckets.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)
-        for k, _ in by_age[:1024]:
-            _rate_buckets.pop(k, None)
+    _rate_limiter.prune_locked(now, max_age)
 
 
 def rate_limit(request: Request, name: str, limit: int = 60, period: int = 60) -> None:
-    key = f"{name}:{client_ip(request)}"
-    now = time.time()
-    with _rate_lock:
-        _prune_rate_buckets_locked(now, max(period, 300))
-        bucket = [ts for ts in _rate_buckets.get(key, []) if ts > now - period]
-        if len(bucket) >= limit:
-            raise HTTPException(status_code=429, detail={"error": "rate_limited"})
-        bucket.append(now)
-        _rate_buckets[key] = bucket
+    _rate_limiter.check(client_ip(request), name, limit, period)
 
 
 def _check_admin_failed_login_guard(request: Request, profile: str = DEFAULT_PROFILE) -> None:
-    # Ограничение только по IP и профилю: злоумышленник с разных IP не блокирует вход владельцу.
-    ip_key = f"admin_fail_ip:{profile}:{client_ip(request)}"
-    now = time.time()
-    with _rate_lock:
-        ip_fails = [ts for ts in _rate_buckets.get(ip_key, []) if ts > now - 300]
-        if len(ip_fails) >= 8:
-            raise HTTPException(status_code=429, detail={"error": "rate_limited"})
+    _rate_limiter.check_failed_login(client_ip(request), profile)
 
 
 def _record_admin_failed_login(request: Request, profile: str = DEFAULT_PROFILE) -> None:
-    ip_key = f"admin_fail_ip:{profile}:{client_ip(request)}"
-    now = time.time()
-    with _rate_lock:
-        _prune_rate_buckets_locked(now, 300)
-        bucket = [ts for ts in _rate_buckets.get(ip_key, []) if ts > now - 300]
-        bucket.append(now)
-        _rate_buckets[ip_key] = bucket
+    _rate_limiter.record_failed_login(client_ip(request), profile)
 
 
 def j(body: Any, status: int = 200, headers: dict[str, str] | None = None) -> JSONResponse:
@@ -2664,48 +2366,6 @@ def _max_body_bytes_for_path(path: str) -> int:
     if path.startswith("/api/vods/") and path.endswith("/thumb"):
         return _MAX_BODY_THUMB
     return _MAX_BODY_DEFAULT
-
-
-def security_headers(
-    nonce: str | None = None,
-    *,
-    is_https: bool = False,
-    allow_frame: bool = False,
-) -> dict[str, str]:
-    script_src = "script-src 'self'"
-    if nonce:
-        script_src += f" 'nonce-{nonce}'"
-    style_src = "'self' 'unsafe-inline' https://fonts.googleapis.com"
-    csp_parts = [
-        "default-src 'self'",
-        "base-uri 'self'",
-        "object-src 'none'",
-        "form-action 'self'",
-        script_src,
-        f"style-src {style_src}",
-        f"style-src-elem {style_src}",
-        "style-src-attr 'unsafe-inline'",
-        "font-src 'self' https://fonts.gstatic.com data:",
-        "img-src 'self' data: https:",
-        "media-src 'self' blob: https:",
-        "worker-src 'self' blob:",
-        "frame-src 'self' https://drive.google.com https://*.google.com https://*.googleusercontent.com",
-        "connect-src 'self'",
-    ]
-    if not allow_frame:
-        csp_parts.append("frame-ancestors 'self'")
-    out = {
-        "X-Content-Type-Options": "nosniff",
-        "Referrer-Policy": "strict-origin-when-cross-origin",
-        "Cross-Origin-Opener-Policy": "same-origin-allow-popups",
-        "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
-        "Content-Security-Policy": "; ".join(csp_parts),
-    }
-    if not allow_frame:
-        out["X-Frame-Options"] = "SAMEORIGIN"
-    if is_https:
-        out["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-    return out
 
 
 def _accepts_gzip(request: Request) -> bool:
@@ -3970,92 +3630,28 @@ def admin_clear_cache(request: Request, body: dict[str, Any]) -> JSONResponse:
     return j({"ok": True, "target": target, "removed": removed_files, "freed_bytes": freed_bytes})
 
 
-_alert_lock = threading.Lock()
-_alert_cooldowns: dict[str, float] = {}
-_http_5xx_timestamps: deque[float] = deque(maxlen=64)
 _drive_sync_failures = 0
-_health_alert_poller_started = False
 
 
 def _send_telegram_admin_message(text_msg: str) -> tuple[bool, str]:
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_ADMIN_CHAT_ID:
-        return False, "telegram_not_configured"
-    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    try:
-        res = requests.post(
-            api_url,
-            json={
-                "chat_id": TELEGRAM_ADMIN_CHAT_ID,
-                "text": str(text_msg)[:3800],
-                "disable_web_page_preview": True,
-            },
-            timeout=6,
-        )
-        if res.ok:
-            return True, "ok"
-        return False, f"http_{res.status_code}"
-    except Exception:
-        return False, "request_failed"
+    return _notifications.send_message(text_msg)
 
 
 def _maybe_send_admin_tg_alert(kind: str, text_msg: str, cooldown_s: float = 3600.0) -> bool:
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_ADMIN_CHAT_ID:
-        return False
-    now = time.time()
-    with _alert_lock:
-        last_ts = _alert_cooldowns.get(kind, 0.0)
-        if now - last_ts < cooldown_s:
-            return False
-        _alert_cooldowns[kind] = now
-    threading.Thread(
-        target=_send_telegram_admin_message,
-        args=(text_msg,),
-        name=f"tg-alert-{kind}",
-        daemon=True,
-    ).start()
-    return True
+    return _notifications.maybe_send_alert(kind, text_msg, cooldown_s=cooldown_s)
 
 
 def _record_5xx_for_alerts(status_code: int, path: str) -> None:
-    now = time.time()
-    cutoff = now - 300.0
-    burst_count = 0
-    with _alert_lock:
-        _http_5xx_timestamps.append(now)
-        while _http_5xx_timestamps and _http_5xx_timestamps[0] < cutoff:
-            _http_5xx_timestamps.popleft()
-        burst_count = len(_http_5xx_timestamps)
-    if burst_count >= 5:
-        _maybe_send_admin_tg_alert(
-            "http_5xx",
-            f"[krafen.me] Зафиксирован всплеск 5xx на VPS: {burst_count} ошибок за 5 мин (последняя: {status_code} {path[:120]})",
-            cooldown_s=1800.0,
-        )
+    _notifications.record_5xx(status_code, path)
 
 
 def _check_vps_disk_alert() -> None:
-    try:
-        du = shutil.disk_usage(DATA_DIR)
-        free_gb = du.free / (1024.0 ** 3)
-        if free_gb < ALERT_MIN_FREE_GB:
-            _maybe_send_admin_tg_alert(
-                "low_disk",
-                f"[krafen.me] Мало места на диске VPS: свободно {free_gb:.2f} ГБ (порог {ALERT_MIN_FREE_GB:.1f} ГБ)",
-                cooldown_s=21600.0,
-            )
-    except OSError:
-        pass
-
-    # Проверка протухшего heartbeat домашнего recorder.py
-    hb = kv_get("recorder_heartbeat")
-    if isinstance(hb, dict) and hb.get("ts"):
-        age_s = time.time() - float(hb.get("ts") or 0)
-        if age_s > 1800.0:
-            _maybe_send_admin_tg_alert(
-                "home_recorder_stale",
-                f"[krafen.me] Домашний рекордер (@{hb.get('channel') or RECORDER_CHANNEL}) не отвечает более {int(age_s // 60)} мин.",
-                cooldown_s=21600.0,
-            )
+    _notifications.check_vps_health(
+        data_dir=DATA_DIR,
+        alert_min_free_gb=ALERT_MIN_FREE_GB,
+        recorder_channel=RECORDER_CHANNEL,
+        recorder_heartbeat=kv_get("recorder_heartbeat"),
+    )
 
 
 def _next_msk_midnight(now_msk: datetime | None = None) -> datetime:
@@ -4109,7 +3705,7 @@ def _build_full_server_backup_zip() -> bytes:
         "vods", "brain", "scratch",
     }
     skip_names = {"ipinfo_lite.mmdb", "server.pid", "recorder.pid", "server.log", "server.log.old", "recorder.log", "rclone.conf"}
-    code_prefixes = ("danonsha/", "recorder/", "tests/", "images/")
+    code_prefixes = ("danonsha/", "krafen_app/", "recorder/", "tests/", "images/")
 
     def _is_secret_file(rel: str, fname: str) -> bool:
         low = fname.lower()
@@ -4234,105 +3830,12 @@ def _send_telegram_backup_zip() -> tuple[bool, str]:
 
 
 def _start_health_alert_poller() -> None:
-    global _health_alert_poller_started
-    if _health_alert_poller_started:
-        return
-    _health_alert_poller_started = True
-
-    def _poller() -> None:
-        time.sleep(30)
-        while True:
-            _check_vps_disk_alert()
-            time.sleep(600)
-
-    threading.Thread(target=_poller, name="vps-health-alerts", daemon=True).start()
+    _notifications.start_health_alert_poller(_check_vps_disk_alert, interval_s=600.0, initial_delay_s=30.0)
 
 
-def _is_safe_public_http_url(raw_url: Any) -> str | None:
-    cleaned = clean_url(raw_url, 2000)
-    if not cleaned:
-        return None
-    parsed = urlsplit(cleaned)
-    if parsed.scheme not in {"http", "https"}:
-        return None
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if not host or host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
-        return None
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    try:
-        ip = ipaddress.ip_address(host)
-        return cleaned if ip.is_global else None
-    except ValueError:
-        pass
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
-        return None
-    if not infos:
-        return None
-    for info in infos:
-        addr = info[4][0]
-        try:
-            resolved_ip = ipaddress.ip_address(addr.split("%")[0])
-        except ValueError:
-            continue
-        if not resolved_ip.is_global:
-            return None
-    return cleaned
-
-
-def _unwrap_checkable_url(raw_url: Any) -> str | None:
-    s = str(raw_url or "").strip()
-    if not s:
-        return None
-    if s.startswith("/api/img?"):
-        qs = parse_qs(urlsplit(s).query)
-        inner = qs.get("u", [""])[0]
-        return inner or None
-    if s.startswith(("http://", "https://")):
-        return s
-    return None
-
-
-def _check_single_external_url(raw_url: str) -> dict[str, Any]:
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; KrafenLinkCheck/1.0)"}
-    cur = _is_safe_public_http_url(raw_url)
-    if not cur:
-        return {"ok": False, "status": 0, "reason": "Небезопасный или неразрешённый URL"}
-
-    session = requests.Session()
-    try:
-        for _hop in range(4):
-            try:
-                res = session.head(cur, headers=headers, timeout=5, allow_redirects=False)
-                if res.status_code in (403, 405, 501, 999):
-                    res.close()
-                    res = session.get(cur, headers=headers, timeout=5, allow_redirects=False, stream=True)
-            except requests.Timeout:
-                return {"ok": False, "status": 0, "reason": "Таймаут (5с)"}
-            except requests.RequestException as exc:
-                return {"ok": False, "status": 0, "reason": text(type(exc).__name__, 80)}
-
-            try:
-                code = int(res.status_code)
-                if code in (301, 302, 303, 307, 308):
-                    loc = res.headers.get("location") or ""
-                    if not loc:
-                        return {"ok": False, "status": code, "reason": f"HTTP {code} без Location"}
-                    next_abs = loc if loc.startswith(("http://", "https://")) else urlsplit(cur)._replace(path=loc if loc.startswith("/") else "/" + loc, query="", fragment="").geturl()
-                    safe_next = _is_safe_public_http_url(next_abs)
-                    if not safe_next:
-                        return {"ok": False, "status": code, "reason": "Редирект на приватный/недопустимый узел"}
-                    cur = safe_next
-                    continue
-                if code < 400:
-                    return {"ok": True, "status": code, "reason": "ok"}
-                return {"ok": False, "status": code, "reason": f"HTTP {code}"}
-            finally:
-                res.close()
-        return {"ok": False, "status": 310, "reason": "Слишком много редиректов"}
-    finally:
-        session.close()
+_is_safe_public_http_url = _url_safety_mod.is_safe_public_http_url
+_unwrap_checkable_url = _url_safety_mod.unwrap_checkable_url
+_check_single_external_url = _url_safety_mod.check_single_external_url
 
 
 @app.post("/api/admin/alerts/test")
@@ -4432,15 +3935,7 @@ def admin_check_links(request: Request) -> JSONResponse:
 
 
 def _require_recorder_auth(request: Request) -> None:
-    if not RECORDER_TOKEN:
-        raise HTTPException(status_code=503, detail="recorder_token_not_configured")
-    raw = (request.headers.get("x-recorder-token") or "").strip()
-    if not raw:
-        auth_h = (request.headers.get("authorization") or "").strip()
-        if auth_h.lower().startswith("bearer "):
-            raw = auth_h[7:].strip()
-    if not raw or not hmac.compare_digest(raw, RECORDER_TOKEN):
-        raise HTTPException(status_code=401, detail="invalid_recorder_token")
+    _session_mgr.require_recorder_auth(request, RECORDER_TOKEN)
 
 
 @app.post("/api/recorder/heartbeat")
@@ -5675,53 +5170,9 @@ def resolve_vapid_keys() -> tuple[Any, str]:
         return _cached_vapid_pair
 
 
-_ALLOWED_PUSH_HOSTS = {
-    "fcm.googleapis.com",
-    "android.googleapis.com",
-    "updates.push.services.mozilla.com",
-    "push.services.mozilla.com",
-    "updates-push.services.mozilla.com",
-}
-_ALLOWED_PUSH_SUFFIXES = (
-    ".notify.windows.com",
-    ".push.apple.com",
-    ".push.samsungosp.com",
-    ".push.opera.com",
-)
-
-
-def _is_safe_push_endpoint(raw_url: Any) -> str | None:
-    cleaned = clean_url(raw_url, 2000)
-    if not cleaned:
-        return None
-    parsed = urlsplit(cleaned)
-    if parsed.port is not None and parsed.port != 443:
-        return None
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if not host or host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
-        return None
-    if host not in _ALLOWED_PUSH_HOSTS and not any(host.endswith(sfx) for sfx in _ALLOWED_PUSH_SUFFIXES):
-        return None
-    try:
-        ip = ipaddress.ip_address(host)
-        return cleaned if ip.is_global else None
-    except ValueError:
-        pass
-    try:
-        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-    except OSError:
-        return None
-    if not infos:
-        return None
-    for info in infos:
-        addr = info[4][0]
-        try:
-            resolved_ip = ipaddress.ip_address(addr.split("%")[0])
-        except ValueError:
-            continue
-        if not resolved_ip.is_global:
-            return None
-    return cleaned
+_ALLOWED_PUSH_HOSTS = _url_safety_mod.ALLOWED_PUSH_HOSTS
+_ALLOWED_PUSH_SUFFIXES = _url_safety_mod.ALLOWED_PUSH_SUFFIXES
+_is_safe_push_endpoint = _url_safety_mod.is_safe_push_endpoint
 
 
 def _normalize_push_channel(raw: Any) -> str:
@@ -5734,8 +5185,7 @@ def send_stream_push_notifications(channel: str, title: str, body_text: str, url
     vapid_inst, _ = resolve_vapid_keys()
     if vapid_inst is None or _send_webpush is None:
         return {"sent": 0, "failed": 0, "removed": 0}
-    with _db_lock, auth_db_connect() as conn:
-        rows = conn.execute("SELECT endpoint, p256dh, auth, channels_json FROM push_subscriptions").fetchall()
+    rows = _auth_repo.list_push_subscriptions()
     if not rows:
         return {"sent": 0, "failed": 0, "removed": 0}
 
@@ -5757,10 +5207,7 @@ def send_stream_push_notifications(channel: str, title: str, body_text: str, url
     push_session.max_redirects = 0
     try:
         for r in rows:
-            try:
-                channels = json.loads(r["channels_json"] or "[]")
-            except Exception:
-                channels = []
+            channels = r["channels"]
             if channel != "*" and channel not in channels and "all" not in channels:
                 continue
             safe_ep = _is_safe_push_endpoint(r["endpoint"])
@@ -5792,9 +5239,7 @@ def send_stream_push_notifications(channel: str, title: str, body_text: str, url
     finally:
         push_session.close()
 
-    if dead_endpoints:
-        with _db_lock, auth_db_connect() as conn:
-            conn.executemany("DELETE FROM push_subscriptions WHERE endpoint = ?", [(ep,) for ep in dead_endpoints])
+    _auth_repo.delete_push_subscriptions(dead_endpoints)
     return {"sent": sent, "failed": failed, "removed": len(dead_endpoints)}
 
 
@@ -5813,9 +5258,7 @@ def _start_twitch_push_poller() -> None:
         while True:
             time.sleep(90)
             try:
-                with _db_lock, auth_db_connect() as conn:
-                    cnt = int(conn.execute("SELECT COUNT(*) FROM push_subscriptions").fetchone()[0] or 0)
-                if cnt <= 0:
+                if _auth_repo.count_push_subscriptions() <= 0:
                     continue
                 last_notified = kv_get("push_last_notified", {})
                 if not isinstance(last_notified, dict):
@@ -5868,14 +5311,9 @@ def api_push_status(request: Request, body: dict[str, Any]) -> JSONResponse:
     channel = _normalize_push_channel(body.get("channel"))
     if not endpoint:
         return j({"subscribed": False})
-    with _db_lock, auth_db_connect() as conn:
-        row = conn.execute("SELECT channels_json FROM push_subscriptions WHERE endpoint = ?", (endpoint,)).fetchone()
-    if not row:
+    channels = _auth_repo.get_push_subscription_channels(endpoint)
+    if channels is None:
         return j({"subscribed": False})
-    try:
-        channels = json.loads(row["channels_json"] or "[]")
-    except Exception:
-        channels = []
     return j({"subscribed": channel in channels or "all" in channels, "channels": channels})
 
 
@@ -5893,35 +5331,9 @@ def api_push_subscribe(request: Request, body: dict[str, Any]) -> JSONResponse:
     if not endpoint or not p256dh or not auth_key:
         return j({"error": "invalid_subscription"}, 400)
     channel = _normalize_push_channel(body.get("channel"))
-    now = int(time.time())
-    with _db_lock, auth_db_connect() as conn:
-        total = int(conn.execute("SELECT COUNT(*) FROM push_subscriptions").fetchone()[0] or 0)
-        existing = conn.execute("SELECT channels_json FROM push_subscriptions WHERE endpoint = ?", (endpoint,)).fetchone()
-        if not existing and total >= 5000:
-            return j({"error": "subscriptions_full"}, 503)
-        channels: list[str] = []
-        if existing:
-            try:
-                parsed_c = json.loads(existing["channels_json"] or "[]")
-                if isinstance(parsed_c, list):
-                    channels = [str(x) for x in parsed_c if isinstance(x, str)]
-            except Exception:
-                pass
-        if channel not in channels:
-            channels.append(channel)
-        c_json = json.dumps(channels, ensure_ascii=False, separators=(",", ":"))
-        conn.execute(
-            """
-            INSERT INTO push_subscriptions (endpoint, p256dh, auth, channels_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(endpoint) DO UPDATE SET
-                p256dh = excluded.p256dh,
-                auth = excluded.auth,
-                channels_json = excluded.channels_json,
-                updated_at = excluded.updated_at
-            """,
-            (endpoint, p256dh, auth_key, c_json, now, now),
-        )
+    ok, channels = _auth_repo.subscribe_push(endpoint, p256dh, auth_key, channel, max_subscriptions=5000)
+    if not ok:
+        return j({"error": "subscriptions_full"}, 503)
     return j({"ok": True, "channels": channels})
 
 
@@ -5933,24 +5345,8 @@ def api_push_unsubscribe(request: Request, body: dict[str, Any]) -> JSONResponse
     if not endpoint:
         return j({"ok": True})
     raw_ch = text(body.get("channel"), 40)
-    with _db_lock, auth_db_connect() as conn:
-        if not raw_ch:
-            conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
-        else:
-            channel = _normalize_push_channel(raw_ch)
-            row = conn.execute("SELECT channels_json FROM push_subscriptions WHERE endpoint = ?", (endpoint,)).fetchone()
-            if row:
-                try:
-                    channels = [c for c in json.loads(row["channels_json"] or "[]") if c != channel]
-                except Exception:
-                    channels = []
-                if channels:
-                    conn.execute(
-                        "UPDATE push_subscriptions SET channels_json = ?, updated_at = ? WHERE endpoint = ?",
-                        (json.dumps(channels, separators=(",", ":")), int(time.time()), endpoint),
-                    )
-                else:
-                    conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
+    channel = _normalize_push_channel(raw_ch) if raw_ch else ""
+    _auth_repo.unsubscribe_push(endpoint, channel)
     return j({"ok": True})
 
 
@@ -6469,25 +5865,7 @@ def discord_invite(request: Request, code: str = DISCORD_INVITE_CODE) -> JSONRes
 
 # ----------------------------- Прокси обложек для РФ (/api/img) -----------------------------
 
-_PROXY_IMG_HOSTS = frozenset({
-    "cdn.discordapp.com",
-    "media.discordapp.net",
-    "shikimori.one",
-    "nyaa.shikimori.one",
-    "desu.shikimori.one",
-    "dere.shikimori.one",
-    "kawai.shikimori.one",
-    "image.tmdb.org",
-    "images.igdb.com",
-    "i.scdn.co",
-    "lastfm.freetls.fastly.net",
-    "lastfm-img2.akamaized.net",
-    "static-cdn.jtvnw.net",
-    "drive.google.com",
-    "lh3.googleusercontent.com",
-    "images.weserv.nl",
-    "m.media-amazon.com",
-})
+_PROXY_IMG_HOSTS = _url_safety_mod.PROXY_IMG_HOSTS
 _SAFE_IMG_MIMES = {
     "image/jpeg": ".jpg",
     "image/jpg": ".jpg",
@@ -6500,13 +5878,7 @@ _MAX_PROXY_IMG_BYTES = 4 * 1024 * 1024
 _IMG_CACHE_PRUNE_LOCK = threading.Lock()
 
 
-def _is_allowed_proxy_img_url(raw_url: str) -> bool:
-    cleaned = clean_url(raw_url)
-    if not cleaned:
-        return False
-    parsed = urlsplit(cleaned)
-    host = (parsed.hostname or "").lower().rstrip(".")
-    return parsed.scheme == "https" and host in _PROXY_IMG_HOSTS
+_is_allowed_proxy_img_url = _url_safety_mod.is_allowed_proxy_img_url
 
 
 def _prune_img_cache() -> None:
