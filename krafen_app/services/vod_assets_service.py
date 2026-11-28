@@ -13,6 +13,8 @@ from typing import Any, Protocol
 from krafen_app.config import MIME, Settings
 from krafen_app.security.url_safety import text
 from krafen_app.services.vod_service import (
+    is_contained_dir,
+    is_contained_regular_file,
     is_safe_vod_name,
     parse_webvtt_cues,
     vod_cache_stem,
@@ -63,16 +65,7 @@ class VodTranscriptAsset:
     raw_vtt_bytes: bytes | None = None
 
 
-def _is_contained_regular_file(base_dir: Path, candidate: Path) -> bool:
-    """Проверяет, что `candidate` — обычный файл строго внутри `base_dir` (защита от Path Traversal/symlink)."""
-    try:
-        base_resolved = base_dir.resolve()
-        cand_resolved = candidate.resolve()
-        if not cand_resolved.is_relative_to(base_resolved):
-            return False
-        return cand_resolved.is_file()
-    except OSError:
-        return False
+_is_contained_regular_file = is_contained_regular_file
 
 
 def _parse_chat_timestamp(value: Any) -> float:
@@ -177,7 +170,7 @@ class VodAssetsService:
         chat_headers = {"X-Content-Type-Options": "nosniff"}
 
         folder = self._vods.find_local_vod(vod_id)
-        if folder is not None:
+        if folder is not None and is_contained_dir(settings.record_dir, folder):
             chat_path = folder / "chat.jsonl"
             if _is_contained_regular_file(settings.record_dir, chat_path):
                 try:
@@ -248,7 +241,7 @@ class VodAssetsService:
         raw_vtt: bytes | None = None
 
         folder = self._vods.find_local_vod(vod_id)
-        if folder is not None:
+        if folder is not None and is_contained_dir(settings.record_dir, folder):
             for fn in ("transcript.vtt", "subtitles.vtt"):
                 cand = folder / fn
                 if _is_contained_regular_file(settings.record_dir, cand):

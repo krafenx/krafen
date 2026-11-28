@@ -30,7 +30,7 @@ from krafen_app.services.analytics_service import AnalyticsService
 from krafen_app.services.collections_service import CollectionsService
 from krafen_app.services.gdrive_service import GDriveService
 from krafen_app.services.suggestions_service import SuggestionsService
-from krafen_app.services.vod_service import VodService
+from krafen_app.services.vod_service import VodService, is_contained_regular_file, is_safe_vod_name
 
 LOG_REDACT_RE = re.compile(
     r"(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9_]+)",
@@ -47,14 +47,25 @@ class KVStorePort(Protocol):
     def get(self, key: str, default: Any = None) -> Any: ...
 
 
-def dir_usage_stats(directory: Path, pattern: str = "*") -> dict[str, int]:
+def dir_usage_stats(directory: Path, pattern: str | tuple[str, ...] = "*") -> dict[str, int]:
     count = 0
     size_bytes = 0
-    if not directory.is_dir():
+    try:
+        if directory.is_symlink() or not directory.is_dir():
+            return {"count": 0, "bytes": 0}
+    except OSError:
         return {"count": 0, "bytes": 0}
+
+    patterns = (pattern,) if isinstance(pattern, str) else tuple(pattern)
+    seen: set[Path] = set()
     with contextlib.suppress(OSError):
-        for p in directory.glob(pattern):
-            if p.is_file() and not p.name.startswith(".tmp_"):
+        for pat in patterns:
+            for p in directory.glob(pat):
+                if p in seen or p.name.startswith(".") or p.name.startswith(".tmp_"):
+                    continue
+                if not is_contained_regular_file(directory, p):
+                    continue
+                seen.add(p)
                 count += 1
                 with contextlib.suppress(OSError):
                     size_bytes += p.stat().st_size
@@ -333,8 +344,8 @@ class AdminService:
         settings = self._settings_provider()
         return {
             "caches": {
-                "vod_thumbs": dir_usage_stats(settings.thumb_cache_dir, "thumb_*.jpg"),
-                "vod_chats": dir_usage_stats(settings.chat_cache_dir, "chat_*.jsonl"),
+                "vod_thumbs": dir_usage_stats(settings.thumb_cache_dir, "*.jpg"),
+                "vod_chats": dir_usage_stats(settings.chat_cache_dir, ("*.jsonl", "*.vtt")),
                 "img_proxy": dir_usage_stats(settings.img_cache_dir, "img_*.*"),
                 "api_mem_entries": self._api_cache.count_active(),
                 "rate_buckets": self._rate_buckets_count_fn(),
@@ -592,7 +603,17 @@ class AdminService:
     def reset_vod_thumbs(self, raw_vod_id: Any) -> tuple[int, dict[str, Any], str]:
         if self._vod_thumbs is not None:
             return self._vod_thumbs.reset_thumbnail(raw_vod_id)
-        return self._vods.reset_vod_thumbs(raw_vod_id)
+        target = text(raw_vod_id, 160)
+        if target == "all":
+            status, body, detail = self._vods.reset_vod_thumbs("all")
+        elif not is_safe_vod_name(target):
+            return 400, {"error": "invalid_vod_id"}, ""
+        else:
+            with self._vods.get_thumb_lock(target):
+                status, body, detail = self._vods.reset_vod_thumbs(target)
+        if status == 200:
+            self._api_cache.invalidate("vods")
+        return status, body, detail
 
     def clear_cache(self, raw_target: Any) -> dict[str, Any]:
         settings = self._settings_provider()
@@ -600,12 +621,28 @@ class AdminService:
         freed_bytes = 0
         removed_files = 0
 
-        def _purge_dir(directory: Path, pattern: str) -> None:
+        def _purge_dir(directory: Path, pattern: str | tuple[str, ...]) -> None:
             nonlocal freed_bytes, removed_files
-            if not directory.is_dir():
+            try:
+                if directory.is_symlink() or not directory.is_dir():
+                    return
+                dir_res = directory.resolve()
+                rec_res = settings.record_dir.resolve()
+                # Никогда не очищаем исходную папку записей RECORD_DIR и её подкаталоги.
+                if dir_res == rec_res or dir_res.is_relative_to(rec_res):
+                    return
+            except OSError:
                 return
-            for p in directory.glob(pattern):
-                if p.is_file():
+
+            patterns = (pattern,) if isinstance(pattern, str) else tuple(pattern)
+            seen: set[Path] = set()
+            for pat in patterns:
+                for p in directory.glob(pat):
+                    if p in seen or p.name.startswith(".") or p.name.startswith(".tmp_"):
+                        continue
+                    if not is_contained_regular_file(directory, p):
+                        continue
+                    seen.add(p)
                     with contextlib.suppress(OSError):
                         freed_bytes += p.stat().st_size
                         p.unlink()
@@ -617,9 +654,11 @@ class AdminService:
         if target in ("img", "all_caches"):
             _purge_dir(settings.img_cache_dir, "img_*.*")
         if target in ("thumbs", "all_caches"):
-            _purge_dir(settings.thumb_cache_dir, "thumb_*.jpg")
+            _purge_dir(settings.thumb_cache_dir, "*.jpg")
+            self._api_cache.invalidate("vods")
         if target in ("chats", "all_caches"):
-            _purge_dir(settings.chat_cache_dir, "chat_*.jsonl")
+            _purge_dir(settings.chat_cache_dir, ("*.jsonl", "*.vtt"))
+            self._api_cache.invalidate("vods")
         if target == "analytics":
             self._analytics.clear_analytics()
 

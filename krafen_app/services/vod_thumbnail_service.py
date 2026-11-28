@@ -12,7 +12,13 @@ from typing import Any, Protocol
 from krafen_app.config import MIME, Settings
 from krafen_app.integrations.ffmpeg import DEFAULT_MAX_THUMB_BYTES, FFmpegFrameResult
 from krafen_app.security.url_safety import text
-from krafen_app.services.vod_service import atomic_write_jpeg, is_safe_vod_name
+from krafen_app.services.vod_service import (
+    atomic_write_jpeg,
+    is_contained_dir,
+    is_contained_regular_file,
+    is_contained_write_target,
+    is_safe_vod_name,
+)
 
 DEFAULT_MIN_SERVED_THUMB_BYTES = 513
 DEFAULT_MAX_UPLOAD_THUMB_BYTES = 524_288
@@ -31,6 +37,7 @@ class VodThumbLookupPort(Protocol):
     def save_client_thumb(self, vod_id: str, raw: bytes, *, force_override: bool = False) -> tuple[int, dict[str, Any]]: ...
     def reset_vod_thumbs(self, raw_vod_id: Any) -> tuple[int, dict[str, Any], str]: ...
     def has_cached_thumb(self, vod_id: str) -> bool: ...
+    def mark_thumb_source(self, vod_id: str, source: str | None) -> None: ...
 
 
 class FFmpegFramePort(Protocol):
@@ -72,27 +79,7 @@ class VodThumbFile:
     headers: dict[str, str]
 
 
-def _is_contained_file(
-    base_dir: Path,
-    candidate: Path,
-    *,
-    min_bytes: int = DEFAULT_MIN_SERVED_THUMB_BYTES,
-    max_bytes: int = DEFAULT_MAX_THUMB_BYTES,
-) -> bool:
-    """Проверяет, что `candidate` — обычный файл (не symlink) строго внутри `base_dir` и в пределах размера."""
-    try:
-        if candidate.is_symlink():
-            return False
-        base_resolved = base_dir.resolve()
-        cand_resolved = candidate.resolve()
-        if not cand_resolved.is_relative_to(base_resolved):
-            return False
-        if not cand_resolved.is_file():
-            return False
-        sz = cand_resolved.stat().st_size
-        return min_bytes <= sz <= max_bytes
-    except OSError:
-        return False
+_is_contained_file = is_contained_regular_file
 
 
 def _is_valid_downloaded_image_bytes(raw: bytes | None, *, min_bytes: int = 513, max_bytes: int = DEFAULT_MAX_THUMB_BYTES) -> bool:
@@ -119,7 +106,7 @@ def _read_local_meta_thumb_hints(folder: Path) -> tuple[str, str, int]:
     video_name = "video.mp4"
     thumb_name = "thumb.jpg"
     duration_s = 0
-    if not _is_contained_file(folder, meta_file, min_bytes=2, max_bytes=1024 * 1024):
+    if not is_contained_regular_file(folder, meta_file, min_bytes=2, max_bytes=1024 * 1024):
         return thumb_name, video_name, duration_s
     try:
         m = json.loads(meta_file.read_text(encoding="utf-8"))
@@ -174,7 +161,11 @@ class VodThumbnailService:
             candidates.append(folder / thumb_name)
         candidates.append(folder / "thumb.jpg")
         for cand in candidates:
-            if _is_contained_file(folder, cand) and _is_contained_file(record_dir, cand):
+            if is_contained_regular_file(
+                folder, cand, min_bytes=DEFAULT_MIN_SERVED_THUMB_BYTES, max_bytes=DEFAULT_MAX_THUMB_BYTES
+            ) and is_contained_regular_file(
+                record_dir, cand, min_bytes=DEFAULT_MIN_SERVED_THUMB_BYTES, max_bytes=DEFAULT_MAX_THUMB_BYTES
+            ):
                 return cand
         return None
 
@@ -189,11 +180,7 @@ class VodThumbnailService:
 
         folder = self._vods.find_local_vod(vod_id)
         if folder is not None:
-            # Убеждаемся, что папка VOD не является symlink-выходом за пределы record_dir.
-            try:
-                if folder.is_symlink() or not folder.resolve().is_relative_to(record_dir.resolve()):
-                    return VodThumbError(404, "not found")
-            except OSError:
+            if not is_contained_dir(record_dir, folder):
                 return VodThumbError(404, "not found")
 
             thumb_name, video_name, duration_s = _read_local_meta_thumb_hints(folder)
@@ -207,14 +194,16 @@ class VodThumbnailService:
 
             video = self._vods.resolve_video_file(folder, video_name)
             if video is not None:
-                if not _is_contained_file(
+                if not is_contained_regular_file(
                     folder, video, min_bytes=1, max_bytes=512 * 1024 * 1024 * 1024
-                ) or not _is_contained_file(
+                ) or not is_contained_regular_file(
                     record_dir, video, min_bytes=1, max_bytes=512 * 1024 * 1024 * 1024
                 ):
                     return VodThumbError(404, "no thumb")
 
                 thumb_dest = folder / "thumb.jpg"
+                if not (is_contained_write_target(folder, thumb_dest) and is_contained_write_target(record_dir, thumb_dest)):
+                    return VodThumbError(404, "no thumb")
                 with self._vods.get_thumb_lock(vod_id):
                     existing = self._find_local_existing_thumb(record_dir, folder, thumb_name)
                     if existing is not None:
@@ -224,9 +213,25 @@ class VodThumbnailService:
                             headers=cache_headers,
                         )
                     seeks = _choose_local_seek_seconds(duration_s)
-                    self._ffmpeg.extract_frame(str(video), thumb_dest, seeks)
+                    gen_res = self._ffmpeg.extract_frame(str(video), thumb_dest, seeks)
+                    if (
+                        gen_res.ok
+                        and is_contained_regular_file(
+                            folder, thumb_dest, min_bytes=DEFAULT_MIN_SERVED_THUMB_BYTES, max_bytes=DEFAULT_MAX_THUMB_BYTES
+                        )
+                        and is_contained_regular_file(
+                            record_dir, thumb_dest, min_bytes=DEFAULT_MIN_SERVED_THUMB_BYTES, max_bytes=DEFAULT_MAX_THUMB_BYTES
+                        )
+                    ):
+                        marker = getattr(self._vods, "mark_thumb_source", None)
+                        if callable(marker):
+                            marker(vod_id, "generated")
 
-                if _is_contained_file(folder, thumb_dest) and _is_contained_file(record_dir, thumb_dest):
+                if is_contained_regular_file(
+                    folder, thumb_dest, min_bytes=DEFAULT_MIN_SERVED_THUMB_BYTES, max_bytes=DEFAULT_MAX_THUMB_BYTES
+                ) and is_contained_regular_file(
+                    record_dir, thumb_dest, min_bytes=DEFAULT_MIN_SERVED_THUMB_BYTES, max_bytes=DEFAULT_MAX_THUMB_BYTES
+                ):
                     return VodThumbFile(file_path=thumb_dest, media_type="image/jpeg", headers=cache_headers)
             return VodThumbError(404, "no thumb")
 
@@ -238,20 +243,21 @@ class VodThumbnailService:
 
         thumb_cache_dir = settings.thumb_cache_dir
         cached_path = self._vods.resolve_thumb_cache_path(vod_id)
-        try:
-            if not cached_path.resolve().is_relative_to(thumb_cache_dir.resolve()):
-                return VodThumbError(404, "not found")
-        except OSError:
+        if not is_contained_write_target(thumb_cache_dir, cached_path):
             return VodThumbError(404, "not found")
 
-        if _is_contained_file(thumb_cache_dir, cached_path):
+        if is_contained_regular_file(
+            thumb_cache_dir, cached_path, min_bytes=DEFAULT_MIN_SERVED_THUMB_BYTES, max_bytes=DEFAULT_MAX_THUMB_BYTES
+        ):
             return VodThumbFile(file_path=cached_path, media_type="image/jpeg", headers=cache_headers)
 
         if self._gdrive.is_unreachable():
             return VodThumbError(404, "thumb_unavailable")
 
         with self._vods.get_thumb_lock(vod_id):
-            if _is_contained_file(thumb_cache_dir, cached_path):
+            if is_contained_regular_file(
+                thumb_cache_dir, cached_path, min_bytes=DEFAULT_MIN_SERVED_THUMB_BYTES, max_bytes=DEFAULT_MAX_THUMB_BYTES
+            ):
                 return VodThumbFile(file_path=cached_path, media_type="image/jpeg", headers=cache_headers)
             if self._gdrive.is_unreachable():
                 return VodThumbError(404, "thumb_unavailable")
@@ -260,7 +266,12 @@ class VodThumbnailService:
             if thumb_drive_id:
                 raw_thumb = self._gdrive.download_small_bytes(thumb_drive_id, max_bytes=DEFAULT_MAX_THUMB_BYTES)
                 if _is_valid_downloaded_image_bytes(raw_thumb) and atomic_write_jpeg(cached_path, raw_thumb):
-                    if _is_contained_file(thumb_cache_dir, cached_path):
+                    if is_contained_regular_file(
+                        thumb_cache_dir,
+                        cached_path,
+                        min_bytes=DEFAULT_MIN_SERVED_THUMB_BYTES,
+                        max_bytes=DEFAULT_MAX_THUMB_BYTES,
+                    ):
                         return VodThumbFile(file_path=cached_path, media_type="image/jpeg", headers=cache_headers)
 
             # 2) Локальный FFmpeg по прямому потоку видео
@@ -268,7 +279,12 @@ class VodThumbnailService:
                 direct_url = self._gdrive.resolve_direct_url(drive_id)
                 if direct_url:
                     res = self._ffmpeg.extract_frame(direct_url, cached_path, (180, 30, 3))
-                    if res.ok and _is_contained_file(thumb_cache_dir, cached_path):
+                    if res.ok and is_contained_regular_file(
+                        thumb_cache_dir,
+                        cached_path,
+                        min_bytes=DEFAULT_MIN_SERVED_THUMB_BYTES,
+                        max_bytes=DEFAULT_MAX_THUMB_BYTES,
+                    ):
                         return VodThumbFile(file_path=cached_path, media_type="image/jpeg", headers=cache_headers)
 
             # 3) Публичное превью Google Drive (thumbnail / lh3 fallback)
@@ -279,7 +295,12 @@ class VodThumbnailService:
                     max_bytes=DEFAULT_MAX_THUMB_BYTES,
                 )
                 if _is_valid_downloaded_image_bytes(fallback_bytes) and atomic_write_jpeg(cached_path, fallback_bytes):
-                    if _is_contained_file(thumb_cache_dir, cached_path):
+                    if is_contained_regular_file(
+                        thumb_cache_dir,
+                        cached_path,
+                        min_bytes=DEFAULT_MIN_SERVED_THUMB_BYTES,
+                        max_bytes=DEFAULT_MAX_THUMB_BYTES,
+                    ):
                         return VodThumbFile(file_path=cached_path, media_type="image/jpeg", headers=cache_headers)
 
         return VodThumbError(404, "thumb_unavailable")
@@ -291,15 +312,12 @@ class VodThumbnailService:
             return False, False
         settings = self._settings_provider()
         allowed_base = settings.record_dir if self._vods.find_local_vod(vod_id) is not None else settings.thumb_cache_dir
-        if not _is_contained_file(allowed_base, dest, min_bytes=1025, max_bytes=DEFAULT_MAX_THUMB_BYTES):
-            # Проверяем только допустимость пути, если файла ещё нет
-            try:
-                if dest.is_symlink() or not dest.resolve().is_relative_to(allowed_base.resolve()):
-                    return False, False
-            except OSError:
-                return False, False
-            return True, False
-        return True, True
+        if not is_contained_write_target(allowed_base, dest):
+            return False, False
+        already = is_contained_regular_file(
+            allowed_base, dest, min_bytes=1025, max_bytes=DEFAULT_MAX_THUMB_BYTES
+        )
+        return True, already
 
     def save_uploaded_thumbnail(
         self,
@@ -314,10 +332,7 @@ class VodThumbnailService:
             return 404, {"error": "not found"}
         settings = self._settings_provider()
         allowed_base = settings.record_dir if self._vods.find_local_vod(vod_id) is not None else settings.thumb_cache_dir
-        try:
-            if dest.is_symlink() or not dest.resolve().is_relative_to(allowed_base.resolve()):
-                return 404, {"error": "not found"}
-        except OSError:
+        if not is_contained_write_target(allowed_base, dest):
             return 404, {"error": "not found"}
 
         status, payload = self._vods.save_client_thumb(vod_id, raw, force_override=force_override)

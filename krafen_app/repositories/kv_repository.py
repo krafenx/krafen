@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import sqlite3
 import threading
 import time
 from collections.abc import Callable
@@ -99,3 +100,73 @@ class KVRepository:
 
     def write_vod_overrides(self, overrides: dict[str, dict[str, Any]]) -> None:
         self.set("vod_overrides", overrides)
+
+    def update_json_dict(
+        self,
+        key: str,
+        mutator: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Атомарно (в одной блокировке и транзакции `BEGIN IMMEDIATE`) обновляет JSON-словарь в `kv`."""
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT value_json FROM kv WHERE key = ?", (key,)).fetchone()
+                current: dict[str, Any] = {}
+                if row:
+                    try:
+                        loaded = json.loads(row["value_json"])
+                        if isinstance(loaded, dict):
+                            current = {
+                                str(k): (dict(v) if isinstance(v, dict) else v)
+                                for k, v in loaded.items()
+                            }
+                    except Exception:
+                        current = {}
+                updated = mutator(current)
+                if not isinstance(updated, dict):
+                    raise ValueError(f"KV mutator for {key!r} must return a dict")
+                payload = json.dumps(updated, ensure_ascii=False, separators=(",", ":"))
+                now = int(time.time())
+                conn.execute(
+                    """
+                    INSERT INTO kv (key, value_json, updated_at) VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                    """,
+                    (key, payload, now),
+                )
+                conn.execute("COMMIT")
+                return updated
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def update_vod_overrides(
+        self,
+        mutator: Callable[[dict[str, dict[str, Any]]], dict[str, dict[str, Any]]],
+    ) -> dict[str, dict[str, Any]]:
+        """Атомарно обновляет словарь `vod_overrides` под единой блокировкой и транзакцией."""
+        res = self.update_json_dict("vod_overrides", mutator)  # type: ignore[arg-type]
+        return res
+
+    def get_vod_thumb_sources(self) -> dict[str, str]:
+        """Возвращает карту источников локальных `thumb.jpg` (`generated` / `uploaded`)."""
+        val = self.get("vod_thumb_sources", {})
+        if not isinstance(val, dict):
+            return {}
+        return {str(k): str(v) for k, v in val.items() if isinstance(k, str)}
+
+    def set_vod_thumb_source(self, vod_id: str, source: str | None) -> None:
+        """Атомарно обновляет источник локальной миниатюры для `vod_id`."""
+        def _mutate(cur: dict[str, Any]) -> dict[str, Any]:
+            if vod_id == "*" and source is None:
+                return {}
+            if source is None:
+                cur.pop(vod_id, None)
+            else:
+                cur[vod_id] = source
+            return cur
+
+        self.update_json_dict("vod_thumb_sources", _mutate)
