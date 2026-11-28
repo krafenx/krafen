@@ -51,17 +51,29 @@ async function boot(path) {
             const jar = new Map();
             window.__requests = requests;
             window.fetch = async (url, opts = {}) => {
-                const abs = String(url).startsWith('http') ? String(url) : BASE + String(url);
-                const headers = new Headers(opts.headers || {});
-                const cookie = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
-                if (cookie) headers.set('Cookie', cookie);
-                requests.push({ url: abs.replace(BASE, ''), profile: headers.get('X-Krafen-Profile'), method: opts.method || 'GET' });
-                const res = await fetch(abs, { ...opts, headers });
-                const setCookies = res.headers.getSetCookie ? res.headers.getSetCookie() : [];
-                for (const raw of setCookies) {
-                    const pair = raw.split(';')[0];
-                    const i = pair.indexOf('=');
-                    jar.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());
+                const abs = new URL(String(url), BASE).href;
+                const baseOrigin = new URL(BASE).origin;
+                const isSameOrigin = new URL(abs).origin === baseOrigin;
+                const safeOpts = opts && typeof opts === 'object' ? opts : {};
+                const method = String(safeOpts.method || 'GET').toUpperCase();
+                const headers = safeOpts.headers != null ? new Headers(safeOpts.headers) : new Headers();
+                if (isSameOrigin) {
+                    const cookie = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+                    if (cookie && !headers.has('Cookie')) headers.set('Cookie', cookie);
+                    if (!headers.has('Sec-Fetch-Site')) headers.set('Sec-Fetch-Site', 'same-origin');
+                    if ((method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') && !headers.has('Origin')) {
+                        headers.set('Origin', baseOrigin);
+                    }
+                }
+                requests.push({ url: isSameOrigin ? abs.replace(baseOrigin, '') : abs, profile: headers.get('X-Krafen-Profile'), method });
+                const res = await fetch(abs, { ...safeOpts, headers });
+                if (isSameOrigin) {
+                    const setCookies = res.headers.getSetCookie ? res.headers.getSetCookie() : [];
+                    for (const raw of setCookies) {
+                        const pair = raw.split(';')[0];
+                        const i = pair.indexOf('=');
+                        jar.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());
+                    }
                 }
                 return res;
             };

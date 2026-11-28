@@ -17,18 +17,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import gzip
 import hashlib
-import html
-import hmac
 import io
-import ipaddress
 import json
 import os
-import platform
 import re
 import secrets
-import shutil
 import socket
 import sqlite3
 import subprocess
@@ -38,24 +32,68 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 import requests
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import (
     FileResponse,
-    HTMLResponse,
     JSONResponse,
     PlainTextResponse,
     RedirectResponse,
-    StreamingResponse,
 )
+
+import krafen_app.config as config
+from krafen_app.core.cache import ApiCache
+from krafen_app.core.notifications import NotificationService
+from krafen_app.integrations import gdrive as _gdrive_mod
+from krafen_app.integrations.ffmpeg import FFmpegClient
+from krafen_app.integrations.gdrive import GDriveClient
+from krafen_app.integrations.geoip import COUNTRY_LABELS as _COUNTRY_LABELS
+from krafen_app.integrations.geoip import GeoIPService
+from krafen_app.repositories import collections_repository as _col_repo_mod
+from krafen_app.repositories import vod_repository as _vod_repo_mod
+from krafen_app.repositories.analytics_repository import AnalyticsRepository
+from krafen_app.repositories.auth_repository import AuthRepository
+from krafen_app.repositories.collections_repository import CollectionsRepository
+from krafen_app.repositories.db import analytics_db_lock as _analytics_db_lock
+from krafen_app.repositories.db import db_lock as _db_lock
+from krafen_app.repositories.db import sqlite_connect
+from krafen_app.repositories.kv_repository import KVRepository
+from krafen_app.repositories.suggestions_repository import SuggestionsRepository
+from krafen_app.repositories.vod_repository import VodRepository
+from krafen_app.routes.admin import create_admin_router
+from krafen_app.routes.analytics import create_analytics_router, handle_http_telemetry
+from krafen_app.routes.collections import create_collections_router
+from krafen_app.routes.vods import create_vods_router, vod_stream_result_to_response
+from krafen_app.security import csrf as _csrf_mod
+from krafen_app.security import url_safety as _url_safety_mod
+from krafen_app.security.csrf import SecurityContext, security_headers
+from krafen_app.security.rate_limit import RateLimiter
+from krafen_app.security.sessions import SessionManager, b64url, constant_time_equal
+from krafen_app.security.url_safety import clean_url, text
+from krafen_app.services import admin_service as _admin_svc_mod
+from krafen_app.services import analytics_service as _analytics_svc_mod
+from krafen_app.services import backup_service as _backup_svc_mod
+from krafen_app.services import collections_service as _col_svc_mod
+from krafen_app.services import list_import_service as _list_import_mod
+from krafen_app.services import vod_service as _vod_svc_mod
+from krafen_app.services.admin_service import AdminService
+from krafen_app.services.analytics_service import AnalyticsService, VodTrafficRecorder
+from krafen_app.services.backup_service import BackupService
+from krafen_app.services.collections_service import CollectionsService
+from krafen_app.services.gdrive_service import GDriveService
+from krafen_app.services.list_import_service import ListImportService
+from krafen_app.services.suggestions_service import SuggestionsService
+from krafen_app.services.vod_assets_service import VodAssetsService
+from krafen_app.services.vod_service import VodService
+from krafen_app.services.vod_stream_service import VodStreamService
+from krafen_app.services.vod_thumbnail_service import VodThumbnailService
+from krafen_app.services.wrapped_service import CompositeWrappedSourceProvider, WrappedService
 
 try:
     from cryptography.hazmat.primitives import serialization as _crypto_ser
@@ -83,47 +121,162 @@ except Exception:
     _PILImage = _PILDraw = _PILFilter = _PILFont = _PILOps = None
     _PIL_AVAILABLE = False
 
-ROOT = Path(__file__).resolve().parent
+ROOT = config.ROOT
+ENV_FILE_PATH = config.ENV_FILE_PATH
+load_dotenv = config.load_dotenv
+MSK_TZ = config.MSK_TZ
+DEFAULT_PROFILE = config.DEFAULT_PROFILE
+PROFILES = config.PROFILES
+
+_SETTINGS: config.Settings = config.load_settings(ROOT, ENV_FILE_PATH)
 _DOTENV_VALUES: dict[str, str] = {}
+DATA_DIR: Path = _SETTINGS.data_dir
+DB_PATH: Path = _SETTINGS.db_path
+AUTH_DB_PATH: Path = _SETTINGS.auth_db_path
+ANALYTICS_DB_PATH: Path = _SETTINGS.analytics_db_path
+HEADLESS_LOG_PATH: Path = _SETTINGS.headless_log_path
+SEED_SQL_PATH: Path = _SETTINGS.seed_sql_path
+_SERVER_STARTED_AT = time.time()
+THUMB_CACHE_DIR: Path = _SETTINGS.thumb_cache_dir
+CHAT_CACHE_DIR: Path = _SETTINGS.chat_cache_dir
+IMG_CACHE_DIR: Path = _SETTINGS.img_cache_dir
+RECORD_DIR: Path = _SETTINGS.record_dir
+PORT: int = _SETTINGS.port
+HOST: str = _SETTINGS.host
+PUBLIC_ORIGIN: str = _SETTINGS.public_origin
+ADMIN_PASSWORD: str = _SETTINGS.admin_password
+_ADMIN_PASSWORD_IS_PLACEHOLDER: bool = _SETTINGS.admin_password_is_placeholder
+SECURE_COOKIES_MODE: str = _SETTINGS.secure_cookies_mode
+TRUST_PROXY_MODE: str = _SETTINGS.trust_proxy_mode
+TWITCH_CHANNEL: str = _SETTINGS.twitch_channel
+RECORDER_CHANNEL: str = _SETTINGS.recorder_channel
+VAPID_SUBJECT: str = _SETTINGS.vapid_subject
+TWITCH_CLIENT_ID: str = _SETTINGS.twitch_client_id
+TWITCH_CLIENT_SECRET: str = _SETTINGS.twitch_client_secret
+IGDB_CLIENT_ID: str = _SETTINGS.igdb_client_id
+IGDB_CLIENT_SECRET: str = _SETTINGS.igdb_client_secret
+IGDB_ACCESS_TOKEN: str = _SETTINGS.igdb_access_token
+LASTFM_API_KEY: str = _SETTINGS.lastfm_api_key
+LASTFM_USER: str = _SETTINGS.lastfm_user
+TMDB_ACCESS_TOKEN: str = _SETTINGS.tmdb_access_token
+TMDB_API_KEY: str = _SETTINGS.tmdb_api_key
+SPOTIFY_CLIENT_ID: str = _SETTINGS.spotify_client_id
+SPOTIFY_CLIENT_SECRET: str = _SETTINGS.spotify_client_secret
+DISCORD_INVITE_CODE: str = _SETTINGS.discord_invite_code
+GDRIVE_FOLDER_ID: str = _SETTINGS.gdrive_folder_id
+GDRIVE_API_KEY: str = _SETTINGS.gdrive_api_key
+TELEGRAM_BOT_TOKEN: str = _SETTINGS.telegram_bot_token
+TELEGRAM_ADMIN_CHAT_ID: str = _SETTINGS.telegram_admin_chat_id
+ALERT_MIN_FREE_GB: float = _SETTINGS.alert_min_free_gb
+RECORDER_TOKEN: str = _SETTINGS.recorder_token
+TG_BACKUP_DAILY: bool = _SETTINGS.tg_backup_daily
+ALLOW_E2B_PREVIEW: bool = _SETTINGS.allow_e2b_preview
+AUTO_UPDATE_MODE: str = _SETTINGS.auto_update_mode
+AUTO_UPDATE_REPO: str = _SETTINGS.auto_update_repo
+AUTO_UPDATE_BRANCH: str = _SETTINGS.auto_update_branch
+AUTO_UPDATE_INTERVAL: int = _SETTINGS.auto_update_interval
+UPDATE_SHA_PATH: Path = _SETTINGS.update_sha_path
+PID_FILE_PATH: Path = _SETTINGS.pid_file_path
+_UPDATE_LOCK = threading.Lock()
+SESSION_COOKIE: str = _SETTINGS.session_cookie
+SPOTIFY_STATE_COOKIE: str = _SETTINGS.spotify_state_cookie
+SESSION_TTL_SECONDS: int = _SETTINGS.session_ttl_seconds
+SESSION_RENEW_AFTER_SECONDS: int = _SETTINGS.session_renew_after_seconds
+PROFILE_PASSWORDS: dict[str, str] = dict(_SETTINGS.profile_passwords)
+IPINFO_TOKEN: str = _SETTINGS.ipinfo_token
+IPINFO_DB_PATH: Path = _SETTINGS.ipinfo_db_path
+SECRET_KEY: str = ""
 
 
-def load_dotenv(env_file: Path) -> None:
-    """Читает локальный .env без внешних зависимостей, не перезаписывая уже заданные переменные."""
-    if not env_file.is_file():
-        return
-    try:
-        raw = env_file.read_bytes()
-    except OSError:
-        return
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        text_content = raw.decode("utf-16", errors="ignore")
-    else:
-        text_content = raw.decode("utf-8-sig", errors="ignore")
-        if "\x00" in text_content:
-            text_content = text_content.replace("\x00", "")
-    for raw_line in text_content.splitlines():
-        line = raw_line.strip().lstrip("\ufeff")
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[7:].strip()
-        if "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        key = key.strip()
-        val = val.strip()
-        if not key:
-            continue
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
-            val = val[1:-1]
-        elif " #" in val:
-            val = val.split(" #", 1)[0].strip()
-        _DOTENV_VALUES[key] = val
-        os.environ.setdefault(key, val)
+def _apply_settings(settings: config.Settings) -> None:
+    global _SETTINGS, _DOTENV_VALUES
+    global DATA_DIR, DB_PATH, AUTH_DB_PATH, ANALYTICS_DB_PATH, HEADLESS_LOG_PATH, SEED_SQL_PATH
+    global THUMB_CACHE_DIR, CHAT_CACHE_DIR, IMG_CACHE_DIR, RECORD_DIR
+    global PORT, HOST, PUBLIC_ORIGIN, ADMIN_PASSWORD, _ADMIN_PASSWORD_IS_PLACEHOLDER
+    global SECURE_COOKIES_MODE, TRUST_PROXY_MODE
+    global TWITCH_CHANNEL, RECORDER_CHANNEL, VAPID_SUBJECT
+    global TWITCH_CLIENT_ID, TWITCH_CLIENT_SECRET, IGDB_CLIENT_ID, IGDB_CLIENT_SECRET, IGDB_ACCESS_TOKEN
+    global LASTFM_API_KEY, LASTFM_USER, TMDB_ACCESS_TOKEN, TMDB_API_KEY
+    global SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET, DISCORD_INVITE_CODE
+    global GDRIVE_FOLDER_ID, GDRIVE_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_ADMIN_CHAT_ID
+    global ALERT_MIN_FREE_GB, RECORDER_TOKEN, TG_BACKUP_DAILY, ALLOW_E2B_PREVIEW
+    global AUTO_UPDATE_MODE, AUTO_UPDATE_REPO, AUTO_UPDATE_BRANCH, AUTO_UPDATE_INTERVAL
+    global UPDATE_SHA_PATH, PID_FILE_PATH
+    global SESSION_COOKIE, SPOTIFY_STATE_COOKIE, SESSION_TTL_SECONDS, SESSION_RENEW_AFTER_SECONDS
+    global PROFILE_PASSWORDS, IPINFO_TOKEN, IPINFO_DB_PATH
+
+    _SETTINGS = settings
+    _DOTENV_VALUES = dict(settings.dotenv_values)
+    DATA_DIR = settings.data_dir
+    DB_PATH = settings.db_path
+    AUTH_DB_PATH = settings.auth_db_path
+    ANALYTICS_DB_PATH = settings.analytics_db_path
+    HEADLESS_LOG_PATH = settings.headless_log_path
+    SEED_SQL_PATH = settings.seed_sql_path
+    THUMB_CACHE_DIR = settings.thumb_cache_dir
+    CHAT_CACHE_DIR = settings.chat_cache_dir
+    IMG_CACHE_DIR = settings.img_cache_dir
+    RECORD_DIR = settings.record_dir
+    PORT = settings.port
+    HOST = settings.host
+    PUBLIC_ORIGIN = settings.public_origin
+    ADMIN_PASSWORD = settings.admin_password
+    _ADMIN_PASSWORD_IS_PLACEHOLDER = settings.admin_password_is_placeholder
+    SECURE_COOKIES_MODE = settings.secure_cookies_mode
+    TRUST_PROXY_MODE = settings.trust_proxy_mode
+    TWITCH_CHANNEL = settings.twitch_channel
+    RECORDER_CHANNEL = settings.recorder_channel
+    VAPID_SUBJECT = settings.vapid_subject
+    TWITCH_CLIENT_ID = settings.twitch_client_id
+    TWITCH_CLIENT_SECRET = settings.twitch_client_secret
+    IGDB_CLIENT_ID = settings.igdb_client_id
+    IGDB_CLIENT_SECRET = settings.igdb_client_secret
+    IGDB_ACCESS_TOKEN = settings.igdb_access_token
+    LASTFM_API_KEY = settings.lastfm_api_key
+    LASTFM_USER = settings.lastfm_user
+    TMDB_ACCESS_TOKEN = settings.tmdb_access_token
+    TMDB_API_KEY = settings.tmdb_api_key
+    SPOTIFY_CLIENT_ID = settings.spotify_client_id
+    SPOTIFY_CLIENT_SECRET = settings.spotify_client_secret
+    DISCORD_INVITE_CODE = settings.discord_invite_code
+    GDRIVE_FOLDER_ID = settings.gdrive_folder_id
+    GDRIVE_API_KEY = settings.gdrive_api_key
+    TELEGRAM_BOT_TOKEN = settings.telegram_bot_token
+    TELEGRAM_ADMIN_CHAT_ID = settings.telegram_admin_chat_id
+    ALERT_MIN_FREE_GB = settings.alert_min_free_gb
+    RECORDER_TOKEN = settings.recorder_token
+    TG_BACKUP_DAILY = settings.tg_backup_daily
+    ALLOW_E2B_PREVIEW = settings.allow_e2b_preview
+    AUTO_UPDATE_MODE = settings.auto_update_mode
+    AUTO_UPDATE_REPO = settings.auto_update_repo
+    AUTO_UPDATE_BRANCH = settings.auto_update_branch
+    AUTO_UPDATE_INTERVAL = settings.auto_update_interval
+    UPDATE_SHA_PATH = settings.update_sha_path
+    PID_FILE_PATH = settings.pid_file_path
+    SESSION_COOKIE = settings.session_cookie
+    SPOTIFY_STATE_COOKIE = settings.spotify_state_cookie
+    SESSION_TTL_SECONDS = settings.session_ttl_seconds
+    SESSION_RENEW_AFTER_SECONDS = settings.session_renew_after_seconds
+    PROFILE_PASSWORDS = dict(settings.profile_passwords)
+    IPINFO_TOKEN = settings.ipinfo_token
+    IPINFO_DB_PATH = settings.ipinfo_db_path
 
 
-ENV_FILE_PATH = ROOT / ".env"
-load_dotenv(ENV_FILE_PATH)
+_apply_settings(_SETTINGS)
+
+
+def reload_runtime_settings() -> config.Settings:
+    """Перечитывает конфигурацию из `.env` и `os.environ` без инициализации БД."""
+    global SECRET_KEY, _storage_initialized
+    prev_data_dir = DATA_DIR
+    new_settings = config.load_settings(ROOT, ENV_FILE_PATH)
+    _apply_settings(new_settings)
+    if new_settings.data_dir != prev_data_dir:
+        SECRET_KEY = ""
+        _storage_initialized = False
+        _session_mgr.reset_revoked_cache()
+        _geoip_service.clear_cache()
+    return new_settings
 
 
 def sync_env_file() -> bool:
@@ -151,129 +304,14 @@ def sync_env_file() -> bool:
     return result.changed
 
 
-if sync_env_file():
-    # Дозагружаем .env, чтобы новые параметры действовали уже в этом запуске.
-    # load_dotenv не перезаписывает ранее заданные переменные.
-    load_dotenv(ENV_FILE_PATH)
-
-
-def _resolve_root_path(raw_value: str | Path) -> Path:
-    p = Path(raw_value)
-    return p if p.is_absolute() else (ROOT / p).resolve()
-
-
-DATA_DIR = _resolve_root_path(os.environ.get("DATA_DIR", ROOT / "data"))
-DB_PATH = DATA_DIR / "krafen.db"
-AUTH_DB_PATH = DATA_DIR / "auth.db"
-ANALYTICS_DB_PATH = DATA_DIR / "analytics.db"
-HEADLESS_LOG_PATH = DATA_DIR / "server.log"
-SEED_SQL_PATH = DATA_DIR / "seed.sql"
-_SERVER_STARTED_AT = time.time()
-THUMB_CACHE_DIR = DATA_DIR / "vod_thumbs"
-CHAT_CACHE_DIR = DATA_DIR / "vod_chats"
-IMG_CACHE_DIR = DATA_DIR / "img_cache"
-RECORD_DIR = _resolve_root_path(os.environ.get("RECORD_DIR", ROOT / "vods"))
-PORT = int(os.environ.get("PORT", "8080"))
-HOST = os.environ.get("HOST", "0.0.0.0")
-PUBLIC_ORIGIN = os.environ.get("PUBLIC_ORIGIN", "").strip().rstrip("/")
-
-_RAW_ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
-_WEAK_PLACEHOLDER_PASSWORDS = {"change-me", "changeme"}
-ADMIN_PASSWORD = "" if _RAW_ADMIN_PASSWORD.strip().lower() in _WEAK_PLACEHOLDER_PASSWORDS else _RAW_ADMIN_PASSWORD
-_ADMIN_PASSWORD_IS_PLACEHOLDER = bool(_RAW_ADMIN_PASSWORD and not ADMIN_PASSWORD)
-SECURE_COOKIES_MODE = os.environ.get("SECURE_COOKIES", "auto").strip().lower()
-TRUST_PROXY_MODE = os.environ.get("TRUST_PROXY_HEADERS", "auto").strip().lower()
-
-TWITCH_CHANNEL = os.environ.get("TWITCH_CHANNEL", "krafen")
-RECORDER_CHANNEL = (os.environ.get("RECORDER_CHANNEL") or "danonsha").strip() or "danonsha"
-VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "mailto:admin@krafen.me").strip() or "mailto:admin@krafen.me"
-TWITCH_CLIENT_ID = os.environ.get("TWITCH_CLIENT_ID", "")
-TWITCH_CLIENT_SECRET = os.environ.get("TWITCH_CLIENT_SECRET", "")
-IGDB_CLIENT_ID = os.environ.get("IGDB_CLIENT_ID", "") or TWITCH_CLIENT_ID
-IGDB_CLIENT_SECRET = os.environ.get("IGDB_CLIENT_SECRET", "") or TWITCH_CLIENT_SECRET
-IGDB_ACCESS_TOKEN = os.environ.get("IGDB_ACCESS_TOKEN", "")
-
-LASTFM_API_KEY = os.environ.get("LASTFM_API_KEY", "")
-LASTFM_USER = os.environ.get("LASTFM_USER", "krafen")
-TMDB_ACCESS_TOKEN = os.environ.get("TMDB_ACCESS_TOKEN", "")
-TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "")
-SPOTIFY_CLIENT_ID = os.environ.get("SPOTIFY_CLIENT_ID", "")
-SPOTIFY_CLIENT_SECRET = os.environ.get("SPOTIFY_CLIENT_SECRET", "")
-DISCORD_INVITE_CODE = os.environ.get("DISCORD_INVITE_CODE", "kGdxDzxtmK")
-GDRIVE_FOLDER_ID = os.environ.get("GDRIVE_FOLDER_ID", "1e417_q9s6SjcZHyqMYzbVs8OHqfY5Ifk").strip()
-GDRIVE_API_KEY = os.environ.get("GDRIVE_API_KEY", "").strip()
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_ADMIN_CHAT_ID = (
-    os.environ.get("TELEGRAM_ADMIN_CHAT_ID", "").strip()
-    or os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-)
-try:
-    ALERT_MIN_FREE_GB = max(0.2, float(os.environ.get("ALERT_MIN_FREE_GB", "2.0") or "2.0"))
-except ValueError:
-    ALERT_MIN_FREE_GB = 2.0
-RECORDER_TOKEN = os.environ.get("RECORDER_TOKEN", "").strip()
-MSK_TZ = timezone(timedelta(hours=3))
-TG_BACKUP_DAILY = os.environ.get("TG_BACKUP_DAILY", "1").strip().lower() in {"1", "true", "yes", "on"}
-
-AUTO_UPDATE_MODE = os.environ.get("AUTO_UPDATE", "auto").strip().lower()
-AUTO_UPDATE_REPO = os.environ.get("AUTO_UPDATE_REPO", "krafenx/krafenz").strip().strip("/")
-AUTO_UPDATE_BRANCH = os.environ.get("AUTO_UPDATE_BRANCH", "main").strip() or "main"
-try:
-    AUTO_UPDATE_INTERVAL = max(0, int(os.environ.get("AUTO_UPDATE_INTERVAL", "0") or "0"))
-except ValueError:
-    AUTO_UPDATE_INTERVAL = 0
-UPDATE_SHA_PATH = DATA_DIR / ".update_sha"
-_UPDATE_LOCK = threading.Lock()
-
-SESSION_COOKIE = "kf_admin_session"
-SPOTIFY_STATE_COOKIE = "kf_spotify_oauth"
-# Сессии живут как в соцсетях: 30 дней по умолчанию, срок продлевается при активности.
-try:
-    _SESSION_TTL_DAYS = max(1, min(365, int(os.environ.get("SESSION_TTL_DAYS", "30") or "30")))
-except ValueError:
-    _SESSION_TTL_DAYS = 30
-SESSION_TTL_SECONDS = _SESSION_TTL_DAYS * 24 * 60 * 60
-# Продлеваем не чаще раза в сутки, чтобы не переписывать cookie на каждый запрос.
-SESSION_RENEW_AFTER_SECONDS = 24 * 60 * 60
-
 # ----------------------------- профили -----------------------------
 # Профиль = владелец набора коллекций (watchlist/gamelist/setup/wishlist).
 # "krafen" — основной, существующие данные принадлежат ему; "danonsha" — личный
 # профиль в /danonsha/ со своим входом и своим оформлением.
-DEFAULT_PROFILE = "krafen"
-
-PROFILES: dict[str, dict[str, Any]] = {
-    "krafen": {
-        "display_name": "krafen",
-        "base_path": "",
-        "password_env": "ADMIN_PASSWORD",
-        "cookie": "kf_admin_session",
-        "store_scope": True,
-    },
-    "danonsha": {
-        "display_name": "danonsha",
-        "base_path": "/danonsha",
-        "password_env": "ADMIN_PASSWORD_DANONSHA",
-        "cookie": "kf_danonsha_session",
-        "store_scope": False,
-    },
-}
-
-# Пароли профилей берутся только из окружения (.env / переменные процесса).
-def _load_profile_password(spec: dict[str, Any]) -> str:
-    raw = os.environ.get(spec["password_env"], "")
-    if not raw:
-        return ""
-    if raw.strip().lower() in _WEAK_PLACEHOLDER_PASSWORDS:
-        return ""
-    return raw
-
-
-PROFILE_PASSWORDS: dict[str, str] = {name: _load_profile_password(spec) for name, spec in PROFILES.items()}
 
 
 def profile_spec(profile: str | None) -> dict[str, Any]:
-    return PROFILES.get(profile or DEFAULT_PROFILE, PROFILES[DEFAULT_PROFILE])
+    return config.profile_spec(profile)
 
 
 def profile_enabled(profile: str) -> bool:
@@ -282,68 +320,38 @@ def profile_enabled(profile: str) -> bool:
 
 def profile_scope(profile: str) -> str:
     """Пространство имён для кэша; основной профиль сохраняет прежние ключи."""
-    spec = profile_spec(profile)
-    return profile if (not spec["store_scope"] or profile != DEFAULT_PROFILE) else ""
+    return config.profile_scope(profile)
 
 
 def collection_key(profile: str, name: str) -> str:
-    scope = profile_scope(profile)
-    return f"{scope}:{name}" if scope else name
+    return config.collection_key(profile, name)
 
 
-TMDB_BASE = "https://api.themoviedb.org"
-TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w342"
-SHIKIMORI_BASE = "https://shikimori.one"
-IGDB_BASE = "https://api.igdb.com/v4"
-TWITCH_TOKEN_URL = "https://id.twitch.tv/oauth2/token"
-LASTFM_API_BASE = "https://ws.audioscrobbler.com/2.0/"
-SPOTIFY_API_BASE = "https://api.spotify.com/v1"
-SPOTIFY_AUTH_URL = "https://accounts.spotify.com/authorize"
-SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
-DISCORD_INVITE_BASE = "https://discord.com/api/invites"
-
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-RECORD_DIR.mkdir(parents=True, exist_ok=True)
+TMDB_BASE = config.TMDB_BASE
+TMDB_IMAGE_BASE = config.TMDB_IMAGE_BASE
+SHIKIMORI_BASE = config.SHIKIMORI_BASE
+IGDB_BASE = config.IGDB_BASE
+TWITCH_TOKEN_URL = config.TWITCH_TOKEN_URL
+LASTFM_API_BASE = config.LASTFM_API_BASE
+SPOTIFY_API_BASE = config.SPOTIFY_API_BASE
+SPOTIFY_AUTH_URL = config.SPOTIFY_AUTH_URL
+SPOTIFY_TOKEN_URL = config.SPOTIFY_TOKEN_URL
+DISCORD_INVITE_BASE = config.DISCORD_INVITE_BASE
 
 _UPDATE_SKIP_TOP_DIRS = {".git", ".github", ".venv", "venv", "__pycache__", "vods"}
 _MAX_UPDATE_ZIP_BYTES = 64 * 1024 * 1024
 
 
 def _is_pterodactyl_env() -> bool:
-    return bool(
-        os.environ.get("P_SERVER_UUID")
-        or os.environ.get("P_SERVER_LOCATION")
-        or str(ROOT).startswith("/home/container")
-    )
+    return config.is_pterodactyl_env(ROOT)
 
 
 def is_auto_update_enabled() -> bool:
-    # 1. Приоритет у собственной переменной KRAFEN_AUTO_UPDATE (из .env или окружения),
-    #    которая не конфликтует с системной AUTO_UPDATE=0 панели Pterodactyl.
-    explicit_kf = (_DOTENV_VALUES.get("KRAFEN_AUTO_UPDATE") or os.environ.get("KRAFEN_AUTO_UPDATE") or "").strip().lower()
-    if explicit_kf in {"0", "false", "no", "off"}:
-        return False
-    if explicit_kf in {"1", "true", "yes", "on"}:
-        return True
-
-    # 2. Если пользователь явно прописал AUTO_UPDATE именно в своём локальном .env — учитываем его.
-    dotenv_au = (_DOTENV_VALUES.get("AUTO_UPDATE") or "").strip().lower()
-    if dotenv_au in {"0", "false", "no", "off"}:
-        return False
-    if dotenv_au in {"1", "true", "yes", "on"}:
-        return True
-
-    # 3. В контейнере Pterodactyl (H1Cloud и др.) сама панель выставляет системный AUTO_UPDATE=0 —
-    #    игнорируем его и включаем встроенное автообновление по умолчанию (даже если остался .git).
-    if _is_pterodactyl_env():
-        return True
-
-    # 4. Вне Pterodactyl: уважаем системную AUTO_UPDATE, а в режиме auto включаем, если нет .git.
-    if AUTO_UPDATE_MODE in {"0", "false", "no", "off"}:
-        return False
-    if AUTO_UPDATE_MODE in {"1", "true", "yes", "on"}:
-        return True
-    return not (ROOT / ".git").exists()
+    return config.is_auto_update_enabled(
+        dotenv_values=_DOTENV_VALUES,
+        auto_update_mode=AUTO_UPDATE_MODE,
+        root=ROOT,
+    )
 
 
 def _is_protected_update_path(rel_posix: str, target: Path) -> bool:
@@ -372,11 +380,7 @@ def _is_protected_update_path(rel_posix: str, target: Path) -> bool:
 
 
 def _resolve_github_token() -> str:
-    for key in ("GITHUB_TOKEN", "GH_TOKEN", "ACCESS_TOKEN", "GIT_ACCESS_TOKEN"):
-        val = (_DOTENV_VALUES.get(key) or os.environ.get(key) or "").strip()
-        if val:
-            return val
-    return ""
+    return config.resolve_github_token(_DOTENV_VALUES)
 
 
 def _fetch_remote_branch_sha() -> tuple[str, str]:
@@ -596,7 +600,6 @@ _ACTIVE_REC_PROC: subprocess.Popen | None = None
 _WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 _AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _AUTOSTART_REG_NAME = "KrafenServer"
-PID_FILE_PATH = DATA_DIR / "server.pid"
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 _CLI_MGMT_FLAGS = {
     "--install-autostart": "install",
@@ -784,6 +787,8 @@ def _stop_running_server() -> bool:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             creationflags=_WIN_NO_WINDOW,
             check=False,
         )
@@ -794,6 +799,8 @@ def _stop_running_server() -> bool:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 creationflags=_WIN_NO_WINDOW,
                 check=False,
             )
@@ -1093,25 +1100,54 @@ def _disable_cloudflare_ech_cli(extra_args: list[str]) -> int:
     return 1
 
 
-if __name__ == "__main__":
-    with contextlib.suppress(OSError):
-        os.chdir(ROOT)
-    _configure_stdio_utf8()
-    if "--disable-cf-ech" in sys.argv[1:]:
-        _idx = sys.argv.index("--disable-cf-ech")
-        raise SystemExit(_disable_cloudflare_ech_cli(sys.argv[_idx + 1 :]))
-    for _fast_flag in ("--stop", "--status", "--uninstall-autostart"):
-        if _fast_flag in sys.argv[1:]:
-            raise SystemExit(_manage_autostart_cli(_CLI_MGMT_FLAGS[_fast_flag]))
-    _maybe_run_startup_auto_update()
-    for _upd_flag in ("--install-autostart", "--restart"):
-        if _upd_flag in sys.argv[1:]:
-            raise SystemExit(_manage_autostart_cli(_CLI_MGMT_FLAGS[_upd_flag]))
+_storage_init_lock = threading.RLock()
+_storage_initialized = False
+_env_sync_done = False
+
+
+def ensure_directories() -> None:
+    """Создаёт рабочие каталоги хранения и записей."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    RECORD_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def init_storage(*, force: bool = False) -> None:
+    """Явно создаёт каталоги, инициализирует SQLite-базы и ключ сессий."""
+    global _storage_initialized
+    with _storage_init_lock:
+        if _storage_initialized and not force:
+            return
+        ensure_directories()
+        init_auth_db()
+        ensure_secret_key()
+        init_db()
+        init_analytics_db()
+        _storage_initialized = True
+
+
+def ensure_storage_initialized() -> None:
+    """Потокобезопасный идемпотентный барьер готовности хранилища."""
+    if _storage_initialized:
+        return
+    init_storage(force=False)
+
+
+def init_infrastructure(*, sync_env: bool = True) -> None:
+    """Явная инициализация инфраструктуры перед стартом приложения."""
+    global _env_sync_done
+    with _storage_init_lock:
+        if sync_env and not _env_sync_done:
+            _env_sync_done = True
+            if sync_env_file():
+                reload_runtime_settings()
+    init_storage(force=False)
 
 
 @contextlib.asynccontextmanager
 async def _app_lifespan(_app: FastAPI):
-    _maybe_run_startup_auto_update()
+    await asyncio.to_thread(_maybe_run_startup_auto_update)
+    await asyncio.to_thread(init_infrastructure)
+    await asyncio.to_thread(_ipinfo_get_reader)
     if sys.platform == "win32":
         loop = asyncio.get_running_loop()
         prev_handler = loop.get_exception_handler()
@@ -1144,652 +1180,281 @@ async def _app_lifespan(_app: FastAPI):
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=_app_lifespan)
 
-VALID_TYPES = {"anime", "movie", "series"}
-VALID_STATUSES = {"watched", "planned", "dropped"}
-VALID_GAME_STATUSES = {"completed", "playing", "dropped", "wishlist", "paused"}
-VALID_SETUP_SECTIONS = {"pc", "gear"}
-VALID_SETUP_ICONS = {
-    "cpu", "gpu", "ram", "board", "ssd", "hdd", "cooler", "psu", "case",
-    "audio", "headphones", "monitor", "keyboard", "mouse", "mic", "chair", "other",
-}
-VALID_WISH_CATEGORIES = {"hardware", "peripheral", "other"}
-VALID_WISH_STATUSES = {"want", "saving", "bought"}
-VALID_CURRENCIES = {"RUB", "USD", "EUR"}
-VALID_WISH_PRIORITIES = {1, 2, 3}
-ITEM_ID_PATTERN = re.compile(r"^[A-Za-z0-9:_-]{1,120}$")
+
+def init_app(*, sync_env: bool = True) -> FastAPI:
+    """Явно инициализирует инфраструктуру и возвращает экземпляр FastAPI."""
+    init_infrastructure(sync_env=sync_env)
+    return app
+
+
+VALID_TYPES = config.VALID_TYPES
+VALID_STATUSES = config.VALID_STATUSES
+VALID_GAME_STATUSES = config.VALID_GAME_STATUSES
+VALID_SETUP_SECTIONS = config.VALID_SETUP_SECTIONS
+VALID_SETUP_ICONS = config.VALID_SETUP_ICONS
+VALID_WISH_CATEGORIES = config.VALID_WISH_CATEGORIES
+VALID_WISH_STATUSES = config.VALID_WISH_STATUSES
+VALID_CURRENCIES = config.VALID_CURRENCIES
+VALID_WISH_PRIORITIES = config.VALID_WISH_PRIORITIES
+ITEM_ID_PATTERN = config.ITEM_ID_PATTERN
 
 # Расширения коллекций: теги, избранное, оценки и рецензии watchlist
-MAX_TAGS = 12
-MAX_TAG_LEN = 28
-MAX_WATCHLIST_RATING = 10
+MAX_TAGS = config.MAX_TAGS
+MAX_TAG_LEN = config.MAX_TAG_LEN
+MAX_WATCHLIST_RATING = config.MAX_WATCHLIST_RATING
 
-MIME = {
-    ".html": "text/html; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-    ".js": "text/javascript; charset=utf-8",
-    ".xml": "application/xml; charset=utf-8",
-    ".txt": "text/plain; charset=utf-8",
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".svg": "image/svg+xml",
-    ".ico": "image/x-icon",
-    ".mp4": "video/mp4",
-    ".webm": "video/webm",
-    ".mkv": "video/x-matroska",
-    ".mov": "video/quicktime",
-    ".jsonl": "application/x-ndjson; charset=utf-8",
-    ".webmanifest": "application/manifest+json; charset=utf-8",
-    ".json": "application/json; charset=utf-8",
-}
+MIME = config.MIME
+LIST_SPECS = config.LIST_SPECS
 
-LIST_SPECS = {
-    "watchlist": {
-        "legacy_file": "watchlist.json",
-        "normalizer": "watchlist",
-        "max_items": 500,
-        "cache_ttl": 300,
-    },
-    "gamelist": {
-        "legacy_file": "gamelist.json",
-        "normalizer": "gamelist",
-        "max_items": 500,
-        "cache_ttl": 300,
-    },
-    "setup": {
-        "legacy_file": "setup.json",
-        "normalizer": "setup",
-        "max_items": 120,
-        "cache_ttl": 300,
-    },
-    "wishlist": {
-        "legacy_file": "wishlist.json",
-        "normalizer": "wishlist",
-        "max_items": 500,
-        "cache_ttl": 300,
-    },
-}
-
-_db_lock = threading.Lock()
-_list_cache: dict[str, dict[str, Any]] = {}
-_api_cache_lock = threading.Lock()
-_api_cache: dict[str, tuple[float, int, dict[str, Any]]] = {}
-_rate_lock = threading.Lock()
-_rate_buckets: dict[str, list[float]] = {}
+_api_cache = ApiCache()
 _twitch_token: dict[str, Any] = {}
 _igdb_token: dict[str, Any] = {}
 
+_auth_repo = AuthRepository(lambda: AUTH_DB_PATH, lock=_db_lock)
+_kv_repo = KVRepository(lambda: AUTH_DB_PATH, lock=_db_lock)
+_collections_repo = CollectionsRepository(lambda: DB_PATH, lock=_db_lock)
+_vod_repo = VodRepository(lambda: DB_PATH, lock=_db_lock)
+_collections_service = CollectionsService(
+    _collections_repo,
+    list_specs=LIST_SPECS,
+)
+_list_cache = _collections_service._cache
+_list_cache_lock = _collections_service._cache_lock
+_suggestions_repo = SuggestionsRepository(lambda: DB_PATH, lock=_db_lock)
+_session_mgr = SessionManager(
+    _auth_repo,
+    secret_key_provider=lambda: get_secret_key(),
+    profile_passwords_provider=lambda: PROFILE_PASSWORDS,
+    admin_password_provider=lambda: ADMIN_PASSWORD,
+    session_ttl_seconds=lambda: SESSION_TTL_SECONDS,
+    session_renew_after_seconds=lambda: SESSION_RENEW_AFTER_SECONDS,
+)
+_security_ctx = SecurityContext(lambda: _SETTINGS)
+_rate_limiter = RateLimiter()
+_rate_lock = _rate_limiter.lock
+_rate_buckets = _rate_limiter.buckets
+_notifications = NotificationService(
+    token_provider=lambda: TELEGRAM_BOT_TOKEN,
+    chat_id_provider=lambda: TELEGRAM_ADMIN_CHAT_ID,
+)
+_alert_lock = _notifications.lock
+_alert_cooldowns = _notifications.cooldowns
+_http_5xx_timestamps = _notifications.http_5xx_timestamps
+_analytics_repo = AnalyticsRepository(lambda: ANALYTICS_DB_PATH, lock=_analytics_db_lock)
+_geoip_service = GeoIPService(
+    ipinfo_db_path_provider=lambda: IPINFO_DB_PATH,
+    ipinfo_token_provider=lambda: IPINFO_TOKEN,
+)
+_analytics_service = AnalyticsService(
+    _analytics_repo,
+    geoip=_geoip_service,
+    secret_key_provider=lambda: get_secret_key(),
+    client_ip_fn=lambda req: client_ip(req),
+    is_trusted_proxy_fn=lambda req: _is_trusted_proxy_peer(req),
+    effective_host_fn=lambda req: _effective_request_host(req),
+    public_origin_provider=lambda: PUBLIC_ORIGIN,
+    safe_name_fn=lambda v: safe_name(v),
+    on_5xx_fn=lambda code, path: _notifications.record_5xx(code, path),
+    country_labels=_COUNTRY_LABELS,
+)
+_vod_traffic_recorder: VodTrafficRecorder = _analytics_service.record_vod_stream_bytes
+_gdrive_client = GDriveClient(api_key_provider=lambda: GDRIVE_API_KEY)
+_gdrive_service = GDriveService(
+    _gdrive_client,
+    _vod_repo,
+    settings_provider=lambda: _SETTINGS,
+    notifications=_notifications,
+)
+_vod_service = VodService(
+    _vod_repo,
+    kv_repo=_kv_repo,
+    settings_provider=lambda: _SETTINGS,
+    maybe_sync_fn=_gdrive_service.maybe_sync,
+    traffic_recorder=_vod_traffic_recorder,
+    notifications=_notifications,
+)
+_vod_stream_service = VodStreamService(
+    _vod_service,
+    _gdrive_client,
+    traffic_recorder=_vod_traffic_recorder,
+    mime_map=MIME,
+)
+_vod_assets_service = VodAssetsService(
+    _vod_service,
+    _gdrive_client,
+    settings_provider=lambda: _SETTINGS,
+    mime_map=MIME,
+)
+_ffmpeg_client = FFmpegClient(root_dir=ROOT)
+_vod_thumbnail_service = VodThumbnailService(
+    _vod_service,
+    _ffmpeg_client,
+    _gdrive_client,
+    settings_provider=lambda: _SETTINGS,
+    mime_map=MIME,
+    invalidate_cache_fn=_api_cache.invalidate,
+)
+_analytics_buf_lock = _analytics_service.buf_lock
+_buf_daily = _analytics_service.buf_daily
+_buf_hourly = _analytics_service.buf_hourly
+_buf_visitors = _analytics_service.buf_visitors
+_buf_hourly_visitors = _analytics_service.buf_hourly_visitors
+_buf_pages = _analytics_service.buf_pages
+_buf_referrers = _analytics_service.buf_referrers
+_buf_devices = _analytics_service.buf_devices
+_buf_vods = _analytics_service.buf_vods
+_active_visitors = _analytics_service.active_visitors
+_recent_vod_events = _analytics_service.recent_vod_events
 
-# ----------------------------- SQLite хранилище -----------------------------
 
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS collection_meta (
-    owner TEXT NOT NULL DEFAULT 'krafen',
-    name TEXT NOT NULL,
-    revision INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (owner, name)
-);
+def _set_drive_sync_ts(ts: float) -> None:
+    _gdrive_service.set_last_sync_ts(ts)
 
-CREATE TABLE IF NOT EXISTS watchlist_items (
-    owner TEXT NOT NULL DEFAULT 'krafen',
-    pos INTEGER NOT NULL,
-    id TEXT NOT NULL,
-    title TEXT NOT NULL,
-    title_ru TEXT,
-    year TEXT NOT NULL,
-    type TEXT NOT NULL,
-    status TEXT NOT NULL,
-    poster TEXT,
-    rating INTEGER NOT NULL DEFAULT 0,
-    review TEXT NOT NULL DEFAULT '',
-    tags_json TEXT NOT NULL DEFAULT '[]',
-    favorite INTEGER NOT NULL DEFAULT 0,
-    added_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-,
-    PRIMARY KEY (owner, id)
-);
 
-CREATE TABLE IF NOT EXISTS gamelist_items (
-    owner TEXT NOT NULL DEFAULT 'krafen',
-    pos INTEGER NOT NULL,
-    id TEXT NOT NULL,
-    igdb_id INTEGER,
-    title TEXT NOT NULL,
-    year TEXT NOT NULL,
-    status TEXT NOT NULL,
-    rating REAL NOT NULL DEFAULT 0,
-    review TEXT NOT NULL DEFAULT '',
-    cover TEXT,
-    genres_json TEXT NOT NULL DEFAULT '[]',
-    platforms_json TEXT NOT NULL DEFAULT '[]',
-    category INTEGER NOT NULL DEFAULT 0,
-    tags_json TEXT NOT NULL DEFAULT '[]',
-    favorite INTEGER NOT NULL DEFAULT 0,
-    added_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-,
-    PRIMARY KEY (owner, id)
-);
+class _ServerMediaSearchAdapter:
+    """Адаптер поиска медиаконтента для ListImportService до выделения интеграций в Срезе 5."""
 
-CREATE TABLE IF NOT EXISTS setup_items (
-    owner TEXT NOT NULL DEFAULT 'krafen',
-    pos INTEGER NOT NULL,
-    id TEXT NOT NULL,
-    item_group TEXT NOT NULL,
-    category TEXT NOT NULL,
-    name TEXT NOT NULL,
-    icon TEXT NOT NULL DEFAULT 'other',
-    note TEXT NOT NULL DEFAULT '',
-    link TEXT NOT NULL DEFAULT '',
-    sort_order INTEGER NOT NULL DEFAULT 0,
-    added_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-,
-    PRIMARY KEY (owner, id)
-);
+    def find_first(self, *, target: str, media_type: str, query: str) -> dict[str, Any] | None:
+        if target == "gamelist":
+            resp = search_igdb(query)
+        elif media_type == "anime":
+            resp = search_shikimori(query)
+        else:
+            tp = media_type if media_type in {"movie", "series"} else "movie"
+            resp = search_tmdb(query, tp)
+        if getattr(resp, "status_code", 500) != 200:
+            return None
+        data = json.loads(resp.body.decode("utf-8"))
+        first = (data.get("results") or [None])[0]
+        return first if isinstance(first, dict) else None
 
-CREATE TABLE IF NOT EXISTS wishlist_items (
-    owner TEXT NOT NULL DEFAULT 'krafen',
-    pos INTEGER NOT NULL,
-    id TEXT NOT NULL,
-    title TEXT NOT NULL,
-    category TEXT NOT NULL,
-    status TEXT NOT NULL,
-    priority INTEGER NOT NULL DEFAULT 2,
-    price REAL NOT NULL DEFAULT 0,
-    currency TEXT NOT NULL DEFAULT 'RUB',
-    note TEXT NOT NULL DEFAULT '',
-    link TEXT NOT NULL DEFAULT '',
-    image TEXT NOT NULL DEFAULT '',
-    tags_json TEXT NOT NULL DEFAULT '[]',
-    favorite INTEGER NOT NULL DEFAULT 0,
-    added_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-,
-    PRIMARY KEY (owner, id)
-);
 
-CREATE TABLE IF NOT EXISTS drive_vods (
-    id TEXT PRIMARY KEY,
-    drive_id TEXT NOT NULL UNIQUE,
-    title TEXT NOT NULL,
-    size_label TEXT NOT NULL DEFAULT '',
-    note TEXT NOT NULL DEFAULT '',
-    sort_key TEXT NOT NULL,
-    folder_drive_id TEXT NOT NULL DEFAULT '',
-    chat_drive_id TEXT NOT NULL DEFAULT '',
-    thumb_drive_id TEXT NOT NULL DEFAULT '',
-    meta_drive_id TEXT NOT NULL DEFAULT '',
-    transcript_drive_id TEXT NOT NULL DEFAULT '',
-    game TEXT NOT NULL DEFAULT '',
-    duration_s INTEGER NOT NULL DEFAULT 0,
-    started_at TEXT NOT NULL DEFAULT ''
-);
+_suggestions_service = SuggestionsService(
+    _suggestions_repo,
+    collections_service=_collections_service,
+    maybe_send_tg_alert_fn=lambda kind, msg, cooldown_s=3600.0: _notifications.maybe_send_alert(
+        kind, msg, cooldown_s=cooldown_s
+    ),
+)
+_list_import_service = ListImportService(
+    collections_service=_collections_service,
+    media_search=_ServerMediaSearchAdapter(),
+    list_specs=LIST_SPECS,
+)
+_wrapped_source = CompositeWrappedSourceProvider(_collections_service, _vod_repo)
+_wrapped_service = WrappedService(
+    _wrapped_source,
+    analytics_repository=_analytics_repo,
+    analytics_service=_analytics_service,
+)
+_backup_service = BackupService(
+    root_dir=lambda: ROOT,
+    db_path_provider=lambda: DB_PATH,
+    analytics_db_path_provider=lambda: ANALYTICS_DB_PATH,
+    img_cache_dir_provider=lambda: IMG_CACHE_DIR,
+    collections_service=_collections_service,
+    kv_repo=_kv_repo,
+    list_specs=LIST_SPECS,
+    safe_name_fn=lambda v: safe_name(v),
+    tg_bot_token_provider=lambda: TELEGRAM_BOT_TOKEN,
+    tg_chat_id_provider=lambda: TELEGRAM_ADMIN_CHAT_ID,
+    tg_backup_daily_provider=lambda: TG_BACKUP_DAILY,
+    audit_log_fn=lambda req, action, status="ok", detail="": _analytics_service.log_admin_event(req, action, status, detail),
+)
+_admin_service = AdminService(
+    settings_provider=lambda: _SETTINGS,
+    analytics_service=_analytics_service,
+    collections_service=_collections_service,
+    suggestions_service=_suggestions_service,
+    vod_service=_vod_service,
+    gdrive_service=_gdrive_service,
+    auth_repo=_kv_repo,
+    kv_repo=_kv_repo,
+    api_cache=_api_cache,
+    rate_buckets_count_fn=lambda: len(_rate_buckets),
+    recorder_alive_fn=lambda: bool(_ACTIVE_REC_PROC is not None and _ACTIVE_REC_PROC.poll() is None),
+    send_tg_message_fn=lambda msg: _notifications.send_message(msg),
+    vod_thumbnail_service=_vod_thumbnail_service,
+)
 
-CREATE TABLE IF NOT EXISTS suggestions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind TEXT NOT NULL,
-    ext_id TEXT NOT NULL DEFAULT '',
-    title TEXT NOT NULL,
-    title_ru TEXT NOT NULL DEFAULT '',
-    year TEXT NOT NULL DEFAULT '-',
-    media_type TEXT NOT NULL,
-    image TEXT NOT NULL DEFAULT '',
-    note TEXT NOT NULL DEFAULT '',
-    author TEXT NOT NULL DEFAULT '',
-    link TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'pending',
-    created_at INTEGER NOT NULL
-);
-"""
+
+# ----------------------------- SQLite хранилище (делегировано в krafen_app.repositories) -----------------------------
+
+SCHEMA_SQL = f"{_col_repo_mod.SCHEMA_SQL}\n{_vod_repo_mod.DRIVE_VODS_SCHEMA_SQL}"
 
 
 @contextlib.contextmanager
 def db_connect():
-    conn = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    try:
+    with sqlite_connect(DB_PATH) as conn:
         yield conn
-    finally:
-        conn.close()
 
 
 @contextlib.contextmanager
 def auth_db_connect():
-    is_new = not AUTH_DB_PATH.exists()
-    conn = sqlite3.connect(AUTH_DB_PATH, timeout=15, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    if is_new:
-        try:
-            os.chmod(AUTH_DB_PATH, 0o600)
-        except OSError:
-            pass
-    try:
+    with sqlite_connect(AUTH_DB_PATH, restrict_permissions=True) as conn:
         yield conn
-    finally:
-        conn.close()
 
 
-def _normalize_legacy_list(value: Any) -> dict[str, Any]:
-    if isinstance(value, list):
-        return {"revision": 0, "items": value}
-    if isinstance(value, dict) and isinstance(value.get("items"), list):
-        rev = value.get("revision")
-        if not isinstance(rev, int) or rev < 0:
-            rev = 0
-        return {"revision": rev, "items": value["items"]}
-    return {"revision": 0, "items": []}
-
-
-def _load_tags(raw: Any) -> list[str]:
-    try:
-        value = json.loads(raw) if isinstance(raw, str) else raw
-    except Exception:
-        return []
-    if not isinstance(value, list):
-        return []
-    return [str(t) for t in value if isinstance(t, str) and t.strip()][:MAX_TAGS]
-
-
-def _select_collection_items(conn: sqlite3.Connection, name: str, owner: str = DEFAULT_PROFILE) -> list[dict[str, Any]]:
-    if name == "watchlist":
-        rows = conn.execute("SELECT * FROM watchlist_items WHERE owner = ? ORDER BY pos ASC", (owner,)).fetchall()
-        return [
-            {
-                "id": r["id"],
-                "title": r["title"],
-                "titleRu": r["title_ru"] or None,
-                "year": r["year"],
-                "type": r["type"],
-                "status": r["status"],
-                "poster": r["poster"] or None,
-                "rating": int(r["rating"] or 0),
-                "review": r["review"] or "",
-                "tags": _load_tags(r["tags_json"]),
-                "favorite": bool(r["favorite"]),
-                "addedAt": int(r["added_at"]),
-                "updatedAt": int(r["updated_at"]),
-            }
-            for r in rows
-        ]
-    if name == "gamelist":
-        rows = conn.execute("SELECT * FROM gamelist_items WHERE owner = ? ORDER BY pos ASC", (owner,)).fetchall()
-        items: list[dict[str, Any]] = []
-        for r in rows:
-            try:
-                genres = json.loads(r["genres_json"])
-            except Exception:
-                genres = []
-            try:
-                platforms = json.loads(r["platforms_json"])
-            except Exception:
-                platforms = []
-            items.append(
-                {
-                    "id": r["id"],
-                    "igdbId": r["igdb_id"],
-                    "title": r["title"],
-                    "year": r["year"],
-                    "status": r["status"],
-                    "rating": float(r["rating"]),
-                    "review": r["review"] or "",
-                    "cover": r["cover"] or None,
-                    "genres": genres if isinstance(genres, list) else [],
-                    "platforms": platforms if isinstance(platforms, list) else [],
-                    "category": int(r["category"] or 0),
-                    "tags": _load_tags(r["tags_json"]),
-                    "favorite": bool(r["favorite"]),
-                    "addedAt": int(r["added_at"]),
-                    "updatedAt": int(r["updated_at"]),
-                }
-            )
-        return items
-    if name == "setup":
-        rows = conn.execute("SELECT * FROM setup_items WHERE owner = ? ORDER BY pos ASC", (owner,)).fetchall()
-        return [
-            {
-                "id": r["id"],
-                "group": r["item_group"],
-                "category": r["category"],
-                "name": r["name"],
-                "icon": r["icon"],
-                "note": r["note"] or "",
-                "link": r["link"] or "",
-                "sort": int(r["sort_order"]),
-                "addedAt": int(r["added_at"]),
-                "updatedAt": int(r["updated_at"]),
-            }
-            for r in rows
-        ]
-    if name == "wishlist":
-        rows = conn.execute("SELECT * FROM wishlist_items WHERE owner = ? ORDER BY pos ASC", (owner,)).fetchall()
-        return [
-            {
-                "id": r["id"],
-                "title": r["title"],
-                "category": r["category"],
-                "status": r["status"],
-                "priority": int(r["priority"]),
-                "price": float(r["price"]) if float(r["price"] or 0) > 0 else 0,
-                "currency": r["currency"],
-                "note": r["note"] or "",
-                "link": r["link"] or "",
-                "image": r["image"] or "",
-                "tags": _load_tags(r["tags_json"]),
-                "favorite": bool(r["favorite"]),
-                "addedAt": int(r["added_at"]),
-                "updatedAt": int(r["updated_at"]),
-            }
-            for r in rows
-        ]
-    return []
-
-
-def _write_collection_items(conn: sqlite3.Connection, name: str, items: list[dict[str, Any]], owner: str = DEFAULT_PROFILE) -> list[dict[str, Any]]:
-    seen_ids: set[str] = set()
-    deduped: list[dict[str, Any]] = []
-    for it in items:
-        iid = str(it.get("id") or "")
-        if not iid or iid in seen_ids:
-            continue
-        seen_ids.add(iid)
-        deduped.append(it)
-
-    if name == "watchlist":
-        conn.execute("DELETE FROM watchlist_items WHERE owner = ?", (owner,))
-        conn.executemany(
-            """
-            INSERT INTO watchlist_items (
-                owner, pos, id, title, title_ru, year, type, status, poster,
-                rating, review, tags_json, favorite, added_at, updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    owner,
-                    pos,
-                    it["id"],
-                    it["title"],
-                    it.get("titleRu"),
-                    it.get("year") or "-",
-                    it["type"],
-                    it["status"],
-                    it.get("poster"),
-                    max(0, min(10, int(it.get("rating") or 0))),
-                    it.get("review") or "",
-                    json.dumps(it.get("tags") or [], ensure_ascii=False, separators=(",", ":")),
-                    1 if it.get("favorite") else 0,
-                    int(it.get("addedAt") or 0),
-                    int(it.get("updatedAt") or 0),
-                )
-                for pos, it in enumerate(deduped)
-            ],
-        )
-    elif name == "gamelist":
-        conn.execute("DELETE FROM gamelist_items WHERE owner = ?", (owner,))
-        conn.executemany(
-            """
-            INSERT INTO gamelist_items (
-                owner, pos, id, igdb_id, title, year, status, rating, review, cover,
-                genres_json, platforms_json, category, tags_json, favorite, added_at, updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    owner,
-                    pos,
-                    it["id"],
-                    it.get("igdbId"),
-                    it["title"],
-                    it.get("year") or "-",
-                    it["status"],
-                    float(it.get("rating") or 0),
-                    it.get("review") or "",
-                    it.get("cover"),
-                    json.dumps(it.get("genres") or [], ensure_ascii=False, separators=(",", ":")),
-                    json.dumps(it.get("platforms") or [], ensure_ascii=False, separators=(",", ":")),
-                    int(it.get("category") or 0),
-                    json.dumps(it.get("tags") or [], ensure_ascii=False, separators=(",", ":")),
-                    1 if it.get("favorite") else 0,
-                    int(it.get("addedAt") or 0),
-                    int(it.get("updatedAt") or 0),
-                )
-                for pos, it in enumerate(deduped)
-            ],
-        )
-    elif name == "setup":
-        conn.execute("DELETE FROM setup_items WHERE owner = ?", (owner,))
-        conn.executemany(
-            """
-            INSERT INTO setup_items (owner, pos, id, item_group, category, name, icon, note, link, sort_order, added_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    owner,
-                    pos,
-                    it["id"],
-                    it.get("group") or "pc",
-                    it["category"],
-                    it["name"],
-                    it.get("icon") or "other",
-                    it.get("note") or "",
-                    it.get("link") or "",
-                    int(it.get("sort") or 0),
-                    int(it.get("addedAt") or 0),
-                    int(it.get("updatedAt") or 0),
-                )
-                for pos, it in enumerate(deduped)
-            ],
-        )
-    elif name == "wishlist":
-        conn.execute("DELETE FROM wishlist_items WHERE owner = ?", (owner,))
-        conn.executemany(
-            """
-            INSERT INTO wishlist_items (
-                owner, pos, id, title, category, status, priority, price, currency, note, link, image,
-                tags_json, favorite, added_at, updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    owner,
-                    pos,
-                    it["id"],
-                    it["title"],
-                    it["category"],
-                    it["status"],
-                    int(it.get("priority") or 2),
-                    float(it.get("price") or 0),
-                    it.get("currency") or "RUB",
-                    it.get("note") or "",
-                    it.get("link") or "",
-                    it.get("image") or "",
-                    json.dumps(it.get("tags") or [], ensure_ascii=False, separators=(",", ":")),
-                    1 if it.get("favorite") else 0,
-                    int(it.get("addedAt") or 0),
-                    int(it.get("updatedAt") or 0),
-                )
-                for pos, it in enumerate(deduped)
-            ],
-        )
-    return deduped
+_normalize_legacy_list = _col_repo_mod.normalize_legacy_list
+_load_tags = _col_repo_mod.load_tags
+_select_collection_items = _col_repo_mod.select_collection_items
+_write_collection_items = _col_repo_mod.write_collection_items
 
 
 def kv_get(key: str, default: Any = None) -> Any:
-    with _db_lock, auth_db_connect() as conn:
-        row = conn.execute("SELECT value_json FROM kv WHERE key = ?", (key,)).fetchone()
-        if not row:
-            return default
-        try:
-            return json.loads(row["value_json"])
-        except Exception:
-            return default
+    return _kv_repo.get(key, default)
 
 
 def kv_set(key: str, value: Any) -> None:
-    payload = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    now = int(time.time())
-    with _db_lock, auth_db_connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO kv (key, value_json, updated_at) VALUES (?, ?, ?)
-            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
-            """,
-            (key, payload, now),
-        )
+    _kv_repo.set(key, value)
 
 
 def init_auth_db() -> None:
-    now = int(time.time())
-    with _db_lock, auth_db_connect() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS kv (
-                key TEXT PRIMARY KEY,
-                value_json TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS push_subscriptions (
-                endpoint TEXT PRIMARY KEY,
-                p256dh TEXT NOT NULL,
-                auth TEXT NOT NULL,
-                channels_json TEXT NOT NULL DEFAULT '["krafen"]',
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            )
-            """
-        )
-        legacy_tokens = DATA_DIR / "tokens.json"
-        if legacy_tokens.is_file():
-            existing = conn.execute("SELECT 1 FROM kv WHERE key = 'tokens'").fetchone()
-            if not existing:
-                try:
-                    parsed = json.loads(legacy_tokens.read_text(encoding="utf-8"))
-                    if isinstance(parsed, dict):
-                        conn.execute(
-                            "INSERT INTO kv (key, value_json, updated_at) VALUES ('tokens', ?, ?)",
-                            (json.dumps(parsed, ensure_ascii=False, separators=(",", ":")), now),
-                        )
-                except Exception:
-                    pass
-
-
-init_auth_db()
+    _kv_repo.init_schema_and_migrate(DATA_DIR)
+    _auth_repo.init_schema()
 
 
 def resolve_secret_key() -> str:
     env_secret = os.environ.get("SECRET_KEY", "").strip()
     if env_secret:
         return env_secret
-    stored = kv_get("session_secret")
-    if isinstance(stored, str) and len(stored) >= 32:
-        return stored
-    generated = secrets.token_hex(32)
-    kv_set("session_secret", generated)
-    return generated
+    return _kv_repo.get_or_create_session_secret()
 
 
-SECRET_KEY = resolve_secret_key()
+def ensure_secret_key() -> str:
+    global SECRET_KEY
+    if SECRET_KEY:
+        return SECRET_KEY
+    SECRET_KEY = resolve_secret_key()
+    return SECRET_KEY
+
+
+def get_secret_key() -> str:
+    if SECRET_KEY:
+        return SECRET_KEY
+    ensure_storage_initialized()
+    return ensure_secret_key()
 
 
 def read_list(name: str, use_cache: bool = True, owner: str = DEFAULT_PROFILE) -> dict[str, Any]:
-    cache_key = collection_key(owner, name)
-    if use_cache:
-        cached = _list_cache.get(cache_key)
-        if cached and cached["ts"] > time.time() - LIST_SPECS[name]["cache_ttl"]:
-            return {"revision": cached["revision"], "items": list(cached["items"])}
-    with _db_lock, db_connect() as conn:
-        row = conn.execute(
-            "SELECT revision FROM collection_meta WHERE owner = ? AND name = ?", (owner, name)
-        ).fetchone()
-        rev = max(0, int(row["revision"] or 0)) if row else 0
-        items = _select_collection_items(conn, name, owner)
-        state = {"revision": rev, "items": items}
-        _list_cache[cache_key] = {"ts": time.time(), "revision": rev, "items": list(items)}
-        return state
+    return _collections_service.read_list(name, use_cache=use_cache, owner=owner)
 
 
 def update_list_atomic(
     name: str, expected_revision: int, items: list[dict[str, Any]], owner: str = DEFAULT_PROFILE
 ) -> tuple[bool, dict[str, Any]]:
-    now = int(time.time())
-    cache_key = collection_key(owner, name)
-    with _db_lock, db_connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            row = conn.execute(
-                "SELECT revision FROM collection_meta WHERE owner = ? AND name = ?", (owner, name)
-            ).fetchone()
-            current_rev = max(0, int(row["revision"] or 0)) if row else 0
-            if expected_revision != current_rev:
-                current_items = _select_collection_items(conn, name, owner)
-                conn.execute("ROLLBACK")
-                state = {"revision": current_rev, "items": current_items}
-                _list_cache[cache_key] = {"ts": time.time(), "revision": current_rev, "items": list(current_items)}
-                return False, state
-
-            next_rev = current_rev + 1
-            stored_items = _write_collection_items(conn, name, items, owner)
-            conn.execute(
-                """
-                INSERT INTO collection_meta (owner, name, revision, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(owner, name) DO UPDATE SET
-                    revision = excluded.revision,
-                    updated_at = excluded.updated_at
-                """,
-                (owner, name, next_rev, now),
-            )
-            conn.execute("COMMIT")
-            state = {"revision": next_rev, "items": stored_items}
-            _list_cache[cache_key] = {"ts": time.time(), "revision": next_rev, "items": list(stored_items)}
-            return True, state
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+    return _collections_service.update_list_atomic(name, expected_revision, items, owner=owner)
 
 
 def read_tokens() -> dict[str, Any]:
-    val = kv_get("tokens", {})
-    return val if isinstance(val, dict) else {}
+    return _kv_repo.read_tokens()
 
 
 def write_tokens(value: dict[str, Any]) -> None:
-    kv_set("tokens", value)
+    _kv_repo.write_tokens(value)
 
 
 # ----------------------------- утилиты и безопасность -----------------------------
-
-
-def text(value: Any, max_len: int = 200) -> str:
-    return str(value or "").strip()[:max_len]
-
-
-def clean_url(value: Any, max_len: int = 600) -> str | None:
-    url = text(value, max_len)
-    if not url or not url.startswith("https://"):
-        return None
-    if any(ch in url for ch in ("\r", "\n", "\t", " ", "<", ">", '"', "'")):
-        return None
-    parsed = urlsplit(url)
-    if parsed.scheme != "https" or not parsed.netloc:
-        return None
-    return url
 
 
 def year_from(value: Any) -> str:
@@ -1807,335 +1472,105 @@ def year_from_unix(value: Any) -> str:
         return "-"
 
 
-def b64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).decode().rstrip("=")
-
-
-def b64url_decode(value: str) -> bytes:
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-
-
 def _session_hmac_key(profile: str = DEFAULT_PROFILE) -> bytes:
-    password = PROFILE_PASSWORDS.get(profile, ADMIN_PASSWORD)
-    pwd_fp = hashlib.sha256(password.encode("utf-8")).hexdigest() if password else ""
-    # Для основного профиля ключ остаётся прежним, чтобы уже выданные cookie не слетели.
-    if profile == DEFAULT_PROFILE:
-        return f"{SECRET_KEY}:{pwd_fp}".encode("utf-8")
-    return f"{SECRET_KEY}:{profile}:{pwd_fp}".encode("utf-8")
+    return _session_mgr.hmac_key(profile)
 
 
 def sign(value: str, profile: str = DEFAULT_PROFILE) -> str:
-    return b64url(hmac.new(_session_hmac_key(profile), value.encode(), hashlib.sha256).digest())
+    return _session_mgr.sign(value, profile)
 
 
-def constant_time_equal(a: str, b: str) -> bool:
-    return hmac.compare_digest(a.encode(), b.encode())
+_revoked_sessions_lock = _session_mgr._revoked_lock
+_revoked_sessions = _session_mgr._revoked_sessions
 
 
-_revoked_sessions_lock = threading.Lock()
-_revoked_sessions: dict[str, int] = {}
+def _ensure_revoked_sessions_loaded() -> None:
+    _session_mgr.ensure_revoked_loaded()
 
 
 def create_session(profile: str = DEFAULT_PROFILE) -> str:
-    payload = b64url(
-        json.dumps(
-            {
-                "exp": int(time.time()) + SESSION_TTL_SECONDS,
-                "nonce": secrets.token_hex(16),
-                "p": profile,
-            },
-            separators=(",", ":"),
-        ).encode()
-    )
-    return f"{payload}.{sign(payload, profile)}"
+    return _session_mgr.create_session(profile)
 
 
 def verify_session(token: str | None, profile: str = DEFAULT_PROFILE) -> bool:
-    password = PROFILE_PASSWORDS.get(profile, "")
-    if not token or not password or len(token) > 512:
-        return False
-    try:
-        payload, signature = token.split(".", 1)
-        if not constant_time_equal(signature, sign(payload, profile)):
-            return False
-        data = json.loads(b64url_decode(payload))
-        now = int(time.time())
-        exp = int(data.get("exp", 0))
-        nonce = str(data.get("nonce") or "")
-        if exp <= now or not nonce:
-            return False
-        # Cookie другого профиля не должна давать доступ к этому.
-        if str(data.get("p") or DEFAULT_PROFILE) != profile:
-            return False
-        with _revoked_sessions_lock:
-            if nonce in _revoked_sessions:
-                return False
-        return True
-    except Exception:
-        return False
+    return _session_mgr.verify_session(token, profile)
 
 
 def session_needs_renewal(token: str | None, profile: str = DEFAULT_PROFILE) -> bool:
-    """True, если сессия валидна, но выдана достаточно давно для продления."""
-    if not token or len(token) > 512 or "." not in token:
-        return False
-    try:
-        payload, signature = token.split(".", 1)
-        if not constant_time_equal(signature, sign(payload, profile)):
-            return False
-        data = json.loads(b64url_decode(payload))
-        exp = int(data.get("exp", 0))
-        issued = exp - SESSION_TTL_SECONDS
-        return (time.time() - issued) > SESSION_RENEW_AFTER_SECONDS
-    except Exception:
-        return False
+    return _session_mgr.session_needs_renewal(token, profile)
 
 
 def revoke_session(token: str | None, profile: str = DEFAULT_PROFILE) -> None:
-    if not token or len(token) > 512 or "." not in token:
-        return
-    try:
-        payload, signature = token.split(".", 1)
-        if not constant_time_equal(signature, sign(payload, profile)):
-            return
-        data = json.loads(b64url_decode(payload))
-        nonce = str(data.get("nonce") or "")
-        exp = int(data.get("exp", 0))
-        now = int(time.time())
-        if not nonce or exp <= now:
-            return
-        with _revoked_sessions_lock:
-            expired = [k for k, v in _revoked_sessions.items() if v <= now]
-            for k in expired:
-                _revoked_sessions.pop(k, None)
-            if len(_revoked_sessions) >= 2048:
-                _revoked_sessions.pop(next(iter(_revoked_sessions)))
-            _revoked_sessions[nonce] = exp
-    except Exception:
-        return
+    _session_mgr.revoke_session(token, profile)
 
 
 def request_profile(request: Request) -> str:
-    """Профиль, к которому относится запрос.
-
-    Определяется по заголовку-подсказке от страницы (X-Krafen-Profile) и проверяется
-    по cookie сессии этого профиля; без валидной сессии возвращается основной профиль.
-    """
-    hinted = str(request.headers.get("x-krafen-profile") or "").strip().lower()
-    return hinted if hinted in PROFILES else DEFAULT_PROFILE
+    return _session_mgr.request_profile(request)
 
 
 def session_cookie_name(request: Request) -> str:
-    return profile_spec(request_profile(request))["cookie"]
+    return _session_mgr.session_cookie_name(request)
 
 
 def require_admin(request: Request, profile: str | None = None) -> None:
-    profile = profile or request_profile(request)
-    cookie_name = profile_spec(profile)["cookie"]
-    if not verify_session(request.cookies.get(cookie_name), profile):
-        raise HTTPException(status_code=401, detail={"error": "unauthorized"})
+    _session_mgr.require_admin(request, profile)
 
 
-_CLOUDFLARE_NETS = tuple(
-    ipaddress.ip_network(cidr)
-    for cidr in (
-        "173.245.48.0/20",
-        "103.21.244.0/22",
-        "103.22.200.0/22",
-        "103.31.4.0/22",
-        "141.101.64.0/18",
-        "108.162.192.0/18",
-        "190.93.240.0/20",
-        "188.114.96.0/20",
-        "197.234.240.0/22",
-        "198.41.128.0/17",
-        "162.158.0.0/15",
-        "104.16.0.0/13",
-        "104.24.0.0/14",
-        "172.64.0.0/13",
-        "131.0.72.0/22",
-        "2400:cb00::/32",
-        "2606:4700::/32",
-        "2803:f800::/32",
-        "2405:b500::/32",
-        "2405:8100::/32",
-        "2a06:98c0::/29",
-        "2c0f:f248::/32",
-    )
-)
-
-
-def _parse_extra_trusted_nets(raw: str) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
-    if not raw or raw in {"0", "1", "true", "false", "yes", "no", "on", "off", "auto"}:
-        return ()
-    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
-    for part in raw.split(","):
-        item = part.strip()
-        if not item:
-            continue
-        with contextlib.suppress(ValueError):
-            nets.append(ipaddress.ip_network(item, strict=False))
-    return tuple(nets)
-
-
+_CLOUDFLARE_NETS = _csrf_mod.CLOUDFLARE_NETS
+_parse_extra_trusted_nets = _csrf_mod.parse_extra_trusted_nets
 _EXTRA_TRUSTED_PROXY_NETS = _parse_extra_trusted_nets(TRUST_PROXY_MODE)
+_SAFE_HOST_RE = _csrf_mod.SAFE_HOST_RE
 
 
 def _is_trusted_proxy_peer(request: Request) -> bool:
-    if TRUST_PROXY_MODE in {"0", "false", "no", "off"}:
-        return False
-    if TRUST_PROXY_MODE in {"1", "true", "yes", "on"}:
-        return True
-    peer = request.client.host if request.client else ""
-    if not peer:
-        return False
-    if peer in {"testclient", "localhost"}:
-        return True
-    try:
-        ip = ipaddress.ip_address(peer)
-        if _EXTRA_TRUSTED_PROXY_NETS:
-            return any(ip in net for net in _EXTRA_TRUSTED_PROXY_NETS) or ip.is_loopback
-        if ip.is_loopback or ip.is_private or ip.is_link_local:
-            return True
-        return any(ip in net for net in _CLOUDFLARE_NETS)
-    except ValueError:
-        return False
-
-
-_SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}(?::\d{1,5})?$")
+    return _security_ctx.is_trusted_proxy_peer(request)
 
 
 def _effective_request_host(request: Request) -> str:
-    candidates: list[str] = []
-    if _is_trusted_proxy_peer(request):
-        xfh = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
-        if xfh:
-            candidates.append(xfh)
-    raw_host = (request.headers.get("host") or request.url.netloc or "").split(",")[0].strip()
-    if raw_host:
-        candidates.append(raw_host)
-    for h in candidates:
-        if _SAFE_HOST_RE.fullmatch(h):
-            return h.lower()
-    return f"localhost:{PORT}"
+    return _security_ctx.effective_request_host(request)
 
 
 def _is_e2b_preview_request(request: Request) -> bool:
-    host_only = _effective_request_host(request).split(":", 1)[0]
-    return host_only.endswith(".e2b.app")
+    return _security_ctx.is_e2b_preview_request(request)
+
+
+def _is_cloudflare_peer(request: Request) -> bool:
+    return _security_ctx.is_cloudflare_peer(request)
 
 
 def is_https_request(request: Request) -> bool:
-    if _is_trusted_proxy_peer(request):
-        proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-        if proto:
-            return proto == "https"
-    return request.url.scheme == "https"
+    return _security_ctx.is_https_request(request)
 
 
 def require_same_origin(request: Request) -> None:
-    """Защита от CSRF для state-changing запросов."""
-    allow_e2b_iframe = _is_e2b_preview_request(request)
-    sec_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
-    if sec_site and sec_site not in ("same-origin", "none") and not allow_e2b_iframe:
-        raise HTTPException(status_code=403, detail={"error": "csrf_blocked"})
-
-    origin = (request.headers.get("origin") or "").strip()
-    if origin and origin != "null":
-        parsed_origin = urlsplit(origin)
-        origin_host = (parsed_origin.netloc or "").strip().lower()
-        allowed_hosts = {_effective_request_host(request)}
-        if PUBLIC_ORIGIN:
-            pub_host = (urlsplit(PUBLIC_ORIGIN).netloc or "").strip().lower()
-            if pub_host:
-                allowed_hosts.add(pub_host)
-        if not origin_host or (origin_host not in allowed_hosts and not allow_e2b_iframe):
-            raise HTTPException(status_code=403, detail={"error": "csrf_blocked"})
+    _security_ctx.require_same_origin(request)
 
 
 def cookie_header(request: Request, name: str, value: str, max_age: int, path: str = "/") -> str:
-    https = is_https_request(request)
-    if SECURE_COOKIES_MODE == "1":
-        secure = True
-    elif SECURE_COOKIES_MODE == "0":
-        secure = False
-    else:
-        secure = https
-
-    in_iframe = request.headers.get("sec-fetch-dest", "").lower() == "iframe"
-    same_site = "None" if (in_iframe and secure and _is_e2b_preview_request(request)) else "Lax"
-
-    parts = [f"{name}={value}", f"Max-Age={max_age}", f"Path={path}", "HttpOnly", f"SameSite={same_site}"]
-    if secure:
-        parts.append("Secure")
-    return "; ".join(parts)
+    return _security_ctx.cookie_header(request, name, value, max_age, path)
 
 
 def client_ip(request: Request) -> str:
-    if _is_trusted_proxy_peer(request):
-        forwarded = (
-            request.headers.get("cf-connecting-ip")
-            or request.headers.get("x-real-ip")
-            or request.headers.get("x-forwarded-for")
-            or ""
-        )
-        if forwarded:
-            cand = forwarded.split(",")[0].strip()[:80]
-            with contextlib.suppress(ValueError):
-                return str(ipaddress.ip_address(cand))
-    return request.client.host if request.client else "unknown"
+    return _security_ctx.client_ip(request)
 
 
 _MAX_RATE_BUCKETS = 4096
 
 
 def _prune_rate_buckets_locked(now: float, max_age: float = 300.0) -> None:
-    if len(_rate_buckets) > 2048:
-        cutoff = now - max_age
-        stale = [k for k, v in _rate_buckets.items() if not v or v[-1] <= cutoff]
-        for k in stale:
-            _rate_buckets.pop(k, None)
-    if len(_rate_buckets) >= _MAX_RATE_BUCKETS:
-        # Защита памяти при массовом переборе ключей: вытесняем самые старые корзины
-        by_age = sorted(_rate_buckets.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)
-        for k, _ in by_age[:1024]:
-            _rate_buckets.pop(k, None)
+    _rate_limiter.prune_locked(now, max_age)
 
 
 def rate_limit(request: Request, name: str, limit: int = 60, period: int = 60) -> None:
-    key = f"{name}:{client_ip(request)}"
-    now = time.time()
-    with _rate_lock:
-        _prune_rate_buckets_locked(now, max(period, 300))
-        bucket = [ts for ts in _rate_buckets.get(key, []) if ts > now - period]
-        if len(bucket) >= limit:
-            raise HTTPException(status_code=429, detail={"error": "rate_limited"})
-        bucket.append(now)
-        _rate_buckets[key] = bucket
+    _rate_limiter.check(client_ip(request), name, limit, period)
 
 
 def _check_admin_failed_login_guard(request: Request, profile: str = DEFAULT_PROFILE) -> None:
-    # Счётчики раздельные по профилям: перебор пароля к одному не блокирует другой.
-    ip_key = f"admin_fail_ip:{profile}:{client_ip(request)}"
-    global_key = f"admin_fail_global:{profile}"
-    now = time.time()
-    with _rate_lock:
-        ip_fails = [ts for ts in _rate_buckets.get(ip_key, []) if ts > now - 300]
-        global_fails = [ts for ts in _rate_buckets.get(global_key, []) if ts > now - 60]
-        if len(ip_fails) >= 8 or len(global_fails) >= 20:
-            raise HTTPException(status_code=429, detail={"error": "rate_limited"})
+    _rate_limiter.check_failed_login(client_ip(request), profile)
 
 
 def _record_admin_failed_login(request: Request, profile: str = DEFAULT_PROFILE) -> None:
-    ip_key = f"admin_fail_ip:{profile}:{client_ip(request)}"
-    global_key = f"admin_fail_global:{profile}"
-    now = time.time()
-    with _rate_lock:
-        _prune_rate_buckets_locked(now, 300)
-        for key, window in ((ip_key, 300), (global_key, 60)):
-            bucket = [ts for ts in _rate_buckets.get(key, []) if ts > now - window]
-            bucket.append(now)
-            _rate_buckets[key] = bucket
+    _rate_limiter.record_failed_login(client_ip(request), profile)
 
 
 def j(body: Any, status: int = 200, headers: dict[str, str] | None = None) -> JSONResponse:
@@ -2148,929 +1583,140 @@ def j(body: Any, status: int = 200, headers: dict[str, str] | None = None) -> JS
 
 
 def cached_api_get(key: str) -> tuple[int, dict[str, Any]] | None:
-    now = time.time()
-    with _api_cache_lock:
-        entry = _api_cache.get(key)
-        if entry and entry[0] > now:
-            return entry[1], entry[2]
-    return None
+    return _api_cache.get(key)
 
 
 def cached_api_set(key: str, ttl: float, status: int, payload: dict[str, Any]) -> None:
-    now = time.time()
-    with _api_cache_lock:
-        if len(_api_cache) > 512:
-            expired = [k for k, v in _api_cache.items() if v[0] <= now]
-            for k in expired:
-                _api_cache.pop(k, None)
-        _api_cache[key] = (now + ttl, status, payload)
+    _api_cache.set(key, ttl, status, payload)
 
 
-# ----------------------------- нормализация списков -----------------------------
+# ----------------------------- нормализация списков (делегировано в krafen_app.services) -----------------------------
 
+_safe_int = _col_svc_mod.safe_int
+clean_string_array = _col_svc_mod.clean_string_array
+clean_tags = _col_svc_mod.clean_tags
+normalize_watchlist_item = _col_svc_mod.normalize_watchlist_item
+normalize_gamelist_item = _col_svc_mod.normalize_gamelist_item
+normalize_setup_item = _col_svc_mod.normalize_setup_item
+normalize_wishlist_item = _col_svc_mod.normalize_wishlist_item
+NORMALIZERS = _col_svc_mod.NORMALIZERS
 
-def _safe_int(value: Any, default: int = 0) -> int:
-    if value is None or value == "" or isinstance(value, bool):
-        return default
-    try:
-        return int(float(value))
-    except (TypeError, ValueError, OverflowError):
-        return default
-
-
-def clean_string_array(value: Any, max_items: int, max_text: int) -> list[str]:
-    if not isinstance(value, list):
-        return []
-    return [text(item, max_text) for item in value if text(item, max_text)][:max_items]
-
-
-def clean_tags(value: Any, max_items: int = MAX_TAGS, max_len: int = MAX_TAG_LEN) -> list[str]:
-    """Теги: обрезаем, схлопываем пробелы, убираем дубли без учёта регистра.
-
-    Принимаем только строки: числа, вложенные массивы и объекты из JSON отбрасываются,
-    чтобы в коллекцию не попадали артефакты вроде "['x']".
-    """
-    if not isinstance(value, list):
-        return []
-    result: list[str] = []
-    seen: set[str] = set()
-    for raw in value:
-        if not isinstance(raw, str):
-            continue
-        tag = " ".join(raw.split())[:max_len].strip()
-        key = tag.casefold()
-        if not tag or key in seen:
-            continue
-        seen.add(key)
-        result.append(tag)
-        if len(result) >= max_items:
-            break
-    return result
-
-
-def normalize_watchlist_item(item: Any) -> dict[str, Any] | None:
-    if not isinstance(item, dict):
-        return None
-    item_id = text(item.get("id"), 120)
-    title = text(item.get("title"), 180)
-    item_type = text(item.get("type"), 20)
-    status = text(item.get("status"), 20)
-    if not ITEM_ID_PATTERN.fullmatch(item_id) or not title or item_type not in VALID_TYPES or status not in VALID_STATUSES:
-        return None
-    review = text(item.get("review"), 5000)
-    now = int(time.time() * 1000)
-    return {
-        "id": item_id,
-        "title": title,
-        "titleRu": text(item.get("titleRu"), 180) or None,
-        "year": text(item.get("year"), 24) or "-",
-        "type": item_type,
-        "status": status,
-        "poster": clean_url(item.get("poster")),
-        "rating": max(0, min(MAX_WATCHLIST_RATING, _safe_int(item.get("rating"), 0))),
-        "review": review,
-        "tags": clean_tags(item.get("tags")),
-        "favorite": bool(item.get("favorite")),
-        "addedAt": _safe_int(item.get("addedAt"), now) or now,
-        "updatedAt": _safe_int(item.get("updatedAt"), now) or now,
-    }
-
-
-def normalize_gamelist_item(item: Any) -> dict[str, Any] | None:
-    if not isinstance(item, dict):
-        return None
-    item_id = text(item.get("id"), 120)
-    title = text(item.get("title"), 180)
-    status = text(item.get("status"), 20)
-    try:
-        rating = max(0.0, min(10.0, float(item.get("rating") or 0)))
-    except Exception:
-        rating = 0.0
-    if not ITEM_ID_PATTERN.fullmatch(item_id) or not title or status not in VALID_GAME_STATUSES:
-        return None
-    now = int(time.time() * 1000)
-    return {
-        "id": item_id,
-        "igdbId": int(item.get("igdbId")) if str(item.get("igdbId") or "").isdigit() else None,
-        "title": title,
-        "year": text(item.get("year"), 24) or "-",
-        "status": status,
-        "rating": round(rating * 10) / 10,
-        "review": text(item.get("review"), 5000),
-        "cover": clean_url(item.get("cover")),
-        "genres": clean_string_array(item.get("genres"), 5, 32),
-        "platforms": clean_string_array(item.get("platforms"), 8, 32),
-        "category": max(0, _safe_int(item.get("category"), 0)),
-        "tags": clean_tags(item.get("tags")),
-        "favorite": bool(item.get("favorite")),
-        "addedAt": _safe_int(item.get("addedAt"), now) or now,
-        "updatedAt": _safe_int(item.get("updatedAt"), now) or now,
-    }
-
-
-def normalize_setup_item(item: Any) -> dict[str, Any] | None:
-    if not isinstance(item, dict):
-        return None
-    item_id = text(item.get("id"), 120)
-    group = text(item.get("group") or item.get("section"), 20)
-    category = text(item.get("category") or item.get("slot"), 80)
-    name = text(item.get("name") or item.get("title"), 180)
-    if not ITEM_ID_PATTERN.fullmatch(item_id) or group not in VALID_SETUP_SECTIONS or not category or not name:
-        return None
-    icon = text(item.get("icon"), 20) or "other"
-    raw_sort = item.get("sort") if item.get("sort") is not None else item.get("order")
-    try:
-        sort_value = max(0, min(999, round(float(raw_sort))))
-    except Exception:
-        sort_value = 0
-    now = int(time.time() * 1000)
-    return {
-        "id": item_id,
-        "group": group,
-        "category": category,
-        "name": name,
-        "icon": icon if icon in VALID_SETUP_ICONS else "other",
-        "note": text(item.get("note"), 300) or "",
-        "link": clean_url(item.get("link")) or "",
-        "sort": sort_value,
-        "addedAt": _safe_int(item.get("addedAt"), now) or now,
-        "updatedAt": _safe_int(item.get("updatedAt"), now) or now,
-    }
-
-
-def normalize_wishlist_item(item: Any) -> dict[str, Any] | None:
-    if not isinstance(item, dict):
-        return None
-    item_id = text(item.get("id"), 120)
-    title = text(item.get("title"), 180)
-    category = text(item.get("category"), 20)
-    status = text(item.get("status"), 20)
-    if not ITEM_ID_PATTERN.fullmatch(item_id) or not title or category not in VALID_WISH_CATEGORIES or status not in VALID_WISH_STATUSES:
-        return None
-    currency = text(item.get("currency"), 8).upper() or "RUB"
-    try:
-        price = float(item.get("price"))
-        price = min(1_000_000_000, round(price * 100) / 100) if price > 0 else 0
-    except Exception:
-        price = 0
-    try:
-        priority = int(item.get("priority"))
-    except Exception:
-        priority = 2
-    now = int(time.time() * 1000)
-    return {
-        "id": item_id,
-        "title": title,
-        "category": category,
-        "status": status,
-        "priority": priority if priority in VALID_WISH_PRIORITIES else 2,
-        "price": price,
-        "currency": currency if currency in VALID_CURRENCIES else "RUB",
-        "note": text(item.get("note"), 2000) or "",
-        "link": clean_url(item.get("link")) or "",
-        "image": clean_url(item.get("image")) or "",
-        "tags": clean_tags(item.get("tags")),
-        "favorite": bool(item.get("favorite")),
-        "addedAt": _safe_int(item.get("addedAt"), now) or now,
-        "updatedAt": _safe_int(item.get("updatedAt"), now) or now,
-    }
-
-
-NORMALIZERS = {
-    "watchlist": normalize_watchlist_item,
-    "gamelist": normalize_gamelist_item,
-    "setup": normalize_setup_item,
-    "wishlist": normalize_wishlist_item,
-}
-
-
-DEFAULT_DRIVE_VODS = [
-    ("2026-09-03_17-56", "1_SRlYEQ9E0hF1dWmoS3segy5qSAV7rG3", "мама в 16 (я) ｜ !конкурс ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "7.21 ГБ", "", "2026-09-03_17-56"),
-    ("2026-09-02_12-15", "1td-vOnVhyvsT6VjzROhhdIV7asxvJImR", "ну допустим мяу ｜ !конкурс ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "12.32 ГБ", "", "2026-09-02_12-15"),
-    ("2026-08-31_13-44", "1u8ZrnJPIASjUEI5EeYS1v_X7C63YnDeJ", "ну допустим мяу ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "7.48 ГБ", "", "2026-08-31_13-44"),
-    ("2026-08-30_13-04", "1igadvmUfhI_XOjcmGsE_2rMaxYB7_4Be", "мяу ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "1.84 ГБ", "", "2026-08-30_13-04"),
-    ("2026-08-30_01-01", "1mLVCiVyC6yBVkX-E3YJafLY7EJhGeu-k", "мяу ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "3.65 ГБ", "", "2026-08-30_01-01"),
-    ("2026-08-27_17-23", "1KyokELlAV_-f703pnSjEtRpaKyWDH2mk", "щавелевый персик ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "7.5 ГБ", "", "2026-08-27_17-23"),
-    ("2026-08-25_14-52", "13maPLTBIWghOtGDDhdtG5iY9MUFdeXeE", "щавелевый персик ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "13.25 ГБ", "эта запись лагающая — не исправить", "2026-08-25_14-52"),
-    ("2026-08-23_11-50", "1QPUp9NYaHEdvS8P-cndGpks1LivR-YkP", "щавелевый персик ｜ 2К ДОНАТ И ОФФАЮ КОМПЬЮТЕР ✌ (БЕЗ ШУТОК) ｜ биб боб", "17.27 ГБ", "", "2026-08-23_11-50"),
-]
-
-
-def _ensure_columns(conn: sqlite3.Connection, table: str, columns: tuple[tuple[str, str], ...]) -> None:
-    """Мягкая миграция: добавляет недостающие колонки в существующую таблицу."""
-    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-    for col_name, col_ddl in columns:
-        if col_name not in existing:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_ddl}")
-
-
-# Колонки, появившиеся позже базовой схемы (оценки, рецензии, теги, избранное)
-_COLLECTION_EXTRA_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
-    "watchlist_items": (
-        ("rating", "INTEGER NOT NULL DEFAULT 0"),
-        ("review", "TEXT NOT NULL DEFAULT ''"),
-        ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
-        ("favorite", "INTEGER NOT NULL DEFAULT 0"),
-    ),
-    "gamelist_items": (
-        ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
-        ("favorite", "INTEGER NOT NULL DEFAULT 0"),
-    ),
-    "wishlist_items": (
-        ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
-        ("favorite", "INTEGER NOT NULL DEFAULT 0"),
-    ),
-}
-
-
-_COLLECTION_TABLES = ("watchlist_items", "gamelist_items", "setup_items", "wishlist_items")
+DEFAULT_DRIVE_VODS = _vod_repo_mod.DEFAULT_DRIVE_VODS
+_ensure_columns = _col_repo_mod.ensure_columns
+_COLLECTION_EXTRA_COLUMNS = _col_repo_mod.COLLECTION_EXTRA_COLUMNS
+_COLLECTION_TABLES = _col_repo_mod.COLLECTION_TABLES
+_migrate_collections_to_owners = _col_repo_mod.migrate_collections_to_owners
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> list[sqlite3.Row]:
     return conn.execute(f"PRAGMA table_info({table})").fetchall()
 
 
-def _migrate_collections_to_owners(conn: sqlite3.Connection) -> None:
-    """Переводит коллекции на владельца (owner) с составным первичным ключом.
-
-    Старые таблицы имели id как PRIMARY KEY, из-за чего одинаковый id не мог
-    существовать у двух профилей. Здесь таблица пересобирается: данные остаются
-    за профилем krafen, id/порядок/все поля сохраняются как есть.
-    """
-    changed = False
-
-    meta_cols = {r["name"] for r in _table_columns(conn, "collection_meta")}
-    if "owner" not in meta_cols:
-        conn.execute("ALTER TABLE collection_meta RENAME TO collection_meta_old")
-        conn.execute(
-            """
-            CREATE TABLE collection_meta (
-                owner TEXT NOT NULL DEFAULT 'krafen',
-                name TEXT NOT NULL,
-                revision INTEGER NOT NULL DEFAULT 0,
-                updated_at INTEGER NOT NULL,
-                PRIMARY KEY (owner, name)
-            )
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO collection_meta (owner, name, revision, updated_at)
-            SELECT 'krafen', name, revision, updated_at FROM collection_meta_old
-            """
-        )
-        conn.execute("DROP TABLE collection_meta_old")
-        changed = True
-
-    for table in _COLLECTION_TABLES:
-        cols = _table_columns(conn, table)
-        names = [r["name"] for r in cols]
-        if not names or "owner" in names:
-            continue
-
-        # Восстанавливаем DDL из схемы и убираем owner/PK, затем копируем данные.
-        schema_sql = SCHEMA_SQL
-        start = schema_sql.index(f"CREATE TABLE IF NOT EXISTS {table} (")
-        end = schema_sql.index(");", start) + 2
-        new_ddl = schema_sql[start:end].replace("IF NOT EXISTS ", "", 1).replace(f"CREATE TABLE {table}", f"CREATE TABLE {table}_new", 1)
-
-        conn.execute(f"ALTER TABLE {table} RENAME TO {table}_old")
-        conn.execute(new_ddl)
-        old_cols = [n for n in names]
-        col_list = ", ".join(f'"{c}"' for c in old_cols)
-        conn.execute(
-            f"INSERT INTO {table}_new (owner, {col_list}) SELECT 'krafen', {col_list} FROM {table}_old"
-        )
-        conn.execute(f"DROP TABLE {table}_old")
-        conn.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
-        changed = True
-
-    return changed
-
-
 def init_db() -> None:
-    now = int(time.time())
-    with _db_lock, db_connect() as conn:
-        conn.executescript(SCHEMA_SQL)
-        _migrate_collections_to_owners(conn)
-        for table, columns in _COLLECTION_EXTRA_COLUMNS.items():
-            _ensure_columns(conn, table, columns)
-        _ensure_columns(conn, "suggestions", [("link", "TEXT NOT NULL DEFAULT ''")])
-
-        existing_vod_cols = {
-            row["name"] for row in conn.execute("PRAGMA table_info(drive_vods)").fetchall()
-        }
-        for col_name, col_ddl in (
-            ("folder_drive_id", "TEXT NOT NULL DEFAULT ''"),
-            ("chat_drive_id", "TEXT NOT NULL DEFAULT ''"),
-            ("thumb_drive_id", "TEXT NOT NULL DEFAULT ''"),
-            ("meta_drive_id", "TEXT NOT NULL DEFAULT ''"),
-            ("transcript_drive_id", "TEXT NOT NULL DEFAULT ''"),
-            ("game", "TEXT NOT NULL DEFAULT ''"),
-            ("duration_s", "INTEGER NOT NULL DEFAULT 0"),
-            ("started_at", "TEXT NOT NULL DEFAULT ''"),
-        ):
-            if col_name not in existing_vod_cols:
-                conn.execute(f"ALTER TABLE drive_vods ADD COLUMN {col_name} {col_ddl}")
-
-        meta_count = conn.execute("SELECT COUNT(*) AS cnt FROM collection_meta").fetchone()["cnt"]
-        has_legacy_json = any((DATA_DIR / spec["legacy_file"]).is_file() for spec in LIST_SPECS.values())
-
-        if meta_count == 0 and not has_legacy_json and SEED_SQL_PATH.is_file():
-            conn.executescript(SEED_SQL_PATH.read_text(encoding="utf-8"))
-
-        drive_count = conn.execute("SELECT COUNT(*) AS cnt FROM drive_vods").fetchone()["cnt"]
-        if drive_count == 0 and GDRIVE_FOLDER_ID == "1e417_q9s6SjcZHyqMYzbVs8OHqfY5Ifk":
-            conn.executemany(
-                "INSERT OR IGNORE INTO drive_vods (id, drive_id, title, size_label, note, sort_key) VALUES (?, ?, ?, ?, ?, ?)",
-                DEFAULT_DRIVE_VODS,
-            )
-
-        for name, spec in LIST_SPECS.items():
-            row = conn.execute(
-                "SELECT 1 FROM collection_meta WHERE owner = ? AND name = ?", (DEFAULT_PROFILE, name)
-            ).fetchone()
-            if row:
-                continue
-            legacy_path = DATA_DIR / spec["legacy_file"]
-            initial_rev = 0
-            normalized_items: list[dict[str, Any]] = []
-            if legacy_path.is_file():
-                try:
-                    raw = _normalize_legacy_list(json.loads(legacy_path.read_text(encoding="utf-8")))
-                    initial_rev = raw["revision"]
-                    norm_fn = NORMALIZERS[spec["normalizer"]]
-                    for raw_item in raw["items"]:
-                        clean = norm_fn(raw_item)
-                        if clean is not None:
-                            normalized_items.append(clean)
-                except Exception:
-                    initial_rev = 0
-                    normalized_items = []
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                _write_collection_items(conn, name, normalized_items[: spec["max_items"]], DEFAULT_PROFILE)
-                conn.execute(
-                    "INSERT INTO collection_meta (owner, name, revision, updated_at) VALUES (?, ?, ?, ?)",
-                    (DEFAULT_PROFILE, name, initial_rev, now),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-
-        # У каждого профиля свой набор коллекций, начиная с пустых.
-        for owner in PROFILES:
-            for name in LIST_SPECS:
-                exists = conn.execute(
-                    "SELECT 1 FROM collection_meta WHERE owner = ? AND name = ?", (owner, name)
-                ).fetchone()
-                if exists:
-                    continue
-                conn.execute(
-                    "INSERT INTO collection_meta (owner, name, revision, updated_at) VALUES (?, ?, 0, ?)",
-                    (owner, name, now),
-                )
+    _collections_repo.init_schema_and_seed(
+        data_dir=DATA_DIR,
+        seed_sql_path=SEED_SQL_PATH,
+        normalizers=NORMALIZERS,
+    )
+    _vod_repo.init_schema_and_seed(gdrive_folder_id=GDRIVE_FOLDER_ID)
 
 
-init_db()
+# ----------------------------- Телеметрия и статистика (делегировано в krafen_app) -----------------------------
 
-
-# ----------------------------- Телеметрия и статистика (analytics.db) -----------------------------
-
-ANALYTICS_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS daily_traffic (
-    day TEXT PRIMARY KEY,
-    views INTEGER NOT NULL DEFAULT 0,
-    api_hits INTEGER NOT NULL DEFAULT 0,
-    bot_hits INTEGER NOT NULL DEFAULT 0,
-    vod_plays INTEGER NOT NULL DEFAULT 0,
-    vod_downloads INTEGER NOT NULL DEFAULT 0,
-    bytes_sent INTEGER NOT NULL DEFAULT 0,
-    status_2xx INTEGER NOT NULL DEFAULT 0,
-    status_3xx INTEGER NOT NULL DEFAULT 0,
-    status_4xx INTEGER NOT NULL DEFAULT 0,
-    status_5xx INTEGER NOT NULL DEFAULT 0,
-    blocked_hits INTEGER NOT NULL DEFAULT 0,
-    latency_sum_ms REAL NOT NULL DEFAULT 0,
-    req_count INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS hourly_traffic (
-    hour_bucket INTEGER PRIMARY KEY,
-    views INTEGER NOT NULL DEFAULT 0,
-    api_hits INTEGER NOT NULL DEFAULT 0,
-    vod_plays INTEGER NOT NULL DEFAULT 0,
-    bytes_sent INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS daily_visitors (
-    day TEXT NOT NULL,
-    vhash TEXT NOT NULL,
-    first_ts INTEGER NOT NULL,
-    last_ts INTEGER NOT NULL,
-    hits INTEGER NOT NULL DEFAULT 1,
-    PRIMARY KEY (day, vhash)
-);
-
-CREATE TABLE IF NOT EXISTS hourly_visitors (
-    hour_bucket INTEGER NOT NULL,
-    vhash TEXT NOT NULL,
-    PRIMARY KEY (hour_bucket, vhash)
-);
-
-CREATE TABLE IF NOT EXISTS page_stats (
-    day TEXT NOT NULL,
-    page TEXT NOT NULL,
-    views INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (day, page)
-);
-
-CREATE TABLE IF NOT EXISTS referrer_stats (
-    day TEXT NOT NULL,
-    source TEXT NOT NULL,
-    views INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (day, source)
-);
-
-CREATE TABLE IF NOT EXISTS device_stats (
-    day TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    name TEXT NOT NULL,
-    views INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (day, kind, name)
-);
-
-CREATE TABLE IF NOT EXISTS vod_analytics (
-    vod_id TEXT PRIMARY KEY,
-    plays INTEGER NOT NULL DEFAULT 0,
-    downloads INTEGER NOT NULL DEFAULT 0,
-    chat_loads INTEGER NOT NULL DEFAULT 0,
-    bytes_streamed INTEGER NOT NULL DEFAULT 0,
-    last_played_at INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS admin_audit_log (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts INTEGER NOT NULL,
-    action TEXT NOT NULL,
-    status TEXT NOT NULL,
-    ip TEXT NOT NULL,
-    detail TEXT NOT NULL DEFAULT ''
-);
-"""
-
-_analytics_db_lock = threading.Lock()
-_analytics_buf_lock = threading.Lock()
-_analytics_flusher_started = False
-_analytics_last_prune_ts = 0.0
-
-# Страницы, которые не должны попадать в поиск: панель, служебные разделы.
-# Отдаются с X-Robots-Tag: noindex; сканирование /tasks разрешено в robots.txt,
-# чтобы поисковые роботы могли увидеть этот заголовок.
 _NOINDEX_PAGES = {"admin.html", "tasks.html", "404.html"}
-
-_TRACKED_PAGES: dict[str, tuple[str, str]] = {
-    "/": ("/", "Главная"),
-    "/index.html": ("/", "Главная"),
-    "/watchlist": ("/watchlist", "Watchlist"),
-    "/watchlist.html": ("/watchlist", "Watchlist"),
-    "/gamelist": ("/gamelist", "Gamelist"),
-    "/gamelist.html": ("/gamelist", "Gamelist"),
-    "/setup": ("/setup", "Setup"),
-    "/setup.html": ("/setup", "Setup"),
-    "/wishlist": ("/wishlist", "Wishlist"),
-    "/wishlist.html": ("/wishlist", "Wishlist"),
-    "/wrapped": ("/wrapped", "Wrapped"),
-    "/wrapped.html": ("/wrapped", "Wrapped"),
-    "/tasks": ("/tasks", "Tasks"),
-    "/tasks.html": ("/tasks", "Tasks"),
-    "/danonsha": ("/danonsha", "danonsha"),
-    "/danonsha.html": ("/danonsha", "danonsha"),
-}
-
-_BOT_UA_RE = re.compile(
-    r"(bot|spider|crawl|slurp|mediapartners|curl/|wget/|python-requests|httpx|aiohttp|"
-    r"headlesschrome|lighthouse|uptimerobot|pingdom|statuscake|go-http-client|facebookexternalhit|"
-    r"discordbot|telegrambot|twitterbot|whatsapp|yandexbot|googlebot|bingbot|applebot|semrush|ahrefs)",
-    flags=re.IGNORECASE,
-)
-
-_COUNTRY_LABELS = {
-    "RU": "Россия",
-    "BY": "Беларусь",
-    "KZ": "Казахстан",
-    "UA": "Украина",
-    "DE": "Германия",
-    "NL": "Нидерланды",
-    "FI": "Финляндия",
-    "US": "США",
-    "GB": "Великобритания",
-    "PL": "Польша",
-    "FR": "Франция",
-    "TR": "Турция",
-    "AM": "Армения",
-    "GE": "Грузия",
-    "UZ": "Узбекистан",
-    "EE": "Эстония",
-    "LV": "Латвия",
-    "LT": "Литва",
-    "SE": "Швеция",
-}
-
-# In-memory агрегационные буферы до сброса в SQLite
-_buf_daily: dict[str, list[float]] = {}
-_buf_hourly: dict[int, list[int]] = {}
-_buf_visitors: dict[tuple[str, str], list[int]] = {}
-_buf_hourly_visitors: set[tuple[int, str]] = set()
-_buf_pages: dict[tuple[str, str], int] = {}
-_buf_referrers: dict[tuple[str, str], int] = {}
-_buf_devices: dict[tuple[str, str, str], int] = {}
-_buf_vods: dict[str, list[int]] = {}
-_active_visitors: dict[str, tuple[float, str]] = {}
-_recent_vod_events: dict[tuple[str, str, str], float] = {}
+_fmt_short_day_ru = _analytics_svc_mod.fmt_short_day_ru
+IPINFO_URL_TEMPLATE = config.IPINFO_URL_TEMPLATE
+IPINFO_MAX_AGE_SEC = config.IPINFO_MAX_AGE_SEC
+IPINFO_CHECK_SEC = config.IPINFO_CHECK_SEC
 
 
 @contextlib.contextmanager
 def analytics_db_connect():
-    is_new = not ANALYTICS_DB_PATH.exists()
-    conn = sqlite3.connect(ANALYTICS_DB_PATH, timeout=15, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    if is_new:
-        with contextlib.suppress(OSError):
-            os.chmod(ANALYTICS_DB_PATH, 0o600)
-    try:
+    with sqlite_connect(ANALYTICS_DB_PATH, restrict_permissions=True) as conn:
         yield conn
-    finally:
-        conn.close()
 
 
 def init_analytics_db() -> None:
-    with _analytics_db_lock, analytics_db_connect() as conn:
-        conn.executescript(ANALYTICS_SCHEMA_SQL)
-
-
-with contextlib.suppress(Exception):
-    init_analytics_db()
+    _analytics_service.init_storage()
 
 
 def read_vod_overrides() -> dict[str, dict[str, Any]]:
-    val = kv_get("vod_overrides", {})
-    return val if isinstance(val, dict) else {}
+    return _kv_repo.read_vod_overrides()
 
 
 def write_vod_overrides(overrides: dict[str, dict[str, Any]]) -> None:
-    kv_set("vod_overrides", overrides)
+    _kv_repo.write_vod_overrides(overrides)
 
 
 def _visitor_daily_hash(day: str, ip: str, ua: str) -> str:
-    salt = SECRET_KEY.encode("utf-8")
-    msg = f"{day}|{ip}|{ua[:160]}".encode("utf-8", errors="replace")
-    return hmac.new(salt, msg, hashlib.sha256).hexdigest()[:20]
+    return _analytics_svc_mod.visitor_daily_hash(day, ip, ua, get_secret_key())
 
 
 def _classify_user_agent(ua: str) -> tuple[str, str, str]:
-    u = ua.lower()
-    if any(k in u for k in ("ipad", "tablet", "playbook", "silk")):
-        device = "Планшет"
-    elif any(k in u for k in ("mobi", "iphone", "ipod", "android")):
-        device = "Смартфон"
-    else:
-        device = "ПК"
-
-    if "telegram" in u:
-        browser = "Telegram"
-    elif "yabrowser" in u or "yandex" in u:
-        browser = "Яндекс"
-    elif "edg/" in u or "edga/" in u or "edgios/" in u:
-        browser = "Edge"
-    elif "opr/" in u or "opera" in u:
-        browser = "Opera"
-    elif "firefox/" in u or "fxios/" in u:
-        browser = "Firefox"
-    elif "chrome/" in u or "crios/" in u:
-        browser = "Chrome"
-    elif "safari/" in u:
-        browser = "Safari"
-    else:
-        browser = "Другой"
-
-    if "windows" in u:
-        os_name = "Windows"
-    elif "android" in u:
-        os_name = "Android"
-    elif "iphone" in u or "ipad" in u or "cpu os" in u:
-        os_name = "iOS"
-    elif "mac os x" in u or "macintosh" in u:
-        os_name = "macOS"
-    elif "linux" in u:
-        os_name = "Linux"
-    else:
-        os_name = "Другая"
-    return device, browser, os_name
+    return _analytics_svc_mod.classify_user_agent(ua)
 
 
 def _classify_referrer(ref: str, self_host: str) -> str:
-    raw = (ref or "").strip()
-    if not raw:
-        return "Прямой заход"
-    try:
-        parsed = urlsplit(raw)
-        host = (parsed.hostname or "").lower().rstrip(".")
-    except Exception:
-        return "Прямой заход"
-    if not host:
-        return "Прямой заход"
-    clean_self = (self_host or "").split(":", 1)[0].lower()
-    if host == clean_self or (PUBLIC_ORIGIN and host == (urlsplit(PUBLIC_ORIGIN).hostname or "").lower()):
-        return ""
-    if host.startswith("www."):
-        host = host[4:]
-    if host in ("t.me", "telegram.me", "telegram.org") or host.endswith(".t.me"):
-        return "Telegram"
-    if "twitch.tv" in host:
-        return "Twitch"
-    if "discord.com" in host or "discord.gg" in host:
-        return "Discord"
-    if "youtube.com" in host or host == "youtu.be":
-        return "YouTube"
-    if "yandex." in host or host == "ya.ru":
-        return "Яндекс"
-    if "google." in host:
-        return "Google"
-    if host in ("vk.com", "vk.ru"):
-        return "VK"
-    if "github.com" in host:
-        return "GitHub"
-    if "boosty.to" in host:
-        return "Boosty"
-    return host[:60]
-
-
-# --- География посетителей без Cloudflare ----------------------------------
-# Основной источник: IPinfo Lite (MMDB, обновляется ежедневно), нужен IPINFO_TOKEN.
-# Резерв (и работа без токена): встроенная база geoip2fast.
-# Лицензия IPinfo Lite: CC BY-SA 4.0, см. README.
-try:  # необязательная зависимость: без неё используется только резерв
-    import maxminddb as _maxminddb
-except ImportError:  # pragma: no cover
-    _maxminddb = None
-try:  # необязательная зависимость: без неё страна определяется только через Cloudflare
-    from geoip2fast import GeoIP2Fast as _GeoIP2Fast
-except ImportError:  # pragma: no cover
-    _GeoIP2Fast = None
-
-IPINFO_TOKEN = (os.environ.get("IPINFO_TOKEN") or "").strip()
-IPINFO_DB_PATH = DATA_DIR / "ipinfo_lite.mmdb"
-IPINFO_URL_TEMPLATE = "https://ipinfo.io/data/ipinfo_lite.mmdb?token={token}"
-IPINFO_MAX_AGE_SEC = 24 * 3600
-IPINFO_CHECK_SEC = 3600
-_ipinfo_reader: Any = None
-_ipinfo_reader_mtime = 0.0
-_ipinfo_lock = threading.Lock()
-_ipinfo_updater_started = False
-_geoip_db: Any = None
-_geoip_lock = threading.Lock()
-
-
-_geo_stats_lock = threading.Lock()
-_geo_source_counts: dict[str, int] = {}
-_ipinfo_last: dict[str, Any] = {"attempt_ts": 0.0, "ok": None, "error": ""}
-# Счётчики для диагностики: откуда пришёл адрес посетителя (без самих адресов)
-_geo_conn_counts: dict[str, int] = {
-    "total": 0, "trusted_peer": 0, "public_untrusted_peer": 0, "private_untrusted_peer": 0,
-    "hdr_x_real_ip": 0, "hdr_x_forwarded_for": 0, "hdr_cf_connecting_ip": 0, "hdr_cf_ipcountry": 0,
-}
+    return _analytics_svc_mod.classify_referrer(ref, self_host, PUBLIC_ORIGIN)
 
 
 def _geo_mask(message: str) -> str:
-    if IPINFO_TOKEN:
-        message = message.replace(IPINFO_TOKEN, "***")
-    return message
+    return _geoip_service.mask_message(message)
 
 
 def _geo_log(message: str) -> None:
-    print(f"[geo] {_geo_mask(message)}", flush=True)
-
-
-def _geo_count(source: str) -> None:
-    with _geo_stats_lock:
-        _geo_source_counts[source] = _geo_source_counts.get(source, 0) + 1
+    _geoip_service.log(message)
 
 
 def _geo_note_connection(request: Request) -> None:
-    trusted = _is_trusted_proxy_peer(request)
     peer = request.client.host if request.client else ""
-    try:
-        peer_public = not ipaddress.ip_address(peer).is_private and not ipaddress.ip_address(peer).is_loopback
-    except ValueError:
-        peer_public = False
-    with _geo_stats_lock:
-        c = _geo_conn_counts
-        c["total"] += 1
-        if trusted:
-            c["trusted_peer"] += 1
-        elif peer_public:
-            c["public_untrusted_peer"] += 1
-        else:
-            c["private_untrusted_peer"] += 1
-        for key, header in (
-            ("hdr_x_real_ip", "x-real-ip"),
-            ("hdr_x_forwarded_for", "x-forwarded-for"),
-            ("hdr_cf_connecting_ip", "cf-connecting-ip"),
-            ("hdr_cf_ipcountry", "cf-ipcountry"),
-        ):
-            if request.headers.get(header):
-                c[key] += 1
+    _geoip_service.note_connection(
+        trusted_proxy=_is_trusted_proxy_peer(request),
+        peer_host=peer,
+        headers=request.headers,
+    )
 
 
 def geo_status() -> dict[str, Any]:
-    """Состояние географии для админки. Токен не возвращается, только его наличие."""
-    try:
-        st = IPINFO_DB_PATH.stat()
-        db_exists, db_bytes, db_mtime = True, st.st_size, int(st.st_mtime)
-    except OSError:
-        db_exists, db_bytes, db_mtime = False, 0, 0
-    with _geo_stats_lock:
-        counts = dict(_geo_source_counts)
-        conn = dict(_geo_conn_counts)
-    return {
-        "maxminddb_installed": _maxminddb is not None,
-        "geoip2fast_installed": _GeoIP2Fast is not None,
-        "ipinfo_token_set": bool(IPINFO_TOKEN),
-        "ipinfo_db_exists": db_exists,
-        "ipinfo_db_bytes": db_bytes,
-        "ipinfo_db_updated_ts": db_mtime,
-        "ipinfo_last_attempt_ts": int(_ipinfo_last["attempt_ts"] or 0),
-        "ipinfo_last_ok": _ipinfo_last["ok"],
-        "ipinfo_last_error": _ipinfo_last["error"],
-        "sources": counts,
-        "connections": conn,
-    }
+    return _geoip_service.status()
 
 
 def _geo_startup_warnings() -> None:
-    if _maxminddb is None:
-        _geo_log("не установлен maxminddb: выполните pip install -r requirements.txt")
-    if _GeoIP2Fast is None:
-        _geo_log("не установлен geoip2fast: выполните pip install -r requirements.txt")
-    if not IPINFO_TOKEN:
-        _geo_log("IPINFO_TOKEN не задан: база IPinfo Lite не загружается, используется резерв")
+    _geoip_service.startup_warnings()
 
 
 def _ipinfo_get_reader() -> Any:
-    global _ipinfo_reader, _ipinfo_reader_mtime
-    if _maxminddb is None:
-        return None
-    try:
-        mtime = IPINFO_DB_PATH.stat().st_mtime
-    except OSError:
-        return None
-    if _ipinfo_reader is not None and mtime == _ipinfo_reader_mtime:
-        return _ipinfo_reader
-    with _ipinfo_lock:
-        if _ipinfo_reader is not None and mtime == _ipinfo_reader_mtime:
-            return _ipinfo_reader
-        try:
-            _ipinfo_reader = _maxminddb.open_database(str(IPINFO_DB_PATH))
-            _ipinfo_reader_mtime = mtime
-        except Exception as exc:
-            _geo_log(f"не удалось открыть {IPINFO_DB_PATH.name}: {type(exc).__name__}")
-    return _ipinfo_reader
-
-
-def _ipinfo_fail(message: str) -> None:
-    _ipinfo_last["ok"] = False
-    _ipinfo_last["error"] = _geo_mask(message)[:200]
-    _geo_log(f"IPinfo Lite: ошибка загрузки ({_geo_mask(message)})")
+    return _geoip_service.get_reader()
 
 
 def _ipinfo_download_once() -> bool:
-    """Скачивает ipinfo_lite.mmdb по токену (302 → CDN) и атомарно заменяет файл."""
-    if not IPINFO_TOKEN or _maxminddb is None:
-        return False
-    tmp = IPINFO_DB_PATH.with_name(IPINFO_DB_PATH.name + ".part")
-    url = IPINFO_URL_TEMPLATE.format(token=quote(IPINFO_TOKEN, safe=""))
-    _ipinfo_last["attempt_ts"] = time.time()
-    try:
-        # requests следует за редиректом и не передаёт токен на CDN
-        with requests.get(url, stream=True, timeout=(10, 180), headers={"User-Agent": "krafen-geo/1.0"}) as resp:
-            if resp.status_code != 200:
-                _ipinfo_fail(f"HTTP {resp.status_code} (проверьте IPINFO_TOKEN)")
-                return False
-            with open(tmp, "wb") as fh:
-                for chunk in resp.iter_content(chunk_size=1 << 16):
-                    if chunk:
-                        fh.write(chunk)
-        check = _maxminddb.open_database(str(tmp))
-        try:
-            if not check.get("8.8.8.8"):
-                raise ValueError("база пустая или повреждена")
-        finally:
-            check.close()
-        os.replace(tmp, IPINFO_DB_PATH)
-        _ipinfo_last["ok"] = True
-        _ipinfo_last["error"] = ""
-        _geo_log("IPinfo Lite: база обновлена")
-        return True
-    except Exception as exc:
-        _ipinfo_fail(f"{type(exc).__name__}: {str(exc)[:160]}")
-        with contextlib.suppress(OSError):
-            tmp.unlink()
-        return False
+    return _geoip_service.download_once()
 
 
 def _ipinfo_needs_update() -> bool:
-    try:
-        return time.time() - IPINFO_DB_PATH.stat().st_mtime >= IPINFO_MAX_AGE_SEC
-    except OSError:
-        return True
+    return _geoip_service.needs_update()
 
 
 def _start_ipinfo_updater() -> None:
-    global _ipinfo_updater_started
-    if _ipinfo_updater_started or not IPINFO_TOKEN:
-        return
-    _ipinfo_updater_started = True
-
-    def _worker() -> None:
-        while True:
-            if _ipinfo_needs_update():
-                _ipinfo_download_once()
-            time.sleep(IPINFO_CHECK_SEC)
-
-    threading.Thread(target=_worker, name="krafen-ipinfo-updater", daemon=True).start()
+    _geoip_service.start_updater()
 
 
 def _country_from_ip_db(ip: str) -> str:
-    """Страна по IP локально (IPinfo Lite, затем geoip2fast). Внешних запросов нет."""
-    global _geoip_db
-    valid = lambda cc: len(cc) == 2 and cc.isalpha() and cc != "XX"  # noqa: E731
-    reader = _ipinfo_get_reader()
-    if reader is not None:
-        try:
-            rec = reader.get(ip)
-            cc = str(rec.get("country_code") or "").strip().upper() if isinstance(rec, dict) else ""
-        except Exception:
-            cc = ""
-        if valid(cc):
-            _geo_count("ipinfo")
-            return cc
-    if _GeoIP2Fast is None:
-        return ""
-    if _geoip_db is None:
-        with _geoip_lock:
-            if _geoip_db is None:
-                try:
-                    _geoip_db = _GeoIP2Fast()
-                except Exception:
-                    _geoip_db = False
-    if not _geoip_db:
-        return ""
-    try:
-        cc = str(getattr(_geoip_db.lookup(ip), "country_code", "") or "").strip().upper()
-    except Exception:
-        return ""
-    if valid(cc):
-        _geo_count("geoip2fast")
-        return cc
-    return ""
+    return _geoip_service.country_from_ip_db(ip)
 
 
 def _classify_country(request: Request, ip: str) -> str:
-    _geo_note_connection(request)
-    if _is_trusted_proxy_peer(request):
-        cc = (request.headers.get("cf-ipcountry") or "").strip().upper()
-        if len(cc) == 2 and cc.isalpha() and cc != "XX":
-            _geo_count("cloudflare")
-            return cc
-    with contextlib.suppress(ValueError):
-        addr = ipaddress.ip_address(ip)
-        if addr.is_loopback or addr.is_private:
-            _geo_count("local")
-            return "LOCAL"
-    cc = _country_from_ip_db(ip)
-    if not cc:
-        _geo_count("unresolved")
-    return cc or "DIRECT"
+    peer = request.client.host if request.client else ""
+    return _geoip_service.classify_country(
+        ip=ip,
+        trusted_proxy=_is_trusted_proxy_peer(request),
+        peer_host=peer,
+        headers=request.headers,
+    )
 
 
 def record_vod_stream_bytes(vod_id: str, byte_count: int) -> None:
-    if byte_count <= 0 or not vod_id:
-        return
-    now = time.time()
-    day = time.strftime("%Y-%m-%d", time.localtime(now))
-    hbucket = int(now // 3600)
-    with _analytics_buf_lock:
-        d = _buf_daily.setdefault(day, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0])
-        d[5] += byte_count
-        hb = _buf_hourly.setdefault(hbucket, [0, 0, 0, 0])
-        hb[3] += byte_count
-        if len(_buf_vods) < 1024 or vod_id in _buf_vods:
-            vb = _buf_vods.setdefault(vod_id, [0, 0, 0, 0, 0])
-            vb[3] += byte_count
+    _analytics_service.record_vod_stream_bytes(vod_id, byte_count)
 
 
 def record_request_telemetry(
@@ -3079,339 +1725,19 @@ def record_request_telemetry(
     latency_ms: float,
     resp_bytes: int,
 ) -> None:
-    path = request.url.path or "/"
-    if path.startswith("/api/admin"):
-        return
-    if status_code >= 500:
-        _record_5xx_for_alerts(status_code, path)
-
-    now = time.time()
-    now_i = int(now)
-    day = time.strftime("%Y-%m-%d", time.localtime(now))
-    hbucket = int(now // 3600)
-    ua = (request.headers.get("user-agent") or "")[:300]
-    ip = client_ip(request)
-    is_bot = bool(_BOT_UA_RE.search(ua)) if ua else False
-    purpose = (
-        request.headers.get("sec-purpose")
-        or request.headers.get("purpose")
-        or request.headers.get("x-moz")
-        or ""
-    ).lower()
-    is_prefetch = "prefetch" in purpose or "prerender" in purpose
-
-    is_api = path.startswith("/api/")
-    canonical_page = ""
-    if request.method == "GET" and status_code == 200 and not is_api:
-        norm_p = path.rstrip("/") or "/"
-        tracked = _TRACKED_PAGES.get(norm_p)
-        if tracked:
-            canonical_page = tracked[0]
-
-    # Определяем события VOD
-    vod_event_id = ""
-    vod_event_kind = ""  # "play" | "download" | "chat"
-    if path.startswith("/api/vods/") and status_code in (200, 206):
-        rest = path[len("/api/vods/") :]
-        if rest.endswith("/stream") and request.method == "GET":
-            raw_vid = rest[: -len("/stream")].strip("/")
-            if safe_name(raw_vid):
-                vod_event_id = raw_vid
-                want_dl = (request.query_params.get("download") or "").strip() == "1"
-                rng = (request.headers.get("range") or "").strip().lower()
-                is_initial_range = (not rng) or rng.startswith("bytes=0-")
-                if want_dl and is_initial_range:
-                    vod_event_kind = "download"
-                elif not want_dl:
-                    # Исключаем короткий 192-байтный контейнерный probe (bytes=0-191)
-                    if rng != "bytes=0-191":
-                        vod_event_kind = "play"
-        elif rest.endswith("/chat") and request.method == "GET" and status_code == 200:
-            raw_vid = rest[: -len("/chat")].strip("/")
-            if safe_name(raw_vid):
-                vod_event_id = raw_vid
-                vod_event_kind = "chat"
-    elif path.startswith("/vods/") and request.method == "GET" and status_code in (200, 206):
-        parts = [p for p in path.split("/") if p]
-        if len(parts) == 3 and parts[2].lower().endswith((".mp4", ".webm", ".mkv", ".mov")) and safe_name(parts[1]):
-            rng = (request.headers.get("range") or "").strip().lower()
-            if rng != "bytes=0-191":
-                vod_event_id = parts[1]
-                vod_event_kind = "play"
-
-    vhash = _visitor_daily_hash(day, ip, ua) if not is_bot else ""
-
-    with _analytics_buf_lock:
-        # [views, api_hits, bot_hits, vod_plays, vod_downloads, bytes_sent,
-        #  s2xx, s3xx, s4xx, s5xx, blocked_hits, latency_sum_ms, req_count]
-        d = _buf_daily.setdefault(day, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0])
-        hb = _buf_hourly.setdefault(hbucket, [0, 0, 0, 0])  # [views, api_hits, vod_plays, bytes_sent]
-
-        d[5] += max(0, resp_bytes)
-        hb[3] += max(0, resp_bytes)
-        d[11] += max(0.0, latency_ms)
-        d[12] += 1
-
-        if 200 <= status_code < 300:
-            d[6] += 1
-        elif 300 <= status_code < 400:
-            d[7] += 1
-        elif 400 <= status_code < 500:
-            d[8] += 1
-            if status_code in (401, 403, 413, 429):
-                d[10] += 1
-        elif status_code >= 500:
-            d[9] += 1
-
-        if is_bot:
-            d[2] += 1
-            return
-
-        if is_api:
-            d[1] += 1
-            hb[1] += 1
-
-        if canonical_page and not is_prefetch:
-            d[0] += 1
-            hb[0] += 1
-            if len(_buf_pages) < 512:
-                _buf_pages[(day, canonical_page)] = _buf_pages.get((day, canonical_page), 0) + 1
-
-            if vhash:
-                if len(_buf_visitors) < 8192:
-                    vis = _buf_visitors.get((day, vhash))
-                    if vis is None:
-                        _buf_visitors[(day, vhash)] = [now_i, now_i, 1]
-                    else:
-                        vis[1] = now_i
-                        vis[2] += 1
-                if len(_buf_hourly_visitors) < 8192:
-                    _buf_hourly_visitors.add((hbucket, vhash))
-
-                # Живой онлайн за последние 5 минут
-                if len(_active_visitors) > 2048:
-                    cutoff_act = now - 300.0
-                    stale_v = [k for k, v in _active_visitors.items() if v[0] < cutoff_act]
-                    for k in stale_v:
-                        _active_visitors.pop(k, None)
-                if len(_active_visitors) < 2048:
-                    _active_visitors[vhash] = (now, canonical_page)
-
-            ref_src = _classify_referrer(request.headers.get("referer") or "", _effective_request_host(request))
-            if ref_src and len(_buf_referrers) < 1024:
-                _buf_referrers[(day, ref_src)] = _buf_referrers.get((day, ref_src), 0) + 1
-
-            dev, brw, os_name = _classify_user_agent(ua)
-            cc = _classify_country(request, ip)
-            if len(_buf_devices) < 1024:
-                for kind, val in (("device", dev), ("browser", brw), ("os", os_name), ("country", cc)):
-                    _buf_devices[(day, kind, val)] = _buf_devices.get((day, kind, val), 0) + 1
-
-        if vod_event_id and vod_event_kind and vhash:
-            if len(_recent_vod_events) > 4096:
-                cutoff_vod = now - 900.0
-                stale_vod = [k for k, ts_v in _recent_vod_events.items() if ts_v < cutoff_vod]
-                for k in stale_vod:
-                    _recent_vod_events.pop(k, None)
-            dedup_key = (vhash, vod_event_id, vod_event_kind)
-            prev_ts = _recent_vod_events.get(dedup_key, 0.0)
-            if now - prev_ts >= 900.0:
-                _recent_vod_events[dedup_key] = now
-                if len(_buf_vods) < 1024 or vod_event_id in _buf_vods:
-                    # [plays, downloads, chat_loads, bytes_streamed, last_played_at]
-                    vb = _buf_vods.setdefault(vod_event_id, [0, 0, 0, 0, 0])
-                    if vod_event_kind == "play":
-                        d[3] += 1
-                        hb[2] += 1
-                        vb[0] += 1
-                        vb[4] = now_i
-                    elif vod_event_kind == "download":
-                        d[4] += 1
-                        vb[1] += 1
-                        vb[4] = now_i
-                    elif vod_event_kind == "chat":
-                        vb[2] += 1
+    _analytics_service.record_request_telemetry(request, status_code, latency_ms, resp_bytes)
 
 
 def log_admin_event(request: Request | None, action: str, status: str = "ok", detail: str = "") -> None:
-    ip = client_ip(request) if request is not None else "system"
-    now_i = int(time.time())
-    clean_act = text(action, 60)
-    clean_st = text(status, 24)
-    clean_det = text(detail, 260)
-    try:
-        with _analytics_db_lock, analytics_db_connect() as conn:
-            conn.execute(
-                "INSERT INTO admin_audit_log (ts, action, status, ip, detail) VALUES (?, ?, ?, ?, ?)",
-                (now_i, clean_act, clean_st, ip[:80], clean_det),
-            )
-            conn.execute(
-                "DELETE FROM admin_audit_log WHERE id NOT IN (SELECT id FROM admin_audit_log ORDER BY id DESC LIMIT 500)"
-            )
-    except Exception:
-        pass
+    _analytics_service.log_admin_event(request, action, status, detail)
 
 
 def flush_analytics_buffer() -> None:
-    global _analytics_last_prune_ts
-    with _analytics_buf_lock:
-        if (
-            not _buf_daily
-            and not _buf_hourly
-            and not _buf_visitors
-            and not _buf_hourly_visitors
-            and not _buf_pages
-            and not _buf_referrers
-            and not _buf_devices
-            and not _buf_vods
-        ):
-            return
-        snap_daily = dict(_buf_daily)
-        _buf_daily.clear()
-        snap_hourly = dict(_buf_hourly)
-        _buf_hourly.clear()
-        snap_visitors = dict(_buf_visitors)
-        _buf_visitors.clear()
-        snap_hvisitors = list(_buf_hourly_visitors)
-        _buf_hourly_visitors.clear()
-        snap_pages = dict(_buf_pages)
-        _buf_pages.clear()
-        snap_refs = dict(_buf_referrers)
-        _buf_referrers.clear()
-        snap_devs = dict(_buf_devices)
-        _buf_devices.clear()
-        snap_vods = dict(_buf_vods)
-        _buf_vods.clear()
-
-    now = time.time()
-    with _analytics_db_lock, analytics_db_connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            for day, vals in snap_daily.items():
-                conn.execute(
-                    """
-                    INSERT INTO daily_traffic (
-                        day, views, api_hits, bot_hits, vod_plays, vod_downloads, bytes_sent,
-                        status_2xx, status_3xx, status_4xx, status_5xx, blocked_hits, latency_sum_ms, req_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(day) DO UPDATE SET
-                        views = views + excluded.views,
-                        api_hits = api_hits + excluded.api_hits,
-                        bot_hits = bot_hits + excluded.bot_hits,
-                        vod_plays = vod_plays + excluded.vod_plays,
-                        vod_downloads = vod_downloads + excluded.vod_downloads,
-                        bytes_sent = bytes_sent + excluded.bytes_sent,
-                        status_2xx = status_2xx + excluded.status_2xx,
-                        status_3xx = status_3xx + excluded.status_3xx,
-                        status_4xx = status_4xx + excluded.status_4xx,
-                        status_5xx = status_5xx + excluded.status_5xx,
-                        blocked_hits = blocked_hits + excluded.blocked_hits,
-                        latency_sum_ms = latency_sum_ms + excluded.latency_sum_ms,
-                        req_count = req_count + excluded.req_count
-                    """,
-                    (day, *vals),
-                )
-
-            for hbucket, hvals in snap_hourly.items():
-                conn.execute(
-                    """
-                    INSERT INTO hourly_traffic (hour_bucket, views, api_hits, vod_plays, bytes_sent)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(hour_bucket) DO UPDATE SET
-                        views = views + excluded.views,
-                        api_hits = api_hits + excluded.api_hits,
-                        vod_plays = vod_plays + excluded.vod_plays,
-                        bytes_sent = bytes_sent + excluded.bytes_sent
-                    """,
-                    (hbucket, *hvals),
-                )
-
-            for (day, vhash), vvals in snap_visitors.items():
-                conn.execute(
-                    """
-                    INSERT INTO daily_visitors (day, vhash, first_ts, last_ts, hits)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(day, vhash) DO UPDATE SET
-                        last_ts = MAX(last_ts, excluded.last_ts),
-                        hits = hits + excluded.hits
-                    """,
-                    (day, vhash, vvals[0], vvals[1], vvals[2]),
-                )
-
-            if snap_hvisitors:
-                conn.executemany(
-                    "INSERT OR IGNORE INTO hourly_visitors (hour_bucket, vhash) VALUES (?, ?)",
-                    snap_hvisitors,
-                )
-
-            for (day, page), cnt in snap_pages.items():
-                conn.execute(
-                    """
-                    INSERT INTO page_stats (day, page, views) VALUES (?, ?, ?)
-                    ON CONFLICT(day, page) DO UPDATE SET views = views + excluded.views
-                    """,
-                    (day, page, cnt),
-                )
-
-            for (day, src), cnt in snap_refs.items():
-                conn.execute(
-                    """
-                    INSERT INTO referrer_stats (day, source, views) VALUES (?, ?, ?)
-                    ON CONFLICT(day, source) DO UPDATE SET views = views + excluded.views
-                    """,
-                    (day, src, cnt),
-                )
-
-            for (day, kind, name), cnt in snap_devs.items():
-                conn.execute(
-                    """
-                    INSERT INTO device_stats (day, kind, name, views) VALUES (?, ?, ?, ?)
-                    ON CONFLICT(day, kind, name) DO UPDATE SET views = views + excluded.views
-                    """,
-                    (day, kind, name, cnt),
-                )
-
-            for vod_id, vvals in snap_vods.items():
-                conn.execute(
-                    """
-                    INSERT INTO vod_analytics (vod_id, plays, downloads, chat_loads, bytes_streamed, last_played_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(vod_id) DO UPDATE SET
-                        plays = plays + excluded.plays,
-                        downloads = downloads + excluded.downloads,
-                        chat_loads = chat_loads + excluded.chat_loads,
-                        bytes_streamed = bytes_streamed + excluded.bytes_streamed,
-                        last_played_at = MAX(last_played_at, excluded.last_played_at)
-                    """,
-                    (vod_id, vvals[0], vvals[1], vvals[2], vvals[3], vvals[4]),
-                )
-
-            if now - _analytics_last_prune_ts > 3600.0:
-                _analytics_last_prune_ts = now
-                cur_hb = int(now // 3600)
-                cutoff_90d = time.strftime("%Y-%m-%d", time.localtime(now - 90 * 86400))
-                conn.execute("DELETE FROM hourly_traffic WHERE hour_bucket < ?", (cur_hb - 24 * 14,))
-                conn.execute("DELETE FROM hourly_visitors WHERE hour_bucket < ?", (cur_hb - 72,))
-                conn.execute("DELETE FROM daily_visitors WHERE day < ?", (cutoff_90d,))
-
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
+    _analytics_service.flush_buffer()
 
 
 def _start_analytics_flusher() -> None:
-    global _analytics_flusher_started
-    if _analytics_flusher_started:
-        return
-    _analytics_flusher_started = True
-
-    def _worker() -> None:
-        while True:
-            time.sleep(4.0)
-            with contextlib.suppress(Exception):
-                flush_analytics_buffer()
-
-    threading.Thread(target=_worker, name="krafen-analytics-flusher", daemon=True).start()
+    _analytics_service.start_flusher()
 
 
 _MAX_BODY_DEFAULT = 1_048_576  # 1 МБ для прочих state-changing запросов
@@ -3440,48 +1766,6 @@ def _max_body_bytes_for_path(path: str) -> int:
     return _MAX_BODY_DEFAULT
 
 
-def security_headers(
-    nonce: str | None = None,
-    *,
-    is_https: bool = False,
-    allow_frame: bool = False,
-) -> dict[str, str]:
-    script_src = "script-src 'self'"
-    if nonce:
-        script_src += f" 'nonce-{nonce}'"
-    style_src = "'self' 'unsafe-inline' https://fonts.googleapis.com"
-    csp_parts = [
-        "default-src 'self'",
-        "base-uri 'self'",
-        "object-src 'none'",
-        "form-action 'self'",
-        script_src,
-        f"style-src {style_src}",
-        f"style-src-elem {style_src}",
-        "style-src-attr 'unsafe-inline'",
-        "font-src 'self' https://fonts.gstatic.com data:",
-        "img-src 'self' data: https:",
-        "media-src 'self' blob: https:",
-        "worker-src 'self' blob:",
-        "frame-src 'self' https://drive.google.com https://*.google.com https://*.googleusercontent.com",
-        "connect-src 'self'",
-    ]
-    if not allow_frame:
-        csp_parts.append("frame-ancestors 'self'")
-    out = {
-        "X-Content-Type-Options": "nosniff",
-        "Referrer-Policy": "strict-origin-when-cross-origin",
-        "Cross-Origin-Opener-Policy": "same-origin-allow-popups",
-        "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
-        "Content-Security-Policy": "; ".join(csp_parts),
-    }
-    if not allow_frame:
-        out["X-Frame-Options"] = "SAMEORIGIN"
-    if is_https:
-        out["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-    return out
-
-
 def _accepts_gzip(request: Request) -> bool:
     enc = (request.headers.get("accept-encoding") or "").lower()
     return "gzip" in enc
@@ -3502,6 +1786,9 @@ _GZIPPABLE_CONTENT_TYPES = (
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
+    # При запуске через main() или ASGI lifespan хранилище уже инициализировано явно.
+    # Барьер ниже сохраняет совместимость с TestClient(app) без context-manager lifespan.
+    ensure_storage_initialized()
     is_https = is_https_request(request)
     allow_frame = _is_e2b_preview_request(request)
     hdrs = security_headers(is_https=is_https, allow_frame=allow_frame)
@@ -3561,36 +1848,10 @@ async def add_security_headers(request: Request, call_next):
             )
             break
 
-    # Сжимаем JSON/текстовые ответы в памяти (не трогая потоковое видео и Range 206)
-    if (
-        request.method == "GET"
-        and getattr(response, "status_code", 0) == 200
-        and not isinstance(response, (StreamingResponse, FileResponse))
-        and "content-encoding" not in response.headers
-    ):
-        ctype = (response.headers.get("content-type") or "").lower()
-        body_bytes = getattr(response, "body", None)
-        if isinstance(body_bytes, (bytes, bytearray)) and any(ctype.startswith(t) for t in _GZIPPABLE_CONTENT_TYPES):
-            prev_vary = response.headers.get("vary") or ""
-            if "accept-encoding" not in prev_vary.lower():
-                response.headers["Vary"] = f"{prev_vary}, Accept-Encoding" if prev_vary else "Accept-Encoding"
-            if len(body_bytes) >= 512 and _accepts_gzip(request):
-                compressed = gzip.compress(bytes(body_bytes), compresslevel=5)
-                if len(compressed) < len(body_bytes):
-                    response.body = compressed
-                    response.headers["Content-Encoding"] = "gzip"
-                    response.headers["Content-Length"] = str(len(compressed))
-
     for key, value in hdrs.items():
         response.headers.setdefault(key, value)
 
-    with contextlib.suppress(Exception):
-        cl_hdr = response.headers.get("content-length")
-        resp_len = int(cl_hdr) if (cl_hdr and cl_hdr.isdigit()) else len(getattr(response, "body", b"") or b"")
-        # Для StreamingResponse видео байты считаются отдельно в генераторе чанков
-        if isinstance(response, StreamingResponse):
-            resp_len = 0
-        record_request_telemetry(request, int(getattr(response, "status_code", 200) or 200), latency_ms, resp_len)
+    handle_http_telemetry(request, response, latency_ms, _analytics_service)
 
     return response
 
@@ -3606,7 +1867,6 @@ def make_get_list(name: str):
             response = j({"items": state["items"], "revision": state["revision"], "profile": profile})
         except Exception:
             response = j({"error": "storage_error", "items": [], "revision": 0}, 500)
-        # JSON нужен для рендеринга страниц, но не является поисковой страницей.
         response.headers["X-Robots-Tag"] = "noindex"
         return response
 
@@ -3627,18 +1887,11 @@ def make_put_list(name: str):
         if revision < 0:
             state = read_list(name, use_cache=False, owner=profile)
             return j({"error": "revision_required", "items": state["items"], "revision": state["revision"]}, 409)
-
-        normalizer = NORMALIZERS[name]
         raw_items = body.get("items")
-        # Некорректный items не должен молча затирать коллекцию: пустой список — это
-        # осознанное удаление всех записей, а строка/объект/null — ошибка клиента.
         if not isinstance(raw_items, list):
             state = read_list(name, use_cache=False, owner=profile)
             return j({"error": "items_required", "items": state["items"], "revision": state["revision"]}, 400)
-        items = [normalizer(item) for item in raw_items]
-        items = [item for item in items if item][: LIST_SPECS[name]["max_items"]]
-
-        ok, next_state = update_list_atomic(name, revision, items, profile)
+        ok, next_state = _collections_service.save_raw_list(name, revision, raw_items, owner=profile)
         if not ok:
             return j({"error": "revision_conflict", "items": next_state["items"], "revision": next_state["revision"]}, 409)
         log_admin_event(request, f"save_{name}", "ok", f"items={len(next_state['items'])}, rev={next_state['revision']}, {profile}")
@@ -3648,177 +1901,68 @@ def make_put_list(name: str):
     return endpoint
 
 
-for _name in LIST_SPECS:
-    app.add_api_route(f"/api/{_name}", make_get_list(_name), methods=["GET"])
-    app.add_api_route(f"/api/{_name}", make_put_list(_name), methods=["PUT"])
+app.include_router(
+    create_collections_router(
+        _collections_service,
+        list_specs=LIST_SPECS,
+        request_profile=request_profile,
+        require_same_origin=require_same_origin,
+        require_admin=require_admin,
+        rate_limit=rate_limit,
+        log_admin_event=log_admin_event,
+        json_response=j,
+    )
+)
+app.include_router(
+    create_analytics_router(
+        _analytics_service,
+        wrapped_service=_wrapped_service,
+        request_profile=request_profile,
+        json_response=j,
+    )
+)
+app.include_router(
+    create_admin_router(
+        _admin_service,
+        _backup_service,
+        suggestions_service=_suggestions_service,
+        list_import_service=_list_import_service,
+        auth_repo=_kv_repo,
+        request_profile=request_profile,
+        require_same_origin=require_same_origin,
+        require_admin=require_admin,
+        verify_session=verify_session,
+        create_session=create_session,
+        revoke_session=revoke_session,
+        cookie_header=cookie_header,
+        rate_limit=rate_limit,
+        check_failed_login_guard=_check_admin_failed_login_guard,
+        record_failed_login=_record_admin_failed_login,
+        log_admin_event=log_admin_event,
+        json_response=j,
+        profile_passwords_provider=lambda: PROFILE_PASSWORDS,
+        session_ttl_provider=lambda: SESSION_TTL_SECONDS,
+        server_started_at=_SERVER_STARTED_AT,
+        perform_update_fn=perform_github_update,
+        reexec_fn=_reexec_current_process,
+    )
+)
+app.include_router(
+    create_vods_router(
+        _vod_stream_service,
+        vod_assets_service=_vod_assets_service,
+        vod_thumbnail_service=_vod_thumbnail_service,
+        rate_limit=rate_limit,
+        require_same_origin=require_same_origin,
+        require_admin=require_admin,
+        default_profile=DEFAULT_PROFILE,
+        json_response=j,
+    )
+)
 
 
 def get_wrapped_stats(owner: str = "krafen", target_year: str = "all") -> dict[str, Any]:
-    with _db_lock, db_connect() as conn:
-        w_rows = conn.execute(
-            "SELECT title, title_ru, year, type, status, poster, rating, review, tags_json, favorite, added_at "
-            "FROM watchlist_items WHERE owner = ?",
-            (owner,),
-        ).fetchall()
-        g_rows = conn.execute(
-            "SELECT title, year, status, rating, review, cover, genres_json, platforms_json, favorite, added_at "
-            "FROM gamelist_items WHERE owner = ?",
-            (owner,),
-        ).fetchall()
-        vod_rows = conn.execute(
-            "SELECT id, title, game, duration_s, started_at FROM drive_vods"
-        ).fetchall()
-
-    all_years: set[str] = set()
-
-    def _extract_year(ts: Any, fallback_year: Any) -> str | None:
-        if ts:
-            try:
-                num = float(ts)
-                sec = num / 1000.0 if num > 2e10 else num
-                y = datetime.fromtimestamp(sec).year
-                if 2000 <= y <= 2100:
-                    sy = str(y)
-                    all_years.add(sy)
-                    return sy
-            except Exception:
-                pass
-        fy = str(fallback_year or "").strip()
-        if len(fy) >= 4 and fy[:4].isdigit():
-            y_str = fy[:4]
-            if 2000 <= int(y_str) <= 2100:
-                all_years.add(y_str)
-                return y_str
-        return None
-
-    w_parsed = []
-    for r in w_rows:
-        d = dict(r)
-        d["act_year"] = _extract_year(d.get("added_at"), d.get("year"))
-        w_parsed.append(d)
-
-    g_parsed = []
-    for r in g_rows:
-        d = dict(r)
-        d["act_year"] = _extract_year(d.get("added_at"), d.get("year"))
-        try:
-            d["platforms"] = json.loads(d.get("platforms_json") or "[]")
-        except Exception:
-            d["platforms"] = []
-        try:
-            d["genres"] = json.loads(d.get("genres_json") or "[]")
-        except Exception:
-            d["genres"] = []
-        g_parsed.append(d)
-
-    vod_parsed = []
-    for r in vod_rows:
-        d = dict(r)
-        st = str(d.get("started_at") or "")
-        if len(st) >= 4 and st[:4].isdigit():
-            y_str = st[:4]
-            all_years.add(y_str)
-            d["act_year"] = y_str
-        else:
-            d["act_year"] = None
-        vod_parsed.append(d)
-
-    years_list = sorted(list(all_years), reverse=True)
-    if "all" not in years_list:
-        years_list.append("all")
-
-    if not target_year or target_year not in years_list:
-        target_year = years_list[0] if years_list else "all"
-
-    def _match(it: dict[str, Any]) -> bool:
-        return True if target_year == "all" else it.get("act_year") == target_year
-
-    filtered_w = [w for w in w_parsed if _match(w)]
-    filtered_g = [g for g in g_parsed if _match(g)]
-    filtered_v = [v for v in vod_parsed if _match(v)]
-
-    movies_count = sum(1 for w in filtered_w if w.get("type") == "movie")
-    series_count = sum(1 for w in filtered_w if w.get("type") in ("tv", "series", "serial"))
-    anime_count = sum(1 for w in filtered_w if w.get("type") == "anime")
-
-    games_completed = sum(1 for g in filtered_g if g.get("status") in ("completed", "passed", "finished"))
-    total_vod_s = sum(int(v.get("duration_s") or 0) for v in filtered_v)
-
-    w_ratings = [float(w["rating"]) for w in filtered_w if float(w.get("rating") or 0) > 0]
-    avg_w = round(sum(w_ratings) / len(w_ratings), 1) if w_ratings else 0.0
-
-    g_ratings = [float(g["rating"]) for g in filtered_g if float(g.get("rating") or 0) > 0]
-    avg_g = round(sum(g_ratings) / len(g_ratings), 1) if g_ratings else 0.0
-
-    p_counter = Counter()
-    for g in filtered_g:
-        for p in g.get("platforms", []):
-            p_counter[p] += 1
-
-    gen_counter = Counter()
-    for g in filtered_g:
-        for gen in g.get("genres", []):
-            gen_counter[gen] += 1
-
-    top_m = sorted(
-        [w for w in filtered_w if w.get("poster")],
-        key=lambda x: (x.get("favorite") or 0, float(x.get("rating") or 0)),
-        reverse=True,
-    )[:6]
-
-    top_g = sorted(
-        [g for g in filtered_g if g.get("cover")],
-        key=lambda x: (x.get("favorite") or 0, float(x.get("rating") or 0)),
-        reverse=True,
-    )[:6]
-
-    return {
-        "available_years": years_list,
-        "selected_year": target_year,
-        "summary": {
-            "total_watched": len(filtered_w),
-            "movies_count": movies_count,
-            "series_count": series_count,
-            "anime_count": anime_count,
-            "games_total": len(filtered_g),
-            "games_completed": games_completed,
-            "vods_count": len(filtered_v),
-            "total_vod_hours": round(total_vod_s / 3600.0, 1),
-            "avg_w_rating": avg_w,
-            "avg_g_rating": avg_g,
-        },
-        "top_platforms": [{"name": p, "count": c} for p, c in p_counter.most_common(6)],
-        "top_genres": [{"name": gn, "count": c} for gn, c in gen_counter.most_common(8)],
-        "top_movies": [
-            {
-                "title": m.get("title_ru") or m.get("title"),
-                "year": m.get("year"),
-                "rating": m.get("rating"),
-                "poster": m.get("poster"),
-                "favorite": bool(m.get("favorite")),
-                "type": m.get("type"),
-            }
-            for m in top_m
-        ],
-        "top_games": [
-            {
-                "title": g.get("title"),
-                "year": g.get("year"),
-                "rating": g.get("rating"),
-                "cover": g.get("cover"),
-                "favorite": bool(g.get("favorite")),
-                "status": g.get("status"),
-            }
-            for g in top_g
-        ],
-    }
-
-
-@app.get("/api/wrapped")
-def api_wrapped(request: Request, year: str = "") -> JSONResponse:
-    profile = request_profile(request)
-    data = get_wrapped_stats(owner=profile, target_year=year)
-    return j(data)
+    return _wrapped_service.get_wrapped_stats(owner=owner, target_year=target_year)
 
 
 @app.get("/api/health")
@@ -3826,1376 +1970,61 @@ def health() -> JSONResponse:
     return j({"ok": True})
 
 
-@app.get("/api/admin")
-def admin_check(request: Request) -> JSONResponse:
-    tokens = read_tokens()
-    profile = request_profile(request)
-    cookie_name = profile_spec(profile)["cookie"]
-    return j(
-        {
-            "ok": verify_session(request.cookies.get(cookie_name), profile),
-            "profile": profile,
-            "configured": bool(PROFILE_PASSWORDS.get(profile)),
-            "spotifyConnected": bool(tokens.get("spotify_refresh_token")),
-        }
-    )
-
-
-@app.delete("/api/admin")
-def admin_logout(request: Request) -> JSONResponse:
-    require_same_origin(request)
-    profile = request_profile(request)
-    cookie_name = profile_spec(profile)["cookie"]
-    token = request.cookies.get(cookie_name)
-    was_admin = verify_session(token, profile)
-    revoke_session(token, profile)
-    if was_admin:
-        log_admin_event(request, "logout", "ok", f"Выход из админ-сессии ({profile})")
-    response = j({"ok": True})
-    response.headers["Set-Cookie"] = cookie_header(request, cookie_name, "", 0)
-    return response
-
-
-@app.post("/api/admin")
-def admin_login(request: Request, body: dict[str, Any]) -> JSONResponse:
-    require_same_origin(request)
-    # Профиль выбирается полем login (значение по умолчанию — основной профиль).
-    login_value = str(body.get("login") or "").strip().lower()
-    profile = login_value if login_value in PROFILES else DEFAULT_PROFILE
-    password = PROFILE_PASSWORDS.get(profile, "")
-    cookie_name = profile_spec(profile)["cookie"]
-    rate_limit(request, f"admin_login_{profile}", 10, 60)
-    _check_admin_failed_login_guard(request, profile)
-    if not password:
-        return j({"error": "admin_password_missing", "profile": profile}, 503)
-    if not constant_time_equal(text(body.get("password"), 512), password):
-        _record_admin_failed_login(request, profile)
-        log_admin_event(request, "login", "denied", f"Неверный пароль ({profile})")
-        return j({"error": "invalid_password", "profile": profile}, 401)
-    log_admin_event(request, "login", "ok", f"Успешный вход в админ-панель ({profile})")
-    response = j({"ok": True, "profile": profile})
-    response.headers["Set-Cookie"] = cookie_header(
-        request, cookie_name, create_session(profile), SESSION_TTL_SECONDS
-    )
-    return response
-
-
-@app.post("/api/admin/update")
-def admin_trigger_update(request: Request) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request)
-    rate_limit(request, "admin_update", 6, 60)
-    result = perform_github_update(force=True, allow_zip_fallback_on_api_error=True)
-    status = 200 if result.get("ok") else 502
-    log_admin_event(
-        request,
-        "github_update",
-        "ok" if result.get("ok") else "error",
-        f"updated={result.get('updated_files', 0)}, sha={str(result.get('sha') or '')[:8]}",
-    )
-    if result.get("ok") and result.get("server_changed"):
-        threading.Timer(1.0, _reexec_current_process).start()
-    return j(result, status)
-
-
-def _dir_usage_stats(directory: Path, pattern: str = "*") -> dict[str, int]:
-    count = 0
-    size_bytes = 0
-    if not directory.is_dir():
-        return {"count": 0, "bytes": 0}
-    with contextlib.suppress(OSError):
-        for p in directory.glob(pattern):
-            if p.is_file() and not p.name.startswith(".tmp_"):
-                count += 1
-                with contextlib.suppress(OSError):
-                    size_bytes += p.stat().st_size
-    return {"count": count, "bytes": size_bytes}
-
-
-def _file_size_safe(path: Path) -> int:
-    try:
-        total = path.stat().st_size if path.is_file() else 0
-        for suffix in ("-wal", "-shm"):
-            side = Path(str(path) + suffix)
-            if side.is_file():
-                total += side.stat().st_size
-        return total
-    except OSError:
-        return 0
-
-
-def _process_rss_bytes() -> int:
-    # Linux /proc/self/status
-    status_file = Path("/proc/self/status")
-    if status_file.is_file():
-        with contextlib.suppress(OSError, ValueError):
-            for line in status_file.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if line.startswith("VmRSS:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        return int(parts[1]) * 1024
-    # Windows GetProcessMemoryInfo
-    if sys.platform == "win32":
-        with contextlib.suppress(Exception):
-            import ctypes
-            from ctypes import wintypes
-
-            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
-                _fields_ = [
-                    ("cb", wintypes.DWORD),
-                    ("PageFaultCount", wintypes.DWORD),
-                    ("PeakWorkingSetSize", ctypes.c_size_t),
-                    ("WorkingSetSize", ctypes.c_size_t),
-                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                    ("PagefileUsage", ctypes.c_size_t),
-                    ("PeakPagefileUsage", ctypes.c_size_t),
-                ]
-
-            pmc = _PROCESS_MEMORY_COUNTERS()
-            pmc.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
-            hproc = ctypes.windll.kernel32.GetCurrentProcess()
-            if ctypes.windll.psapi.GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb):
-                return int(pmc.WorkingSetSize)
-    # POSIX resource fallback
-    with contextlib.suppress(Exception):
-        import resource
-
-        rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-        return rss if sys.platform == "darwin" else rss * 1024
-    return 0
-
-
-_RU_SHORT_MONTHS = ("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
-
-
-def _fmt_short_day_ru(ymd: str) -> str:
-    parts = ymd.split("-")
-    if len(parts) != 3:
-        return ymd
-    with contextlib.suppress(ValueError):
-        m = max(1, min(12, int(parts[1])))
-        d = int(parts[2])
-        return f"{d} {_RU_SHORT_MONTHS[m - 1]}"
-    return ymd
-
-
-@app.get("/api/admin/overview")
-def admin_overview(request: Request, days: int = 14) -> JSONResponse:
-    overview_profile = request_profile(request)
-    require_admin(request, overview_profile)
-    rate_limit(request, "admin_overview", 120, 60)
-    span_days = max(7, min(90, int(days or 14)))
-
-    with contextlib.suppress(Exception):
-        flush_analytics_buffer()
-
-    now = time.time()
-    today_ymd = time.strftime("%Y-%m-%d", time.localtime(now))
-    start_ymd = time.strftime("%Y-%m-%d", time.localtime(now - (span_days - 1) * 86400))
-    cur_hbucket = int(now // 3600)
-    start_hbucket = cur_hbucket - 23
-
-    # Живой онлайн (за последние 5 минут)
-    active_cutoff = now - 300.0
-    active_by_page: dict[str, int] = {}
-    online_now = 0
-    with _analytics_buf_lock:
-        stale_keys = [k for k, v in _active_visitors.items() if v[0] < active_cutoff]
-        for k in stale_keys:
-            _active_visitors.pop(k, None)
-        online_now = len(_active_visitors)
-        for _, pg in _active_visitors.values():
-            active_by_page[pg] = active_by_page.get(pg, 0) + 1
-
-    # Чтение агрегатов из analytics.db
-    with _analytics_db_lock, analytics_db_connect() as aconn:
-        today_row = aconn.execute("SELECT * FROM daily_traffic WHERE day = ?", (today_ymd,)).fetchone()
-        today_uniques = int(
-            aconn.execute("SELECT COUNT(*) AS c FROM daily_visitors WHERE day = ?", (today_ymd,)).fetchone()["c"]
-        )
-        period_uniques = int(
-            aconn.execute(
-                "SELECT COUNT(DISTINCT vhash) AS c FROM daily_visitors WHERE day >= ?",
-                (start_ymd,),
-            ).fetchone()["c"]
-        )
-        all_uniques = int(aconn.execute("SELECT COUNT(DISTINCT vhash) AS c FROM daily_visitors").fetchone()["c"])
-
-        period_sum = aconn.execute(
-            """
-            SELECT
-                COALESCE(SUM(views), 0) AS views,
-                COALESCE(SUM(api_hits), 0) AS api_hits,
-                COALESCE(SUM(bot_hits), 0) AS bot_hits,
-                COALESCE(SUM(vod_plays), 0) AS vod_plays,
-                COALESCE(SUM(vod_downloads), 0) AS vod_downloads,
-                COALESCE(SUM(bytes_sent), 0) AS bytes_sent,
-                COALESCE(SUM(status_2xx), 0) AS s2xx,
-                COALESCE(SUM(status_3xx), 0) AS s3xx,
-                COALESCE(SUM(status_4xx), 0) AS s4xx,
-                COALESCE(SUM(status_5xx), 0) AS s5xx,
-                COALESCE(SUM(blocked_hits), 0) AS blocked_hits,
-                COALESCE(SUM(latency_sum_ms), 0.0) AS lat_sum,
-                COALESCE(SUM(req_count), 0) AS req_cnt
-            FROM daily_traffic WHERE day >= ?
-            """,
-            (start_ymd,),
-        ).fetchone()
-
-        all_sum = aconn.execute(
-            """
-            SELECT
-                COALESCE(SUM(views), 0) AS views,
-                COALESCE(SUM(api_hits), 0) AS api_hits,
-                COALESCE(SUM(bot_hits), 0) AS bot_hits,
-                COALESCE(SUM(vod_plays), 0) AS vod_plays,
-                COALESCE(SUM(vod_downloads), 0) AS vod_downloads,
-                COALESCE(SUM(bytes_sent), 0) AS bytes_sent,
-                COALESCE(SUM(blocked_hits), 0) AS blocked_hits
-            FROM daily_traffic
-            """
-        ).fetchone()
-
-        daily_map = {
-            r["day"]: dict(r)
-            for r in aconn.execute("SELECT * FROM daily_traffic WHERE day >= ?", (start_ymd,)).fetchall()
-        }
-        daily_uniq_map = {
-            r["day"]: int(r["c"])
-            for r in aconn.execute(
-                "SELECT day, COUNT(*) AS c FROM daily_visitors WHERE day >= ? GROUP BY day",
-                (start_ymd,),
-            ).fetchall()
-        }
-
-        hourly_map = {
-            int(r["hour_bucket"]): dict(r)
-            for r in aconn.execute(
-                "SELECT * FROM hourly_traffic WHERE hour_bucket >= ?",
-                (start_hbucket,),
-            ).fetchall()
-        }
-        hourly_uniq_map = {
-            int(r["hour_bucket"]): int(r["c"])
-            for r in aconn.execute(
-                "SELECT hour_bucket, COUNT(*) AS c FROM hourly_visitors WHERE hour_bucket >= ? GROUP BY hour_bucket",
-                (start_hbucket,),
-            ).fetchall()
-        }
-
-        page_rows = aconn.execute(
-            "SELECT page, SUM(views) AS v FROM page_stats WHERE day >= ? GROUP BY page ORDER BY v DESC",
-            (start_ymd,),
-        ).fetchall()
-        ref_rows = aconn.execute(
-            "SELECT source, SUM(views) AS v FROM referrer_stats WHERE day >= ? GROUP BY source ORDER BY v DESC LIMIT 10",
-            (start_ymd,),
-        ).fetchall()
-        dev_rows = aconn.execute(
-            "SELECT kind, name, SUM(views) AS v FROM device_stats WHERE day >= ? GROUP BY kind, name ORDER BY v DESC",
-            (start_ymd,),
-        ).fetchall()
-        vod_stat_map = {
-            r["vod_id"]: dict(r)
-            for r in aconn.execute("SELECT * FROM vod_analytics").fetchall()
-        }
-        audit_rows = [
-            dict(r)
-            for r in aconn.execute("SELECT * FROM admin_audit_log ORDER BY id DESC LIMIT 60").fetchall()
-        ]
-
-    # Почасовой ряд за последние 24ч
-    hourly_24h: list[dict[str, Any]] = []
-    for hb in range(start_hbucket, cur_hbucket + 1):
-        hr = hourly_map.get(hb, {})
-        ts_h = hb * 3600
-        hourly_24h.append(
-            {
-                "ts": ts_h,
-                "label": time.strftime("%H:00", time.localtime(ts_h)),
-                "views": int(hr.get("views") or 0),
-                "uniques": int(hourly_uniq_map.get(hb, 0)),
-                "vod_plays": int(hr.get("vod_plays") or 0),
-                "api_hits": int(hr.get("api_hits") or 0),
-            }
-        )
-
-    # Посуточный ряд за выбранный период
-    daily_series: list[dict[str, Any]] = []
-    for offset in range(span_days - 1, -1, -1):
-        d_ts = now - offset * 86400
-        ymd = time.strftime("%Y-%m-%d", time.localtime(d_ts))
-        dr = daily_map.get(ymd, {})
-        daily_series.append(
-            {
-                "date": ymd,
-                "label": _fmt_short_day_ru(ymd),
-                "views": int(dr.get("views") or 0),
-                "uniques": int(daily_uniq_map.get(ymd, 0)),
-                "vod_plays": int(dr.get("vod_plays") or 0),
-                "bytes_sent": int(dr.get("bytes_sent") or 0),
-            }
-        )
-
-    page_labels = {v[0]: v[1] for v in _TRACKED_PAGES.values()}
-    total_pg_views = sum(int(r["v"] or 0) for r in page_rows) or 1
-    pages_breakdown = [
-        {
-            "path": r["page"],
-            "label": page_labels.get(r["page"], r["page"]),
-            "views": int(r["v"] or 0),
-            "pct": round(int(r["v"] or 0) * 100.0 / total_pg_views, 1),
-        }
-        for r in page_rows
-    ]
-
-    total_refs = sum(int(r["v"] or 0) for r in ref_rows) or 1
-    referrers_breakdown = [
-        {
-            "source": r["source"],
-            "views": int(r["v"] or 0),
-            "pct": round(int(r["v"] or 0) * 100.0 / total_refs, 1),
-        }
-        for r in ref_rows
-    ]
-
-    grouped_devs: dict[str, list[dict[str, Any]]] = {"device": [], "browser": [], "os": [], "country": []}
-    kind_totals: dict[str, int] = {"device": 0, "browser": 0, "os": 0, "country": 0}
-    for r in dev_rows:
-        k = r["kind"]
-        if k in kind_totals:
-            kind_totals[k] += int(r["v"] or 0)
-    for r in dev_rows:
-        k = r["kind"]
-        if k not in grouped_devs or len(grouped_devs[k]) >= 8:
-            continue
-        v = int(r["v"] or 0)
-        raw_name = str(r["name"] or "")
-        label = (
-            ("Локальная сеть" if raw_name == "LOCAL" else ("Прямое подключение" if raw_name == "DIRECT" else _COUNTRY_LABELS.get(raw_name, raw_name)))
-            if k == "country"
-            else raw_name
-        )
-        grouped_devs[k].append(
-            {
-                "code": raw_name,
-                "label": label,
-                "views": v,
-                "pct": round(v * 100.0 / max(1, kind_totals[k]), 1),
-            }
-        )
-
-    # Статистика коллекций
-    with _db_lock, db_connect() as conn:
-        meta_rows = {
-            r["name"]: {"revision": int(r["revision"] or 0), "updated_at": int(r["updated_at"] or 0)}
-            for r in conn.execute(
-                "SELECT name, revision, updated_at FROM collection_meta WHERE owner = ?", (overview_profile,)
-            ).fetchall()
-        }
-
-    wl_state = read_list("watchlist", owner=overview_profile)
-    gl_state = read_list("gamelist", owner=overview_profile)
-    st_state = read_list("setup", owner=overview_profile)
-    ws_state = read_list("wishlist", owner=overview_profile)
-
-    wl_items = wl_state["items"]
-    gl_items = gl_state["items"]
-    st_items = st_state["items"]
-    ws_items = ws_state["items"]
-
-    rated_games = [float(g.get("rating") or 0) for g in gl_items if float(g.get("rating") or 0) > 0]
-    avg_game_rating = round(sum(rated_games) / len(rated_games), 2) if rated_games else 0.0
-    rated_titles = [float(i.get("rating") or 0) for i in wl_items if float(i.get("rating") or 0) > 0]
-    avg_title_rating = round(sum(rated_titles) / len(rated_titles), 2) if rated_titles else 0.0
-    wl_tags: dict[str, int] = {}
-    for item in wl_items:
-        for tag in item.get("tags") or []:
-            wl_tags[tag] = wl_tags.get(tag, 0) + 1
-    gl_tags: dict[str, int] = {}
-    for item in gl_items:
-        for tag in item.get("tags") or []:
-            gl_tags[tag] = gl_tags.get(tag, 0) + 1
-    ws_tags: dict[str, int] = {}
-    for item in ws_items:
-        for tag in item.get("tags") or []:
-            ws_tags[tag] = ws_tags.get(tag, 0) + 1
-
-    def _top_tags(counter: dict[str, int], limit: int = 6) -> list[dict[str, Any]]:
-        return [
-            {"tag": tag, "count": count}
-            for tag, count in sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
-        ]
-    wish_budget: dict[str, float] = {"RUB": 0.0, "USD": 0.0, "EUR": 0.0}
-    for w in ws_items:
-        if w.get("status") != "bought":
-            cur = w.get("currency") if w.get("currency") in wish_budget else "RUB"
-            price_val = float(w.get("price") or 0)
-            if price_val > 0:
-                wish_budget[cur] += price_val
-
-    collections_summary = {
-        "total_items": len(wl_items) + len(gl_items) + len(st_items) + len(ws_items),
-        "watchlist": {
-            "total": len(wl_items),
-            "revision": wl_state["revision"],
-            "updated_at": meta_rows.get("watchlist", {}).get("updated_at", 0),
-            "by_type": {
-                "anime": sum(1 for i in wl_items if i.get("type") == "anime"),
-                "movie": sum(1 for i in wl_items if i.get("type") == "movie"),
-                "series": sum(1 for i in wl_items if i.get("type") == "series"),
-            },
-            "by_status": {
-                "watched": sum(1 for i in wl_items if i.get("status") == "watched"),
-                "planned": sum(1 for i in wl_items if i.get("status") == "planned"),
-                "dropped": sum(1 for i in wl_items if i.get("status") == "dropped"),
-            },
-            "avg_rating": avg_title_rating,
-            "rated_count": len(rated_titles),
-            "reviews_count": sum(1 for i in wl_items if str(i.get("review") or "").strip()),
-            "favorites": sum(1 for i in wl_items if i.get("favorite")),
-            "top_tags": _top_tags(wl_tags),
-        },
-        "gamelist": {
-            "total": len(gl_items),
-            "revision": gl_state["revision"],
-            "updated_at": meta_rows.get("gamelist", {}).get("updated_at", 0),
-            "avg_rating": avg_game_rating,
-            "reviews_count": sum(1 for i in gl_items if str(i.get("review") or "").strip()),
-            "rated_count": len(rated_games),
-            "favorites": sum(1 for i in gl_items if i.get("favorite")),
-            "top_tags": _top_tags(gl_tags),
-            "by_status": {
-                "completed": sum(1 for i in gl_items if i.get("status") == "completed"),
-                "playing": sum(1 for i in gl_items if i.get("status") == "playing"),
-                "paused": sum(1 for i in gl_items if i.get("status") == "paused"),
-                "wishlist": sum(1 for i in gl_items if i.get("status") == "wishlist"),
-                "dropped": sum(1 for i in gl_items if i.get("status") == "dropped"),
-            },
-        },
-        "setup": {
-            "total": len(st_items),
-            "revision": st_state["revision"],
-            "updated_at": meta_rows.get("setup", {}).get("updated_at", 0),
-            "pc_count": sum(1 for i in st_items if i.get("group") == "pc"),
-            "gear_count": sum(1 for i in st_items if i.get("group") == "gear"),
-        },
-        "wishlist": {
-            "total": len(ws_items),
-            "revision": ws_state["revision"],
-            "updated_at": meta_rows.get("wishlist", {}).get("updated_at", 0),
-            "by_status": {
-                "want": sum(1 for i in ws_items if i.get("status") == "want"),
-                "saving": sum(1 for i in ws_items if i.get("status") == "saving"),
-                "bought": sum(1 for i in ws_items if i.get("status") == "bought"),
-            },
-            "budget": {k: round(v, 2) for k, v in wish_budget.items()},
-            "favorites": sum(1 for i in ws_items if i.get("favorite")),
-            "tagged": sum(1 for i in ws_items if i.get("tags")),
-            "top_tags": _top_tags(ws_tags),
-        },
-    }
-
-    # Статистика VOD-архива
-    all_vods = list_vods(force_sync=False, include_hidden=True)
-    enriched_vods: list[dict[str, Any]] = []
-    tot_vod_plays = 0
-    tot_vod_dls = 0
-    tot_vod_bytes = 0
-    for v in all_vods:
-        vid = str(v.get("id") or "")
-        vst = vod_stat_map.get(vid, {})
-        plays = int(vst.get("plays") or 0)
-        dls = int(vst.get("downloads") or 0)
-        chats = int(vst.get("chat_loads") or 0)
-        b_streamed = int(vst.get("bytes_streamed") or 0)
-        tot_vod_plays += plays
-        tot_vod_dls += dls
-        tot_vod_bytes += b_streamed
-        stem = _vod_cache_stem(vid)
-        has_cached_thumb = (THUMB_CACHE_DIR / f"thumb_{stem}.jpg").is_file()
-        enriched_vods.append(
-            {
-                "id": vid,
-                "source": v.get("source"),
-                "title": v.get("title"),
-                "orig_title": v.get("orig_title") or v.get("title"),
-                "custom_title": v.get("custom_title") or "",
-                "note": v.get("note") or "",
-                "orig_note": v.get("orig_note") or "",
-                "custom_note": v.get("custom_note") or "",
-                "hidden": bool(v.get("hidden")),
-                "game": v.get("game") or "",
-                "size_label": v.get("size_label") or "",
-                "duration_s": int(v.get("duration_s") or 0),
-                "has_chat": bool(v.get("has_chat")),
-                "has_cached_thumb": has_cached_thumb,
-                "thumb_url": v.get("thumb_url"),
-                "view_url": v.get("view_url") or "",
-                "plays": plays,
-                "downloads": dls,
-                "chat_loads": chats,
-                "bytes_streamed": b_streamed,
-                "last_played_at": int(vst.get("last_played_at") or 0),
-            }
-        )
-
-    # Кэши и файловая система
-    thumb_stats = _dir_usage_stats(THUMB_CACHE_DIR, "thumb_*.jpg")
-    chat_stats = _dir_usage_stats(CHAT_CACHE_DIR, "chat_*.jsonl")
-    img_stats = _dir_usage_stats(IMG_CACHE_DIR, "img_*.*")
-    with _api_cache_lock:
-        api_cache_count = sum(1 for exp, _, _ in _api_cache.values() if exp > now)
-    with _rate_lock:
-        rate_buckets_count = len(_rate_buckets)
-
-    disk_total, disk_used, disk_free = 0, 0, 0
-    with contextlib.suppress(OSError):
-        du = shutil.disk_usage(DATA_DIR)
-        disk_total, disk_used, disk_free = int(du.total), int(du.used), int(du.free)
-
-    load_1m = None
-    if hasattr(os, "getloadavg"):
-        with contextlib.suppress(OSError):
-            load_1m = round(os.getloadavg()[0], 2)
-
-    cur_sha = ""
-    with contextlib.suppress(OSError):
-        if UPDATE_SHA_PATH.is_file():
-            cur_sha = UPDATE_SHA_PATH.read_text(encoding="utf-8").strip()[:12]
-
-    tokens = read_tokens()
-    rec_enabled = os.environ.get("RECORDER") == "1"
-    rec_alive = bool(_ACTIVE_REC_PROC is not None and _ACTIVE_REC_PROC.poll() is None)
-    rec_hb = kv_get("recorder_heartbeat")
-    rec_hb_age = (now - float(rec_hb.get("ts") or 0)) if isinstance(rec_hb, dict) else None
-    rec_hb_fresh = isinstance(rec_hb_age, (int, float)) and rec_hb_age < 900.0
-    if rec_alive:
-        rec_status = "ok"
-        rec_detail = f"Активен (@{os.environ.get('RECORDER_CHANNEL', 'danonsha')})"
-    elif rec_hb_fresh and isinstance(rec_hb, dict):
-        rec_status = "ok"
-        free_s = f"{float(rec_hb.get('free_gb') or 0):.1f} ГБ" if rec_hb.get("free_gb") else "—"
-        rec_detail = (
-            f"Домашний ПК · {rec_hb.get('state') or 'онлайн'} "
-            f"({int(rec_hb_age // 60)}м назад) · диск {free_s}"
-        )
-    elif isinstance(rec_hb, dict) and rec_hb.get("ts"):
-        rec_status = "warn"
-        rec_detail = f"Домашний ПК офлайн > {max(15, int((rec_hb_age or 0) // 60))} мин"
-    elif rec_enabled:
-        rec_status = "warn"
-        rec_detail = "Включён в .env, но процесс остановлен"
-    else:
-        rec_status = "muted"
-        rec_detail = "Домашний ПК (настройте RECORDER_VPS_URL + RECORDER_TOKEN для статуса)"
-
-    with _db_lock, db_connect() as sconn:
-        sug_rows = [
-            dict(sr)
-            for sr in sconn.execute(
-                "SELECT * FROM suggestions WHERE status = 'pending' ORDER BY id DESC LIMIT 60"
-            ).fetchall()
-        ]
-
-    req_cnt_period = int(period_sum["req_cnt"] or 0)
-    avg_lat_ms = round(float(period_sum["lat_sum"] or 0.0) / req_cnt_period, 1) if req_cnt_period > 0 else 0.0
-    today_req_cnt = int(today_row["req_count"] or 0) if today_row else 0
-    today_lat_ms = (
-        round(float(today_row["latency_sum_ms"] or 0.0) / today_req_cnt, 1)
-        if (today_row and today_req_cnt > 0)
-        else 0.0
-    )
-
-    return j(
-        {
-            "ok": True,
-            "span_days": span_days,
-            "realtime": {
-                "online_now": online_now,
-                "active_pages": active_by_page,
-                "server_time": int(now),
-                "uptime_s": max(0, int(now - _SERVER_STARTED_AT)),
-            },
-            "kpis": {
-                "today": {
-                    "views": int(today_row["views"] or 0) if today_row else 0,
-                    "uniques": today_uniques,
-                    "vod_plays": int(today_row["vod_plays"] or 0) if today_row else 0,
-                    "vod_downloads": int(today_row["vod_downloads"] or 0) if today_row else 0,
-                    "api_hits": int(today_row["api_hits"] or 0) if today_row else 0,
-                    "bot_hits": int(today_row["bot_hits"] or 0) if today_row else 0,
-                    "blocked_hits": int(today_row["blocked_hits"] or 0) if today_row else 0,
-                    "bytes_sent": int(today_row["bytes_sent"] or 0) if today_row else 0,
-                    "avg_latency_ms": today_lat_ms,
-                },
-                "period": {
-                    "views": int(period_sum["views"] or 0),
-                    "uniques": period_uniques,
-                    "vod_plays": int(period_sum["vod_plays"] or 0),
-                    "vod_downloads": int(period_sum["vod_downloads"] or 0),
-                    "api_hits": int(period_sum["api_hits"] or 0),
-                    "bot_hits": int(period_sum["bot_hits"] or 0),
-                    "blocked_hits": int(period_sum["blocked_hits"] or 0),
-                    "bytes_sent": int(period_sum["bytes_sent"] or 0),
-                    "avg_latency_ms": avg_lat_ms,
-                    "status_2xx": int(period_sum["s2xx"] or 0),
-                    "status_3xx": int(period_sum["s3xx"] or 0),
-                    "status_4xx": int(period_sum["s4xx"] or 0),
-                    "status_5xx": int(period_sum["s5xx"] or 0),
-                },
-                "all_time": {
-                    "views": int(all_sum["views"] or 0),
-                    "uniques": all_uniques,
-                    "vod_plays": int(all_sum["vod_plays"] or 0),
-                    "vod_downloads": int(all_sum["vod_downloads"] or 0),
-                    "api_hits": int(all_sum["api_hits"] or 0),
-                    "bot_hits": int(all_sum["bot_hits"] or 0),
-                    "blocked_hits": int(all_sum["blocked_hits"] or 0),
-                    "bytes_sent": int(all_sum["bytes_sent"] or 0),
-                },
-            },
-            "charts": {
-                "hourly_24h": hourly_24h,
-                "daily": daily_series,
-            },
-            "breakdowns": {
-                "pages": pages_breakdown,
-                "referrers": referrers_breakdown,
-                "devices": grouped_devs["device"],
-                "browsers": grouped_devs["browser"],
-                "os": grouped_devs["os"],
-                "countries": grouped_devs["country"],
-            },
-            "collections": collections_summary,
-            "vods": {
-                "total": len(enriched_vods),
-                "visible_count": sum(1 for v in enriched_vods if not v["hidden"]),
-                "hidden_count": sum(1 for v in enriched_vods if v["hidden"]),
-                "gdrive_count": sum(1 for v in enriched_vods if v["source"] == "gdrive"),
-                "local_count": sum(1 for v in enriched_vods if v["source"] == "local"),
-                "total_plays": tot_vod_plays,
-                "total_downloads": tot_vod_dls,
-                "total_bytes_streamed": tot_vod_bytes,
-                "last_sync_ts": int(_drive_sync_ts or 0),
-                "folder_id": GDRIVE_FOLDER_ID,
-                "folder_url": f"https://drive.google.com/drive/folders/{GDRIVE_FOLDER_ID}" if GDRIVE_FOLDER_ID else "",
-                "items": enriched_vods,
-            },
-            "caches": {
-                "vod_thumbs": thumb_stats,
-                "vod_chats": chat_stats,
-                "img_proxy": img_stats,
-                "api_mem_entries": api_cache_count,
-                "rate_buckets": rate_buckets_count,
-            },
-            "geo": geo_status(),
-            "system": {
-                "python": platform.python_version(),
-                "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
-                "pid": os.getpid(),
-                "cpu_count": os.cpu_count() or 1,
-                "load_1m": load_1m,
-                "rss_bytes": _process_rss_bytes(),
-                "disk_total_bytes": disk_total,
-                "disk_used_bytes": disk_used,
-                "disk_free_bytes": disk_free,
-                "disk_used_pct": round(disk_used * 100.0 / disk_total, 1) if disk_total > 0 else 0.0,
-                "db_sizes": {
-                    "krafen_db": _file_size_safe(DB_PATH),
-                    "auth_db": _file_size_safe(AUTH_DB_PATH),
-                    "analytics_db": _file_size_safe(ANALYTICS_DB_PATH),
-                    "server_log": _file_size_safe(HEADLESS_LOG_PATH),
-                },
-                "is_pterodactyl": _is_pterodactyl_env(),
-                "auto_update_enabled": is_auto_update_enabled(),
-                "auto_update_repo": f"{AUTO_UPDATE_REPO}@{AUTO_UPDATE_BRANCH}",
-                "current_sha": cur_sha,
-            },
-            "integrations": [
-                {
-                    "id": "admin_auth",
-                    "name": "Админ-защита и сессии",
-                    "status": "ok" if ADMIN_PASSWORD else "error",
-                    "detail": "Пароль задан, HMAC + CSRF активны" if ADMIN_PASSWORD else "Пароль не задан или равен change-me",
-                },
-                {
-                    "id": "public_origin",
-                    "name": "PUBLIC_ORIGIN",
-                    "status": "ok" if PUBLIC_ORIGIN else "warn",
-                    "detail": PUBLIC_ORIGIN or "Автоопределение по заголовку Host",
-                },
-                {
-                    "id": "spotify",
-                    "name": "Spotify Web API",
-                    "status": (
-                        "ok"
-                        if (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET and tokens.get("spotify_refresh_token"))
-                        else ("warn" if (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET) else "muted")
-                    ),
-                    "detail": (
-                        "Аккаунт привязан (живой трек активен)"
-                        if tokens.get("spotify_refresh_token")
-                        else ("Ключи есть, требуется привязка OAuth" if SPOTIFY_CLIENT_ID else "Не настроено (работает Last.fm)")
-                    ),
-                    "connected": bool(tokens.get("spotify_refresh_token")),
-                },
-                {
-                    "id": "lastfm",
-                    "name": "Last.fm Scrobbler",
-                    "status": "ok" if LASTFM_API_KEY else "muted",
-                    "detail": f"Профиль @{LASTFM_USER}" if LASTFM_API_KEY else "Ключ LASTFM_API_KEY не указан",
-                },
-                {
-                    "id": "twitch",
-                    "name": "Twitch Helix & IGDB",
-                    "status": "ok" if (TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET) else "warn",
-                    "detail": f"Канал @{TWITCH_CHANNEL}" if TWITCH_CLIENT_ID else "Ключи TWITCH_CLIENT_ID/SECRET не заданы",
-                },
-                {
-                    "id": "tmdb",
-                    "name": "TMDB + Shikimori",
-                    "status": "ok" if (TMDB_ACCESS_TOKEN or TMDB_API_KEY) else "warn",
-                    "detail": "Поиск фильмов, сериалов и аниме готов" if (TMDB_ACCESS_TOKEN or TMDB_API_KEY) else "Shikimori работает, TMDB без ключа",
-                },
-                {
-                    "id": "discord",
-                    "name": "Discord Виджет",
-                    "status": "ok" if DISCORD_INVITE_CODE else "muted",
-                    "detail": f"Инвайт discord.gg/{DISCORD_INVITE_CODE}" if DISCORD_INVITE_CODE else "Не задан код приглашения",
-                },
-                {
-                    "id": "gdrive",
-                    "name": "Google Drive VOD-архив",
-                    "status": "ok" if GDRIVE_FOLDER_ID else "muted",
-                    "detail": (
-                        f"Папка подключена ({'API v3' if GDRIVE_API_KEY else 'публичный режим'})"
-                        if GDRIVE_FOLDER_ID
-                        else "Папка не задана"
-                    ),
-                },
-                {
-                    "id": "github_update",
-                    "name": "Автообновление GitHub",
-                    "status": "ok" if is_auto_update_enabled() else "muted",
-                    "detail": (
-                        f"Включено ({'токен задан' if _resolve_github_token() else 'публичный доступ'})"
-                        if is_auto_update_enabled()
-                        else "Отключено (локальная git-рабочая копия)"
-                    ),
-                },
-                {
-                    "id": "recorder",
-                    "name": "Рекордер стримов",
-                    "status": rec_status,
-                    "detail": rec_detail,
-                },
-                {
-                    "id": "tg_alerts",
-                    "name": "Telegram-алерты VPS",
-                    "status": "ok" if (TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_CHAT_ID) else "muted",
-                    "detail": (
-                        f"Активны (порог диска < {ALERT_MIN_FREE_GB:.1f} ГБ, 5xx и Drive)"
-                        if (TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_CHAT_ID)
-                        else "Задайте TELEGRAM_BOT_TOKEN и TELEGRAM_ADMIN_CHAT_ID (или TELEGRAM_CHAT_ID)"
-                    ),
-                    "configured": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_CHAT_ID),
-                },
-            ],
-            "backup": {
-                "last_tg_backup_ts": int(float(kv_get("last_tg_backup_ts") or 0)),
-                "last_tg_backup_msk_day": str(kv_get("last_tg_backup_msk_day") or ""),
-                "daily_enabled": bool(TG_BACKUP_DAILY),
-                "telegram_configured": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_CHAT_ID),
-            },
-            "suggestions": sug_rows,
-            "audit_log": audit_rows,
-        }
-    )
-
-
-@app.post("/api/admin/vods/sync")
-def admin_sync_vods(request: Request) -> JSONResponse:
-    global _drive_sync_ts
-    require_same_origin(request)
-    require_admin(request)
-    rate_limit(request, "admin_vod_sync", 12, 60)
-    if not GDRIVE_FOLDER_ID:
-        return j({"error": "gdrive_not_configured"}, 400)
-    with _drive_sync_lock:
-        _drive_sync_ts = time.time()
-    _sync_drive_vods_worker(GDRIVE_FOLDER_ID, force=True)
-    vods = list_vods(force_sync=False, include_hidden=True)
-    log_admin_event(request, "vod_sync", "ok", f"Синхронизировано записей: {len(vods)}")
-    return j({"ok": True, "count": len(vods)})
-
-
-@app.post("/api/admin/vods/override")
-def admin_vod_override(request: Request, body: dict[str, Any]) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request)
-    rate_limit(request, "admin_vod_override", 60, 60)
-    vod_id = text(body.get("vod_id"), 160)
-    if not safe_name(vod_id):
-        return j({"error": "invalid_vod_id"}, 400)
-
-    overrides = read_vod_overrides()
-    if body.get("reset"):
-        overrides.pop(vod_id, None)
-        write_vod_overrides(overrides)
-        log_admin_event(request, "vod_override", "ok", f"Сброшены правки VOD {vod_id}")
-        return j({"ok": True, "vod_id": vod_id, "override": None})
-
-    custom_title = text(body.get("custom_title"), 260)
-    custom_note = text(body.get("custom_note"), 180)
-    hidden = bool(body.get("hidden"))
-    if not custom_title and not custom_note and not hidden:
-        overrides.pop(vod_id, None)
-    else:
-        overrides[vod_id] = {
-            "custom_title": custom_title,
-            "custom_note": custom_note,
-            "hidden": hidden,
-            "updated_at": int(time.time()),
-        }
-    write_vod_overrides(overrides)
-    log_admin_event(
-        request,
-        "vod_override",
-        "ok",
-        f"VOD {vod_id}: hidden={hidden}, note={bool(custom_note)}, title={bool(custom_title)}",
-    )
-    return j({"ok": True, "vod_id": vod_id, "override": overrides.get(vod_id)})
-
-
-@app.post("/api/admin/vods/reset-thumb")
-def admin_vod_reset_thumb(request: Request, body: dict[str, Any]) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request)
-    rate_limit(request, "admin_reset_thumb", 30, 60)
-    target = text(body.get("vod_id"), 160)
-    removed = 0
-    if target == "all":
-        if THUMB_CACHE_DIR.is_dir():
-            for p in THUMB_CACHE_DIR.glob("thumb_*.jpg"):
-                with contextlib.suppress(OSError):
-                    p.unlink()
-                    removed += 1
-        log_admin_event(request, "reset_thumb", "ok", f"Сброшены все превью ({removed} шт.)")
-        return j({"ok": True, "removed": removed})
-
-    if not safe_name(target):
-        return j({"error": "invalid_vod_id"}, 400)
-    stem = _vod_cache_stem(target)
-    tpath = THUMB_CACHE_DIR / f"thumb_{stem}.jpg"
-    if tpath.is_file():
-        with contextlib.suppress(OSError):
-            tpath.unlink()
-            removed = 1
-    log_admin_event(request, "reset_thumb", "ok", f"Сброшено превью {target}")
-    return j({"ok": True, "removed": removed})
-
-
-@app.post("/api/admin/cache/clear")
-def admin_clear_cache(request: Request, body: dict[str, Any]) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request)
-    rate_limit(request, "admin_cache_clear", 20, 60)
-    target = text(body.get("target"), 40) or "api"
-    freed_bytes = 0
-    removed_files = 0
-
-    def _purge_dir(directory: Path, pattern: str) -> None:
-        nonlocal freed_bytes, removed_files
-        if not directory.is_dir():
-            return
-        for p in directory.glob(pattern):
-            if p.is_file():
-                with contextlib.suppress(OSError):
-                    freed_bytes += p.stat().st_size
-                    p.unlink()
-                    removed_files += 1
-
-    if target in ("api", "all_caches"):
-        with _api_cache_lock:
-            removed_files += len(_api_cache)
-            _api_cache.clear()
-        _list_cache.clear()
-    if target in ("img", "all_caches"):
-        _purge_dir(IMG_CACHE_DIR, "img_*.*")
-    if target in ("thumbs", "all_caches"):
-        _purge_dir(THUMB_CACHE_DIR, "thumb_*.jpg")
-    if target in ("chats", "all_caches"):
-        _purge_dir(CHAT_CACHE_DIR, "chat_*.jsonl")
-    if target == "analytics":
-        with _analytics_buf_lock:
-            _buf_daily.clear()
-            _buf_hourly.clear()
-            _buf_visitors.clear()
-            _buf_hourly_visitors.clear()
-            _buf_pages.clear()
-            _buf_referrers.clear()
-            _buf_devices.clear()
-            _buf_vods.clear()
-            _active_visitors.clear()
-            _recent_vod_events.clear()
-        with _analytics_db_lock, analytics_db_connect() as aconn:
-            for tbl in (
-                "daily_traffic",
-                "hourly_traffic",
-                "daily_visitors",
-                "hourly_visitors",
-                "page_stats",
-                "referrer_stats",
-                "device_stats",
-                "vod_analytics",
-            ):
-                aconn.execute(f"DELETE FROM {tbl}")
-
-    log_admin_event(request, "cache_clear", "ok", f"target={target}, removed={removed_files}, bytes={freed_bytes}")
-    return j({"ok": True, "target": target, "removed": removed_files, "freed_bytes": freed_bytes})
-
-
-_alert_lock = threading.Lock()
-_alert_cooldowns: dict[str, float] = {}
-_http_5xx_timestamps: deque[float] = deque(maxlen=64)
-_drive_sync_failures = 0
-_health_alert_poller_started = False
+_dir_usage_stats = _admin_svc_mod.dir_usage_stats
+_file_size_safe = _admin_svc_mod.file_size_safe
+_process_rss_bytes = _admin_svc_mod.process_rss_bytes
 
 
 def _send_telegram_admin_message(text_msg: str) -> tuple[bool, str]:
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_ADMIN_CHAT_ID:
-        return False, "telegram_not_configured"
-    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    try:
-        res = requests.post(
-            api_url,
-            json={
-                "chat_id": TELEGRAM_ADMIN_CHAT_ID,
-                "text": str(text_msg)[:3800],
-                "disable_web_page_preview": True,
-            },
-            timeout=6,
-        )
-        if res.ok:
-            return True, "ok"
-        return False, f"http_{res.status_code}"
-    except Exception:
-        return False, "request_failed"
+    return _notifications.send_message(text_msg)
 
 
 def _maybe_send_admin_tg_alert(kind: str, text_msg: str, cooldown_s: float = 3600.0) -> bool:
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_ADMIN_CHAT_ID:
-        return False
-    now = time.time()
-    with _alert_lock:
-        last_ts = _alert_cooldowns.get(kind, 0.0)
-        if now - last_ts < cooldown_s:
-            return False
-        _alert_cooldowns[kind] = now
-    threading.Thread(
-        target=_send_telegram_admin_message,
-        args=(text_msg,),
-        name=f"tg-alert-{kind}",
-        daemon=True,
-    ).start()
-    return True
+    return _notifications.maybe_send_alert(kind, text_msg, cooldown_s=cooldown_s)
 
 
 def _record_5xx_for_alerts(status_code: int, path: str) -> None:
-    now = time.time()
-    cutoff = now - 300.0
-    burst_count = 0
-    with _alert_lock:
-        _http_5xx_timestamps.append(now)
-        while _http_5xx_timestamps and _http_5xx_timestamps[0] < cutoff:
-            _http_5xx_timestamps.popleft()
-        burst_count = len(_http_5xx_timestamps)
-    if burst_count >= 5:
-        _maybe_send_admin_tg_alert(
-            "http_5xx",
-            f"[krafen.me] Зафиксирован всплеск 5xx на VPS: {burst_count} ошибок за 5 мин (последняя: {status_code} {path[:120]})",
-            cooldown_s=1800.0,
-        )
+    _notifications.record_5xx(status_code, path)
 
 
 def _check_vps_disk_alert() -> None:
-    try:
-        du = shutil.disk_usage(DATA_DIR)
-        free_gb = du.free / (1024.0 ** 3)
-        if free_gb < ALERT_MIN_FREE_GB:
-            _maybe_send_admin_tg_alert(
-                "low_disk",
-                f"[krafen.me] Мало места на диске VPS: свободно {free_gb:.2f} ГБ (порог {ALERT_MIN_FREE_GB:.1f} ГБ)",
-                cooldown_s=21600.0,
-            )
-    except OSError:
-        pass
-
-    # Проверка протухшего heartbeat домашнего recorder.py
-    hb = kv_get("recorder_heartbeat")
-    if isinstance(hb, dict) and hb.get("ts"):
-        age_s = time.time() - float(hb.get("ts") or 0)
-        if age_s > 1800.0:
-            _maybe_send_admin_tg_alert(
-                "home_recorder_stale",
-                f"[krafen.me] Домашний рекордер (@{hb.get('channel') or RECORDER_CHANNEL}) не отвечает более {int(age_s // 60)} мин.",
-                cooldown_s=21600.0,
-            )
+    _notifications.check_vps_health(
+        data_dir=DATA_DIR,
+        alert_min_free_gb=ALERT_MIN_FREE_GB,
+        recorder_channel=RECORDER_CHANNEL,
+        recorder_heartbeat=kv_get("recorder_heartbeat"),
+    )
 
 
-def _next_msk_midnight(now_msk: datetime | None = None) -> datetime:
-    cur = now_msk or datetime.now(MSK_TZ)
-    return (cur + timedelta(days=1)).replace(hour=0, minute=0, second=5, microsecond=0)
-
-
-_daily_tg_backup_started = False
+_next_msk_midnight = _backup_svc_mod.next_msk_midnight
 
 
 def _start_daily_tg_backup_scheduler() -> None:
-    global _daily_tg_backup_started
-    if _daily_tg_backup_started:
-        return
-    _daily_tg_backup_started = True
-
-    def _worker() -> None:
-        while True:
-            now_msk = datetime.now(MSK_TZ)
-            target_msk = _next_msk_midnight(now_msk)
-            while True:
-                rem = (target_msk - datetime.now(MSK_TZ)).total_seconds()
-                if rem <= 0:
-                    break
-                time.sleep(min(30.0, rem))
-            if TG_BACKUP_DAILY and TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_CHAT_ID:
-                today_key = target_msk.strftime("%Y-%m-%d")
-                if kv_get("last_tg_backup_msk_day") != today_key:
-                    ok, detail = _send_telegram_backup_zip()
-                    if ok:
-                        kv_set("last_tg_backup_msk_day", today_key)
-                    log_admin_event(None, "tg_backup", "ok" if ok else "error", f"Плановый (00:00 МСК): {detail}")
-
-    threading.Thread(target=_worker, name="daily-msk-tg-backup", daemon=True).start()
+    _backup_service.start_daily_tg_backup_scheduler()
 
 
 def _build_full_server_backup_zip() -> bytes:
-    """Формирует полный ZIP-бэкап всего сервера (БД SQLite, .env, код сайта, ассеты, кэши VOD/чатов)."""
-    import tempfile
-
-    buf = io.BytesIO()
-    max_zip_raw = 42 * 1024 * 1024  # запас под лимит Telegram sendDocument 50 МБ
-    added_raw = 0
-    skip_dirs = {".git", ".venv", "venv", "__pycache__", "node_modules", ".pytest_cache", ".ruff_cache", "vods", "brain", "scratch"}
-    skip_names = {"ipinfo_lite.mmdb", "server.pid", "recorder.pid", "server.log", "recorder.log"}
-    priority_prefixes = ("data/vod_chats/", "data/vod_thumbs/", "images/", "danonsha/", "recorder/", "tests/")
-
-    def _add_path(zf: zipfile.ZipFile, src: Path, arc: str, limit: int = 80 * 1024 * 1024) -> None:
-        nonlocal added_raw
-        if not src.is_file():
-            return
-        with contextlib.suppress(OSError):
-            sz = src.stat().st_size
-            if sz > 15 * 1024 * 1024 or added_raw + sz > limit:
-                return
-            zf.write(src, arcname=arc)
-            added_raw += sz
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_root = Path(tmpdir)
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-            seen_arcs: set[str] = set()
-            # 1. Консистентные снимки всех 3 SQLite БД + seed.sql
-            for src_db in (DB_PATH, AUTH_DB_PATH, ANALYTICS_DB_PATH):
-                if not src_db.is_file():
-                    continue
-                dst_db = tmp_root / src_db.name
-                try:
-                    with (
-                        contextlib.closing(sqlite3.connect(src_db, timeout=15)) as sconn,
-                        contextlib.closing(sqlite3.connect(dst_db)) as dconn,
-                    ):
-                        sconn.backup(dconn)
-                    arc = f"data/{src_db.name}"
-                    _add_path(zf, dst_db, arc, max_zip_raw)
-                    seen_arcs.add(arc)
-                except Exception:
-                    continue
-
-            # 2. Конфиги (.env, rclone.conf, _redirects) + весь код и статика из корня и рабочих подпапок
-            for fpath in sorted(ROOT.rglob("*")):
-                if not fpath.is_file():
-                    continue
-                try:
-                    rel = fpath.relative_to(ROOT).as_posix()
-                except ValueError:
-                    continue
-                parts = rel.split("/")
-                if any(p in skip_dirs for p in parts):
-                    continue
-                if parts[-1] in skip_names or parts[-1].endswith((".pyc", ".pyo", ".exe")):
-                    continue
-                if rel.startswith("data/") and (
-                    rel.startswith(("data/krafen.db", "data/auth.db", "data/analytics.db", "data/img_cache/"))
-                    or ".db-" in parts[-1]
-                ):
-                    continue
-                if "/" not in rel or rel.startswith(priority_prefixes) or rel == "data/seed.sql":
-                    if rel not in seen_arcs:
-                        _add_path(zf, fpath, rel, max_zip_raw)
-                        seen_arcs.add(rel)
-
-            # 3. В оставшийся бюджет докладываем кэш прокси-обложек data/img_cache
-            if IMG_CACHE_DIR.is_dir():
-                for img_f in sorted(IMG_CACHE_DIR.iterdir()):
-                    arc = f"data/img_cache/{img_f.name}"
-                    if arc not in seen_arcs:
-                        _add_path(zf, img_f, arc, max_zip_raw)
-                        seen_arcs.add(arc)
-    return buf.getvalue()
+    return _backup_service.build_full_server_backup_zip()
 
 
 _build_sqlite_backup_zip = _build_full_server_backup_zip
 
 
 def _send_telegram_backup_zip() -> tuple[bool, str]:
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_ADMIN_CHAT_ID:
-        return False, "telegram_not_configured"
-    zip_bytes = _build_full_server_backup_zip()
-    if not zip_bytes:
-        return False, "empty_backup"
-    now_msk = datetime.now(MSK_TZ)
-    stamp = now_msk.strftime("%Y-%m-%d_%H-%M")
-    filename = f"krafen-server-backup-{stamp}-msk.zip"
-    size_kb = max(1, len(zip_bytes) // 1024)
-    try:
-        res = requests.post(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument",
-            data={
-                "chat_id": TELEGRAM_ADMIN_CHAT_ID,
-                "caption": f"[krafen.me] Полный бэкап сервера ({stamp} МСК · {size_kb} КБ)",
-            },
-            files={"document": (filename, zip_bytes, "application/zip")},
-            timeout=30,
-        )
-        if res.ok:
-            kv_set("last_tg_backup_ts", time.time())
-            return True, filename
-        return False, f"http_{res.status_code}"
-    except Exception:
-        return False, "request_failed"
+    return _backup_service.send_telegram_backup_zip()
 
 
 def _start_health_alert_poller() -> None:
-    global _health_alert_poller_started
-    if _health_alert_poller_started:
-        return
-    _health_alert_poller_started = True
-
-    def _poller() -> None:
-        time.sleep(30)
-        while True:
-            _check_vps_disk_alert()
-            time.sleep(600)
-
-    threading.Thread(target=_poller, name="vps-health-alerts", daemon=True).start()
+    _notifications.start_health_alert_poller(_check_vps_disk_alert, interval_s=600.0, initial_delay_s=30.0)
 
 
-def _is_safe_public_http_url(raw_url: Any) -> str | None:
-    cleaned = clean_url(raw_url, 2000)
-    if not cleaned:
-        return None
-    parsed = urlsplit(cleaned)
-    if parsed.scheme not in {"http", "https"}:
-        return None
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if not host or host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
-        return None
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    try:
-        ip = ipaddress.ip_address(host)
-        return cleaned if ip.is_global else None
-    except ValueError:
-        pass
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
-        return None
-    if not infos:
-        return None
-    for info in infos:
-        addr = info[4][0]
-        try:
-            resolved_ip = ipaddress.ip_address(addr.split("%")[0])
-        except ValueError:
-            continue
-        if not resolved_ip.is_global:
-            return None
-    return cleaned
-
-
-def _unwrap_checkable_url(raw_url: Any) -> str | None:
-    s = str(raw_url or "").strip()
-    if not s:
-        return None
-    if s.startswith("/api/img?"):
-        qs = parse_qs(urlsplit(s).query)
-        inner = qs.get("u", [""])[0]
-        return inner or None
-    if s.startswith(("http://", "https://")):
-        return s
-    return None
-
-
-def _check_single_external_url(raw_url: str) -> dict[str, Any]:
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; KrafenLinkCheck/1.0)"}
-    cur = _is_safe_public_http_url(raw_url)
-    if not cur:
-        return {"ok": False, "status": 0, "reason": "Небезопасный или неразрешённый URL"}
-
-    session = requests.Session()
-    try:
-        for _hop in range(4):
-            try:
-                res = session.head(cur, headers=headers, timeout=5, allow_redirects=False)
-                if res.status_code in (403, 405, 501, 999):
-                    res.close()
-                    res = session.get(cur, headers=headers, timeout=5, allow_redirects=False, stream=True)
-            except requests.Timeout:
-                return {"ok": False, "status": 0, "reason": "Таймаут (5с)"}
-            except requests.RequestException as exc:
-                return {"ok": False, "status": 0, "reason": text(type(exc).__name__, 80)}
-
-            try:
-                code = int(res.status_code)
-                if code in (301, 302, 303, 307, 308):
-                    loc = res.headers.get("location") or ""
-                    if not loc:
-                        return {"ok": False, "status": code, "reason": f"HTTP {code} без Location"}
-                    next_abs = loc if loc.startswith(("http://", "https://")) else urlsplit(cur)._replace(path=loc if loc.startswith("/") else "/" + loc, query="", fragment="").geturl()
-                    safe_next = _is_safe_public_http_url(next_abs)
-                    if not safe_next:
-                        return {"ok": False, "status": code, "reason": "Редирект на приватный/недопустимый узел"}
-                    cur = safe_next
-                    continue
-                if code < 400:
-                    return {"ok": True, "status": code, "reason": "ok"}
-                return {"ok": False, "status": code, "reason": f"HTTP {code}"}
-            finally:
-                res.close()
-        return {"ok": False, "status": 310, "reason": "Слишком много редиректов"}
-    finally:
-        session.close()
-
-
-@app.post("/api/admin/alerts/test")
-def admin_test_tg_alert(request: Request) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request)
-    rate_limit(request, "admin_alert_test", 10, 60)
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_ADMIN_CHAT_ID:
-        return j({"ok": False, "error": "telegram_not_configured"}, 400)
-    ok, detail = _send_telegram_admin_message(
-        "[krafen.me] Тестовый алерт из /admin: Telegram-уведомления VPS работают."
-    )
-    log_admin_event(request, "tg_alert_test", "ok" if ok else "error", f"Результат: {detail}")
-    if not ok:
-        return j({"ok": False, "error": detail}, 502)
-    return j({"ok": True})
-
-
-@app.post("/api/admin/links/check")
-def admin_check_links(request: Request) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request)
-    rate_limit(request, "admin_links_check", 6, 60)
-
-    field_map = {
-        "watchlist": ("poster",),
-        "gamelist": ("cover",),
-        "setup": ("link",),
-        "wishlist": ("link", "image"),
-    }
-    refs_by_url: dict[str, list[dict[str, str]]] = {}
-    total_items = 0
-
-    for owner in ("krafen", "danonsha"):
-        for coll, fields in field_map.items():
-            state = read_list(coll, owner=owner)
-            items = state.get("items") or []
-            total_items += len(items)
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                item_title = text(item.get("title") or item.get("name"), 140) or "Без названия"
-                for fld in fields:
-                    target_url = _unwrap_checkable_url(item.get(fld))
-                    if not target_url:
-                        continue
-                    refs_by_url.setdefault(target_url, []).append(
-                        {
-                            "collection": coll,
-                            "owner": owner,
-                            "title": item_title,
-                            "field": fld,
-                        }
-                    )
-
-    unique_urls = list(refs_by_url.keys())[:250]
-    results: dict[str, dict[str, Any]] = {}
-    if unique_urls:
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            for url_str, res in zip(unique_urls, pool.map(_check_single_external_url, unique_urls)):
-                results[url_str] = res
-
-    broken: list[dict[str, Any]] = []
-    for url_str in unique_urls:
-        res = results.get(url_str) or {}
-        if res.get("ok"):
-            continue
-        for ref in refs_by_url.get(url_str, []):
-            broken.append(
-                {
-                    **ref,
-                    "url": url_str[:300],
-                    "status": int(res.get("status") or 0),
-                    "reason": str(res.get("reason") or "Ошибка"),
-                }
-            )
-            if len(broken) >= 200:
-                break
-        if len(broken) >= 200:
-            break
-
-    log_admin_event(
-        request,
-        "links_check",
-        "ok",
-        f"Проверено URL: {len(unique_urls)}, проблемных: {len(broken)}",
-    )
-    return j(
-        {
-            "ok": True,
-            "total_items": total_items,
-            "unique_urls": len(unique_urls),
-            "broken_count": len(broken),
-            "broken": broken,
-        }
-    )
+_is_safe_public_http_url = _url_safety_mod.is_safe_public_http_url
+_unwrap_checkable_url = _url_safety_mod.unwrap_checkable_url
+_check_single_external_url = _url_safety_mod.check_single_external_url
 
 
 def _require_recorder_auth(request: Request) -> None:
-    if not RECORDER_TOKEN:
-        raise HTTPException(status_code=503, detail="recorder_token_not_configured")
-    raw = (request.headers.get("x-recorder-token") or "").strip()
-    if not raw:
-        auth_h = (request.headers.get("authorization") or "").strip()
-        if auth_h.lower().startswith("bearer "):
-            raw = auth_h[7:].strip()
-    if not raw or not hmac.compare_digest(raw, RECORDER_TOKEN):
-        raise HTTPException(status_code=401, detail="invalid_recorder_token")
+    _session_mgr.require_recorder_auth(request, RECORDER_TOKEN)
 
 
 @app.post("/api/recorder/heartbeat")
@@ -5254,503 +2083,8 @@ def recorder_vod_ready(request: Request, body: dict[str, Any]) -> JSONResponse:
     return j({"ok": True, "vod_id": vod_id, "push": push_res})
 
 
-@app.post("/api/admin/backup/telegram")
-def admin_backup_telegram(request: Request) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request)
-    rate_limit(request, "admin_tg_backup", 6, 60)
-    ok, detail = _send_telegram_backup_zip()
-    log_admin_event(request, "tg_backup", "ok" if ok else "error", f"Принудительно: {detail}")
-    if not ok:
-        status = 400 if detail == "telegram_not_configured" else 502
-        return j({"ok": False, "error": detail}, status)
-    return j({"ok": True, "filename": detail})
-
-
-@app.get("/api/admin/backup/zip")
-def admin_download_backup_zip(request: Request) -> Response:
-    require_admin(request)
-    rate_limit(request, "admin_backup_zip", 10, 60)
-    zip_bytes = _build_full_server_backup_zip()
-    stamp = datetime.now(MSK_TZ).strftime("%Y-%m-%d_%H-%M")
-    fname = f"krafen-server-backup-{stamp}-msk.zip"
-    log_admin_event(request, "backup_export_zip", "ok", f"ZIP {fname} ({len(zip_bytes)} байт)")
-    return Response(
-        content=zip_bytes,
-        status_code=200,
-        media_type="application/zip",
-        headers={
-            "Cache-Control": "no-store",
-            "Content-Length": str(len(zip_bytes)),
-            "Content-Disposition": f'attachment; filename="{fname}"',
-        },
-    )
-
-
-@app.post("/api/suggestions")
-def public_create_suggestion(request: Request, body: dict[str, Any]) -> JSONResponse:
-    require_same_origin(request)
-    rate_limit(request, "public_suggest", 5, 600)
-    raw_kind = text(body.get("kind"), 24).lower()
-    if raw_kind and raw_kind not in {"movie", "game", "other"}:
-        return j({"error": "invalid_kind"}, 400)
-    kind = raw_kind or "other"
-    title = text(body.get("title"), 180)
-    if len(title) < 2:
-        return j({"error": "title_too_short"}, 400)
-    raw_mt = re.sub(r"[^a-zа-яё0-9 _/-]", "", text(body.get("media_type"), 32).lower()).strip()
-    if kind == "game":
-        media_type = "game"
-    elif kind == "movie":
-        media_type = raw_mt if raw_mt in {"movie", "series", "anime"} else "movie"
-    else:
-        media_type = raw_mt or "other"
-    title_ru = text(body.get("title_ru"), 180)
-    year = text(body.get("year"), 16) or "-"
-    ext_id = text(body.get("ext_id"), 64)
-    image = clean_url(body.get("image")) or ""
-    raw_link = text(body.get("link"), 500)
-    link = raw_link if raw_link.startswith(("https://", "http://")) else ""
-    note = text(body.get("note"), 260)
-    author = text(body.get("author"), 48) or "аноним"
-    now_i = int(time.time())
-
-    with _db_lock, db_connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO suggestions (kind, ext_id, title, title_ru, year, media_type, image, note, author, link, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-            """,
-            (kind, ext_id, title, title_ru, year, media_type, image, note, author, link, now_i),
-        )
-    _maybe_send_admin_tg_alert(
-        "new_suggestion",
-        f"[krafen.me] Новая предложка ({media_type}): {title}"
-        + (f" ({year})" if year and year != "-" else "")
-        + f" от {author}"
-        + (f"\nСсылка: {link}" if link else "")
-        + (f"\nКоммент: {note}" if note else ""),
-        cooldown_s=60.0,
-    )
-    return j({"ok": True})
-
-
-@app.post("/api/admin/suggestions/resolve")
-def admin_resolve_suggestion(request: Request, body: dict[str, Any]) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request)
-    rate_limit(request, "admin_sug_resolve", 30, 60)
-    sug_id = _safe_int(body.get("id"), 0)
-    action = text(body.get("action"), 16).lower()
-    if sug_id <= 0 or action not in {"accept", "reject"}:
-        return j({"error": "invalid_request"}, 400)
-
-    owner = request_profile(request)
-    with _db_lock, db_connect() as conn:
-        row = conn.execute("SELECT * FROM suggestions WHERE id = ?", (sug_id,)).fetchone()
-        if not row:
-            return j({"error": "not_found"}, 404)
-        sug = dict(row)
-        conn.execute("UPDATE suggestions SET status = ? WHERE id = ?", ("accepted" if action == "accept" else "rejected", sug_id))
-
-    if action == "accept" and sug["kind"] in {"game", "movie"}:
-        target_col = "gamelist" if sug["kind"] == "game" else "watchlist"
-        state = read_list(target_col, use_cache=False, owner=owner)
-        items = list(state.get("items") or [])
-        norm_title = re.sub(r"\s+", " ", str(sug["title"] or "").strip().lower())
-        exists = any(re.sub(r"\s+", " ", str(x.get("title") or "").strip().lower()) == norm_title for x in items)
-        if not exists:
-            now_ms = int(time.time() * 1000)
-            if target_col == "gamelist":
-                new_item = normalize_gamelist_item(
-                    {
-                        "id": sug.get("ext_id") or f"sug_{sug_id}_{now_ms}",
-                        "title": sug["title"],
-                        "year": sug.get("year") or "-",
-                        "status": "wishlist",
-                        "rating": 0,
-                        "review": f"Предложено: {sug.get('author') or 'зритель'}. {sug.get('note') or ''}".strip(),
-                        "cover": sug.get("image") or None,
-                        "genres": [],
-                        "platforms": [],
-                        "addedAt": now_ms,
-                        "updatedAt": now_ms,
-                    }
-                )
-            else:
-                new_item = normalize_watchlist_item(
-                    {
-                        "id": sug.get("ext_id") or f"sug_{sug_id}_{now_ms}",
-                        "title": sug["title"],
-                        "titleRu": sug.get("title_ru") or None,
-                        "year": sug.get("year") or "-",
-                        "type": sug.get("media_type") if sug.get("media_type") in VALID_TYPES else "movie",
-                        "status": "planned",
-                        "poster": sug.get("image") or None,
-                        "rating": 0,
-                        "review": f"Предложено: {sug.get('author') or 'зритель'}. {sug.get('note') or ''}".strip(),
-                        "addedAt": now_ms,
-                        "updatedAt": now_ms,
-                    }
-                )
-            if new_item:
-                items.insert(0, new_item)
-                update_list_atomic(target_col, int(state["revision"]), items, owner=owner)
-
-    log_admin_event(request, "suggestion_resolve", "ok", f"#{sug_id} {action}: {sug.get('title')}")
-    return j({"ok": True})
-
-
-def _parse_import_rows(target: str, raw_text: str) -> list[dict[str, Any]]:
-    raw = (raw_text or "").strip()
-    if not raw:
-        return []
-    out: list[dict[str, Any]] = []
-    status_wl_map = {
-        "completed": "watched", "watched": "watched", "просмотрено": "watched", "2": "watched",
-        "planned": "planned", "plan_to_watch": "planned", "watching": "planned", "в планах": "planned", "1": "planned", "0": "planned",
-        "dropped": "dropped", "брошено": "dropped", "4": "dropped",
-    }
-    status_gl_map = {
-        "completed": "completed", "played": "completed", "пройдено": "completed",
-        "playing": "playing", "играю": "playing",
-        "paused": "paused", "on_hold": "paused",
-        "dropped": "dropped", "брошено": "dropped",
-        "wishlist": "wishlist", "planned": "wishlist", "в планах": "wishlist",
-    }
-
-    # 1) JSON (Shikimori user_rates export, Steam GetOwnedGames, generic list)
-    if raw.startswith(("[", "{")):
-        try:
-            parsed = json.loads(raw)
-            rows = parsed if isinstance(parsed, list) else (
-                parsed.get("items") or parsed.get("response", {}).get("games") or parsed.get("games") or []
-            )
-            if isinstance(rows, list):
-                for row in rows[:250]:
-                    if not isinstance(row, dict):
-                        continue
-                    anime_obj = row.get("anime") if isinstance(row.get("anime"), dict) else {}
-                    title = text(
-                        row.get("title") or row.get("name") or anime_obj.get("name") or row.get("target_title"),
-                        180,
-                    )
-                    if not title:
-                        continue
-                    title_ru = text(row.get("titleRu") or anime_obj.get("russian"), 180)
-                    raw_st = str(row.get("status") or "").strip().lower()
-                    if target == "gamelist":
-                        playtime = int(row.get("playtime_forever") or 0)
-                        st = status_gl_map.get(raw_st) or ("completed" if playtime >= 120 else "wishlist")
-                    else:
-                        st = status_wl_map.get(raw_st) or "planned"
-                    raw_type = str(row.get("type") or ("anime" if anime_obj else ("game" if target == "gamelist" else "movie"))).lower()
-                    out.append(
-                        {
-                            "title": title,
-                            "titleRu": title_ru or None,
-                            "year": text(row.get("year"), 10) or year_from(anime_obj.get("aired_on")) or "-",
-                            "type": raw_type,
-                            "status": st,
-                            "rating": float(row.get("score") or row.get("rating") or 0),
-                            "poster": clean_url(row.get("poster") or row.get("cover") or row.get("image")),
-                        }
-                    )
-                return out
-        except Exception:
-            pass
-
-    # 2) XML (MyAnimeList / Shikimori XML export <anime>...</anime>)
-    if "<anime>" in raw.lower():
-        try:
-            import xml.etree.ElementTree as ET
-            root_xml = ET.fromstring(raw)
-            for node in root_xml.findall(".//anime")[:250]:
-                t_el = node.find("series_title") or node.find("title")
-                s_el = node.find("my_status")
-                sc_el = node.find("my_score")
-                title = text(t_el.text if t_el is not None else "", 180)
-                if not title:
-                    continue
-                st_raw = str((s_el.text if s_el is not None else "") or "").strip().lower()
-                st = status_wl_map.get(st_raw, "planned")
-                rating = _safe_int(sc_el.text if sc_el is not None else 0, 0)
-                out.append({"title": title, "year": "-", "type": "anime", "status": st, "rating": rating})
-            if out:
-                return out
-        except Exception:
-            pass
-
-    # 3) CSV / plain lines ("title,type,status,rating,year" or plain titles one per line)
-    import csv
-    lines = [ln for ln in raw.splitlines() if ln.strip()][:250]
-    if lines and ("," in lines[0] or ";" in lines[0]):
-        delim = ";" if lines[0].count(";") > lines[0].count(",") else ","
-        reader = csv.reader(lines, delimiter=delim)
-        for row_idx, cols in enumerate(reader):
-            if not cols or not cols[0].strip():
-                continue
-            first_low = cols[0].strip().lower()
-            if row_idx == 0 and first_low in {"title", "name", "название"}:
-                continue
-            title = text(cols[0], 180)
-            col1 = text(cols[1], 24).lower() if len(cols) > 1 else ""
-            col2 = text(cols[2], 24).lower() if len(cols) > 2 else ""
-            col3 = cols[3].strip() if len(cols) > 3 else "0"
-            col4 = text(cols[4], 10) if len(cols) > 4 else "-"
-            if target == "gamelist":
-                st = status_gl_map.get(col1) or status_gl_map.get(col2) or "completed"
-                out.append({"title": title, "type": "game", "status": st, "rating": col3, "year": col4 or "-"})
-            else:
-                tp = col1 if col1 in VALID_TYPES else "movie"
-                st = status_wl_map.get(col2) or status_wl_map.get(col1) or "watched"
-                out.append({"title": title, "type": tp, "status": st, "rating": col3, "year": col4 or "-"})
-        return out
-
-    for ln in lines:
-        out.append({
-            "title": text(ln, 180),
-            "type": "game" if target == "gamelist" else "movie",
-            "status": "wishlist" if target == "gamelist" else "planned",
-            "rating": 0,
-            "year": "-",
-        })
-    return out
-
-
-@app.post("/api/admin/import-list")
-def admin_import_list(request: Request, body: dict[str, Any]) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request)
-    rate_limit(request, "admin_import_list", 10, 60)
-    target = text(body.get("target"), 20).lower()
-    if target not in {"watchlist", "gamelist"}:
-        return j({"error": "invalid_target"}, 400)
-    raw = str(body.get("raw") or "")
-    enrich = bool(body.get("enrich", True))
-    parsed = _parse_import_rows(target, raw)
-    if not parsed:
-        return j({"error": "empty_or_unrecognized"}, 400)
-
-    owner = request_profile(request)
-    state = read_list(target, use_cache=False, owner=owner)
-    existing_items = list(state.get("items") or [])
-    seen_titles = {re.sub(r"\s+", " ", str(i.get("title") or "").strip().lower()) for i in existing_items}
-
-    added_items: list[dict[str, Any]] = []
-    skipped = 0
-    enriched_cnt = 0
-    now_ms = int(time.time() * 1000)
-
-    for idx, row in enumerate(parsed):
-        t_clean = text(row.get("title"), 180)
-        t_norm = re.sub(r"\s+", " ", t_clean.lower())
-        if not t_clean or t_norm in seen_titles:
-            skipped += 1
-            continue
-        seen_titles.add(t_norm)
-        poster = row.get("poster")
-        year_v = row.get("year") or "-"
-        title_ru = row.get("titleRu")
-        ext_id = f"imp_{target}_{now_ms}_{idx}"
-
-        if enrich and not poster and enriched_cnt < 15:
-            try:
-                if target == "gamelist":
-                    resp = search_igdb(t_clean)
-                elif row.get("type") == "anime":
-                    resp = search_shikimori(t_clean)
-                else:
-                    tp = row.get("type") if row.get("type") in {"movie", "series"} else "movie"
-                    resp = search_tmdb(t_clean, tp)
-                if getattr(resp, "status_code", 500) == 200:
-                    res_data = json.loads(resp.body.decode("utf-8"))
-                    first = (res_data.get("results") or [None])[0]
-                    if isinstance(first, dict):
-                        ext_id = first.get("id") or ext_id
-                        poster = first.get("cover") or first.get("poster") or poster
-                        year_v = first.get("year") or year_v
-                        title_ru = first.get("titleRu") or title_ru
-                        enriched_cnt += 1
-            except Exception:
-                pass
-
-        if target == "gamelist":
-            norm_item = normalize_gamelist_item(
-                {
-                    "id": ext_id,
-                    "title": t_clean,
-                    "year": year_v,
-                    "status": row.get("status") or "wishlist",
-                    "rating": row.get("rating") or 0,
-                    "review": "",
-                    "cover": poster,
-                    "addedAt": now_ms + idx,
-                    "updatedAt": now_ms + idx,
-                }
-            )
-        else:
-            norm_item = normalize_watchlist_item(
-                {
-                    "id": ext_id,
-                    "title": t_clean,
-                    "titleRu": title_ru,
-                    "year": year_v,
-                    "type": row.get("type") if row.get("type") in VALID_TYPES else "movie",
-                    "status": row.get("status") or "planned",
-                    "poster": poster,
-                    "rating": row.get("rating") or 0,
-                    "review": "",
-                    "addedAt": now_ms + idx,
-                    "updatedAt": now_ms + idx,
-                }
-            )
-        if norm_item:
-            added_items.append(norm_item)
-
-    if added_items:
-        merged = (added_items + existing_items)[: LIST_SPECS[target]["max_items"]]
-        update_list_atomic(target, int(state["revision"]), merged, owner=owner)
-    log_admin_event(request, "list_import", "ok", f"{owner}/{target}: +{len(added_items)}, skip {skipped}")
-    return j({"ok": True, "added": len(added_items), "skipped": skipped, "enriched": enriched_cnt})
-
-
-@app.post("/api/admin/spotify/disconnect")
-def admin_spotify_disconnect(request: Request) -> JSONResponse:
-    require_same_origin(request)
-    require_admin(request)
-    rate_limit(request, "admin_spotify_disc", 10, 60)
-    tokens = read_tokens()
-    tokens.pop("spotify_refresh_token", None)
-    write_tokens(tokens)
-    with _api_cache_lock:
-        for key in ("spotify", "spotify_now", "spotify_recent", "lastfm"):
-            _api_cache.pop(key, None)
-    log_admin_event(request, "spotify_disconnect", "ok", "Отключён токен Spotify")
-    return j({"ok": True})
-
-
-@app.get("/api/admin/backup")
-def admin_export_backup(request: Request) -> Response:
-    require_admin(request)
-    rate_limit(request, "admin_backup", 15, 60)
-    snapshot = {
-        "schema": "krafen-backup-v1",
-        "exported_at": int(time.time()),
-        "exported_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "collections": {
-            name: read_list(name, use_cache=False, owner=request_profile(request)) for name in LIST_SPECS
-        },
-        "vod_overrides": read_vod_overrides(),
-    }
-    raw = json.dumps(snapshot, ensure_ascii=False, indent=2).encode("utf-8")
-    fname = f"krafen-backup-{time.strftime('%Y-%m-%d')}.json"
-    log_admin_event(request, "backup_export", "ok", f"Экспорт {fname} ({len(raw)} байт)")
-    return Response(
-        content=raw,
-        status_code=200,
-        media_type="application/json; charset=utf-8",
-        headers={
-            "Cache-Control": "no-store",
-            "Content-Disposition": f'attachment; filename="{fname}"',
-        },
-    )
-
-
-@app.post("/api/admin/restore")
-def admin_import_backup(request: Request, body: dict[str, Any]) -> JSONResponse:
-    require_same_origin(request)
-    profile = request_profile(request)
-    require_admin(request, profile)
-    rate_limit(request, "admin_restore", 6, 60)
-    cols = body.get("collections")
-    if not isinstance(cols, dict):
-        return j({"error": "invalid_backup_format"}, 400)
-
-    restored_counts: dict[str, int] = {}
-    now = int(time.time())
-    with _db_lock, db_connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            for name, spec in LIST_SPECS.items():
-                if name not in cols:
-                    continue
-                entry = cols[name]
-                raw_items = entry.get("items") if isinstance(entry, dict) else (entry if isinstance(entry, list) else None)
-                if not isinstance(raw_items, list):
-                    continue
-                norm_fn = NORMALIZERS[spec["normalizer"]]
-                cleaned = [x for x in (norm_fn(it) for it in raw_items) if x is not None][: spec["max_items"]]
-                # Непустой бэкап, из которого не выжила ни одна запись, — это повреждённый
-                # файл, а не намеренная очистка: иначе импорт молча стирает коллекцию.
-                if raw_items and not cleaned:
-                    conn.execute("ROLLBACK")
-                    return j({"error": "invalid_items", "collection": name}, 400)
-                row = conn.execute(
-                    "SELECT revision FROM collection_meta WHERE owner = ? AND name = ?", (profile, name)
-                ).fetchone()
-                next_rev = (max(0, int(row["revision"] or 0)) if row else 0) + 1
-                stored = _write_collection_items(conn, name, cleaned, profile)
-                conn.execute(
-                    """
-                    INSERT INTO collection_meta (owner, name, revision, updated_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(owner, name) DO UPDATE SET revision = excluded.revision, updated_at = excluded.updated_at
-                    """,
-                    (profile, name, next_rev, now),
-                )
-                _list_cache[collection_key(profile, name)] = {"ts": time.time(), "revision": next_rev, "items": list(stored)}
-                restored_counts[name] = len(stored)
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            return j({"error": "restore_failed"}, 500)
-
-    raw_overrides = body.get("vod_overrides")
-    if isinstance(raw_overrides, dict):
-        safe_ov: dict[str, dict[str, Any]] = {}
-        for k, v in list(raw_overrides.items())[:500]:
-            vid = text(k, 160)
-            if safe_name(vid) and isinstance(v, dict):
-                safe_ov[vid] = {
-                    "custom_title": text(v.get("custom_title"), 260),
-                    "custom_note": text(v.get("custom_note"), 180),
-                    "hidden": bool(v.get("hidden")),
-                    "updated_at": now,
-                }
-        write_vod_overrides(safe_ov)
-
-    summary_str = ", ".join(f"{k}:{v}" for k, v in restored_counts.items()) or "пусто"
-    log_admin_event(request, "backup_restore", "ok", f"Восстановлено ({summary_str})")
-    return j({"ok": True, "restored": restored_counts})
-
-
-_LOG_REDACT_RE = re.compile(
-    r"(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9_]+)",
-    flags=re.IGNORECASE,
-)
-
-
-@app.get("/api/admin/logs")
-def admin_read_logs(request: Request, lines: int = 150) -> JSONResponse:
-    require_admin(request)
-    rate_limit(request, "admin_logs", 60, 60)
-    max_lines = max(20, min(600, int(lines or 150)))
-    if not HEADLESS_LOG_PATH.is_file():
-        return j({"ok": True, "exists": False, "size_bytes": 0, "lines": []})
-    try:
-        st_size = HEADLESS_LOG_PATH.stat().st_size
-        with open(HEADLESS_LOG_PATH, "rb") as fh:
-            if st_size > 196_608:
-                fh.seek(-196_608, os.SEEK_END)
-            raw_tail = fh.read().decode("utf-8", errors="replace")
-        tail_lines = [
-            _LOG_REDACT_RE.sub("[REDACTED]", ln)
-            for ln in raw_tail.splitlines()[-max_lines:]
-        ]
-        return j({"ok": True, "exists": True, "size_bytes": st_size, "lines": tail_lines})
-    except OSError:
-        return j({"ok": True, "exists": False, "size_bytes": 0, "lines": []})
+_parse_import_rows = _list_import_mod.parse_import_rows
+_LOG_REDACT_RE = _admin_svc_mod.LOG_REDACT_RE
 
 
 # ----------------------------- Поиск (TMDB / Shikimori / IGDB) -----------------------------
@@ -6033,7 +2367,7 @@ def spotify_callback_url(request: Request) -> str:
 
 @app.get("/api/spotify/auth")
 def spotify_auth(request: Request):
-    require_admin(request)
+    require_admin(request, DEFAULT_PROFILE)
     if not SPOTIFY_CLIENT_ID or not SPOTIFY_CLIENT_SECRET:
         return j({"error": "spotify_credentials_missing"}, 503)
     state = b64url(secrets.token_bytes(18))
@@ -6412,34 +2746,9 @@ def resolve_vapid_keys() -> tuple[Any, str]:
         return _cached_vapid_pair
 
 
-def _is_safe_push_endpoint(raw_url: Any) -> str | None:
-    cleaned = clean_url(raw_url, 2000)
-    if not cleaned:
-        return None
-    parsed = urlsplit(cleaned)
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if not host or host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
-        return None
-    try:
-        ip = ipaddress.ip_address(host)
-        if not ip.is_global:
-            return None
-        return cleaned
-    except ValueError:
-        pass
-    try:
-        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-        for info in infos:
-            addr = info[4][0]
-            try:
-                resolved_ip = ipaddress.ip_address(addr.split("%")[0])
-                if not resolved_ip.is_global:
-                    return None
-            except ValueError:
-                continue
-    except OSError:
-        pass
-    return cleaned
+_ALLOWED_PUSH_HOSTS = _url_safety_mod.ALLOWED_PUSH_HOSTS
+_ALLOWED_PUSH_SUFFIXES = _url_safety_mod.ALLOWED_PUSH_SUFFIXES
+_is_safe_push_endpoint = _url_safety_mod.is_safe_push_endpoint
 
 
 def _normalize_push_channel(raw: Any) -> str:
@@ -6452,8 +2761,7 @@ def send_stream_push_notifications(channel: str, title: str, body_text: str, url
     vapid_inst, _ = resolve_vapid_keys()
     if vapid_inst is None or _send_webpush is None:
         return {"sent": 0, "failed": 0, "removed": 0}
-    with _db_lock, auth_db_connect() as conn:
-        rows = conn.execute("SELECT endpoint, p256dh, auth, channels_json FROM push_subscriptions").fetchall()
+    rows = _auth_repo.list_push_subscriptions()
     if not rows:
         return {"sent": 0, "failed": 0, "removed": 0}
 
@@ -6471,38 +2779,43 @@ def send_stream_push_notifications(channel: str, title: str, body_text: str, url
     sent = 0
     failed = 0
     dead_endpoints: list[str] = []
-    for r in rows:
-        try:
-            channels = json.loads(r["channels_json"] or "[]")
-        except Exception:
-            channels = []
-        if channel != "*" and channel not in channels and "all" not in channels:
-            continue
-        sub_info = {
-            "endpoint": r["endpoint"],
-            "keys": {"p256dh": r["p256dh"], "auth": r["auth"]},
-        }
-        try:
-            _send_webpush(
-                subscription_info=sub_info,
-                data=payload,
-                vapid_private_key=vapid_inst,
-                vapid_claims={"sub": VAPID_SUBJECT},
-                timeout=10,
-            )
-            sent += 1
-        except _WebPushError as exc:
-            status = getattr(exc, "status_code", None)
-            if status in (404, 410):
+    push_session = requests.Session()
+    push_session.max_redirects = 0
+    try:
+        for r in rows:
+            channels = r["channels"]
+            if channel != "*" and channel not in channels and "all" not in channels:
+                continue
+            safe_ep = _is_safe_push_endpoint(r["endpoint"])
+            if not safe_ep:
                 dead_endpoints.append(r["endpoint"])
-            else:
+                continue
+            sub_info = {
+                "endpoint": safe_ep,
+                "keys": {"p256dh": r["p256dh"], "auth": r["auth"]},
+            }
+            try:
+                _send_webpush(
+                    subscription_info=sub_info,
+                    data=payload,
+                    vapid_private_key=vapid_inst,
+                    vapid_claims={"sub": VAPID_SUBJECT},
+                    timeout=10,
+                    requests_session=push_session,
+                )
+                sent += 1
+            except _WebPushError as exc:
+                status = getattr(exc, "status_code", None)
+                if status in (404, 410):
+                    dead_endpoints.append(r["endpoint"])
+                else:
+                    failed += 1
+            except Exception:
                 failed += 1
-        except Exception:
-            failed += 1
+    finally:
+        push_session.close()
 
-    if dead_endpoints:
-        with _db_lock, auth_db_connect() as conn:
-            conn.executemany("DELETE FROM push_subscriptions WHERE endpoint = ?", [(ep,) for ep in dead_endpoints])
+    _auth_repo.delete_push_subscriptions(dead_endpoints)
     return {"sent": sent, "failed": failed, "removed": len(dead_endpoints)}
 
 
@@ -6521,9 +2834,7 @@ def _start_twitch_push_poller() -> None:
         while True:
             time.sleep(90)
             try:
-                with _db_lock, auth_db_connect() as conn:
-                    cnt = int(conn.execute("SELECT COUNT(*) FROM push_subscriptions").fetchone()[0] or 0)
-                if cnt <= 0:
+                if _auth_repo.count_push_subscriptions() <= 0:
                     continue
                 last_notified = kv_get("push_last_notified", {})
                 if not isinstance(last_notified, dict):
@@ -6576,14 +2887,9 @@ def api_push_status(request: Request, body: dict[str, Any]) -> JSONResponse:
     channel = _normalize_push_channel(body.get("channel"))
     if not endpoint:
         return j({"subscribed": False})
-    with _db_lock, auth_db_connect() as conn:
-        row = conn.execute("SELECT channels_json FROM push_subscriptions WHERE endpoint = ?", (endpoint,)).fetchone()
-    if not row:
+    channels = _auth_repo.get_push_subscription_channels(endpoint)
+    if channels is None:
         return j({"subscribed": False})
-    try:
-        channels = json.loads(row["channels_json"] or "[]")
-    except Exception:
-        channels = []
     return j({"subscribed": channel in channels or "all" in channels, "channels": channels})
 
 
@@ -6601,35 +2907,9 @@ def api_push_subscribe(request: Request, body: dict[str, Any]) -> JSONResponse:
     if not endpoint or not p256dh or not auth_key:
         return j({"error": "invalid_subscription"}, 400)
     channel = _normalize_push_channel(body.get("channel"))
-    now = int(time.time())
-    with _db_lock, auth_db_connect() as conn:
-        total = int(conn.execute("SELECT COUNT(*) FROM push_subscriptions").fetchone()[0] or 0)
-        existing = conn.execute("SELECT channels_json FROM push_subscriptions WHERE endpoint = ?", (endpoint,)).fetchone()
-        if not existing and total >= 5000:
-            return j({"error": "subscriptions_full"}, 503)
-        channels: list[str] = []
-        if existing:
-            try:
-                parsed_c = json.loads(existing["channels_json"] or "[]")
-                if isinstance(parsed_c, list):
-                    channels = [str(x) for x in parsed_c if isinstance(x, str)]
-            except Exception:
-                pass
-        if channel not in channels:
-            channels.append(channel)
-        c_json = json.dumps(channels, ensure_ascii=False, separators=(",", ":"))
-        conn.execute(
-            """
-            INSERT INTO push_subscriptions (endpoint, p256dh, auth, channels_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(endpoint) DO UPDATE SET
-                p256dh = excluded.p256dh,
-                auth = excluded.auth,
-                channels_json = excluded.channels_json,
-                updated_at = excluded.updated_at
-            """,
-            (endpoint, p256dh, auth_key, c_json, now, now),
-        )
+    ok, channels = _auth_repo.subscribe_push(endpoint, p256dh, auth_key, channel, max_subscriptions=5000)
+    if not ok:
+        return j({"error": "subscriptions_full"}, 503)
     return j({"ok": True, "channels": channels})
 
 
@@ -6641,31 +2921,15 @@ def api_push_unsubscribe(request: Request, body: dict[str, Any]) -> JSONResponse
     if not endpoint:
         return j({"ok": True})
     raw_ch = text(body.get("channel"), 40)
-    with _db_lock, auth_db_connect() as conn:
-        if not raw_ch:
-            conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
-        else:
-            channel = _normalize_push_channel(raw_ch)
-            row = conn.execute("SELECT channels_json FROM push_subscriptions WHERE endpoint = ?", (endpoint,)).fetchone()
-            if row:
-                try:
-                    channels = [c for c in json.loads(row["channels_json"] or "[]") if c != channel]
-                except Exception:
-                    channels = []
-                if channels:
-                    conn.execute(
-                        "UPDATE push_subscriptions SET channels_json = ?, updated_at = ? WHERE endpoint = ?",
-                        (json.dumps(channels, separators=(",", ":")), int(time.time()), endpoint),
-                    )
-                else:
-                    conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
+    channel = _normalize_push_channel(raw_ch) if raw_ch else ""
+    _auth_repo.unsubscribe_push(endpoint, channel)
     return j({"ok": True})
 
 
 @app.post("/api/admin/push/test")
 def api_admin_push_test(request: Request) -> JSONResponse:
     require_same_origin(request)
-    require_admin(request)
+    require_admin(request, DEFAULT_PROFILE)
     rate_limit(request, "admin_push_test", 10, 60)
     res = send_stream_push_notifications(
         "*",
@@ -7177,25 +3441,7 @@ def discord_invite(request: Request, code: str = DISCORD_INVITE_CODE) -> JSONRes
 
 # ----------------------------- Прокси обложек для РФ (/api/img) -----------------------------
 
-_PROXY_IMG_HOSTS = frozenset({
-    "cdn.discordapp.com",
-    "media.discordapp.net",
-    "shikimori.one",
-    "nyaa.shikimori.one",
-    "desu.shikimori.one",
-    "dere.shikimori.one",
-    "kawai.shikimori.one",
-    "image.tmdb.org",
-    "images.igdb.com",
-    "i.scdn.co",
-    "lastfm.freetls.fastly.net",
-    "lastfm-img2.akamaized.net",
-    "static-cdn.jtvnw.net",
-    "drive.google.com",
-    "lh3.googleusercontent.com",
-    "images.weserv.nl",
-    "m.media-amazon.com",
-})
+_PROXY_IMG_HOSTS = _url_safety_mod.PROXY_IMG_HOSTS
 _SAFE_IMG_MIMES = {
     "image/jpeg": ".jpg",
     "image/jpg": ".jpg",
@@ -7208,13 +3454,7 @@ _MAX_PROXY_IMG_BYTES = 4 * 1024 * 1024
 _IMG_CACHE_PRUNE_LOCK = threading.Lock()
 
 
-def _is_allowed_proxy_img_url(raw_url: str) -> bool:
-    cleaned = clean_url(raw_url)
-    if not cleaned:
-        return False
-    parsed = urlsplit(cleaned)
-    host = (parsed.hostname or "").lower().rstrip(".")
-    return parsed.scheme == "https" and host in _PROXY_IMG_HOSTS
+_is_allowed_proxy_img_url = _url_safety_mod.is_allowed_proxy_img_url
 
 
 def _prune_img_cache() -> None:
@@ -7335,363 +3575,32 @@ def proxy_external_image(request: Request, u: str = "") -> Response:
 # ----------------------------- VOD архив -----------------------------
 
 
-def safe_name(value: str) -> bool:
-    if not value or len(value) > 200 or "\x00" in value:
-        return False
-    if (
-        value in {".", ".."}
-        or ".." in value
-        or "/" in value
-        or "\\" in value
-        or value.startswith((".", " "))
-        or value.endswith((".", " "))
-    ):
-        return False
-    return re.fullmatch(r"[\w. -]+", value, flags=re.UNICODE) is not None
+safe_name = _vod_svc_mod.is_safe_vod_name
+_vod_cache_stem = _vod_svc_mod.vod_cache_stem
 
 
-def _vod_cache_stem(vod_id: str) -> str:
-    if re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", vod_id) and ".." not in vod_id:
-        return vod_id
-    prefix = re.sub(r"[^A-Za-z0-9_-]+", "_", vod_id)[:48].strip("_") or "vod"
-    digest = hashlib.sha1(vod_id.encode("utf-8")).hexdigest()[:12]
-    return f"{prefix}_{digest}"
-
-
-def _format_size_bytes(num_bytes: int | float) -> str:
-    n = float(num_bytes or 0)
-    if n <= 0:
-        return ""
-    gb = n / (1024 ** 3)
-    if gb >= 1.0:
-        return f"{gb:.2f} GB"
-    mb = n / (1024 ** 2)
-    if mb >= 1.0:
-        return f"{mb:.1f} MB"
-    kb = max(1, round(n / 1024))
-    return f"{kb} KB"
-
-
-_drive_sync_lock = threading.Lock()
-_drive_sync_worker_lock = threading.Lock()
-_drive_sync_ts = 0.0
-_FLIP_TITLE_RE = re.compile(r'<div[^>]*class="flip-entry-title"[^>]*>([\s\S]*?)</div>', re.IGNORECASE)
-_FLIP_FOLDER_HREF_RE = re.compile(
-    r'href="https://drive\.google\.com/(?:drive/(?:u/\d+/)?folders/|folderview\?id=)([A-Za-z0-9_-]{10,})',
-    re.IGNORECASE,
-)
-_FLIP_FILE_HREF_RE = re.compile(
-    r'href="https://(?:drive|docs)\.google\.com/(?:file/d/|open\?id=)([A-Za-z0-9_-]{10,})',
-    re.IGNORECASE,
-)
-
-
-def parse_drive_filename(raw_name: str, fallback_key: str) -> dict[str, str]:
-    clean = re.sub(r"\.(mp4|mkv|webm|mov)$", "", html.unescape(raw_name).strip(), flags=re.IGNORECASE).strip()
-    date_match = re.search(r"\[(\d{4}-\d{2}-\d{2}_\d{2}-\d{2})\]", clean)
-    note = ""
-    title = clean
-    if date_match:
-        vod_id = date_match.group(1)
-        prefix = clean[: date_match.start()].strip(" -—·")
-        suffix = clean[date_match.end() :].strip()
-        suffix = re.sub(r"^danonsha\s*-\s*", "", suffix, flags=re.IGNORECASE).strip()
-        title = suffix or clean
-        note = prefix
-    else:
-        stamp_match = re.match(r"^(\d{4}-\d{2}-\d{2}_\d{2}-\d{2})(?:[_-]+(.*))?$", clean)
-        if stamp_match:
-            sanitized = re.sub(r"\.{2,}", ".", re.sub(r"[^\w.-]+", "_", clean, flags=re.UNICODE)).strip("._ ")
-            vod_id = sanitized or stamp_match.group(1)
-            slug_tail = (stamp_match.group(2) or "").replace("-", " ").replace("_", " ").strip()
-            title = slug_tail or "Запись стрима"
-        else:
-            vod_id = f"gdrive_{fallback_key}"
-    return {
-        "id": vod_id[:160],
-        "title": title[:260] or "Запись стрима",
-        "note": note[:180],
-        "sort_key": vod_id[:160],
-    }
-
-
-def parse_drive_folder_name(raw_folder_name: str, fallback_key: str) -> dict[str, str]:
-    clean = html.unescape(raw_folder_name or "").strip()
-    sanitized_id = re.sub(r"\.{2,}", ".", re.sub(r"[^\w.-]+", "_", clean, flags=re.UNICODE)).strip("._ ")[:160]
-    stamp_m = re.search(r"(\d{4}-\d{2}-\d{2}_\d{2}-\d{2})", clean)
-    if stamp_m:
-        stamp = stamp_m.group(1)
-        vod_id = sanitized_id if sanitized_id else stamp
-        tail = clean[stamp_m.end() :].lstrip("_- —·").strip()
-        fallback_title = tail.replace("-", " ").replace("_", " ").strip() or "Запись стрима"
-        sort_key = vod_id if vod_id.startswith(stamp) else f"{stamp}_{vod_id}"
-    else:
-        vod_id = sanitized_id or f"gdrive_{fallback_key}"
-        fallback_title = clean or "Запись стрима"
-        sort_key = vod_id
-    return {
-        "id": vod_id[:160],
-        "fallback_title": fallback_title[:260],
-        "sort_key": sort_key[:160],
-    }
-
-
-def _parse_embedded_folder_html(html_text: str) -> list[dict[str, Any]]:
-    """Парсит файлы и подпапки из https://drive.google.com/embeddedfolderview?id=...#list."""
-    entries: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    chunks = re.split(r"""<div[^>]+class=["'](?:[^"']*\s)?flip-entry(?:\s[^"']*)?["']""", html_text, flags=re.IGNORECASE)
-    for chunk in chunks[1:]:
-        title_m = _FLIP_TITLE_RE.search(chunk)
-        if not title_m:
-            continue
-        plain_name = html.unescape(re.sub(r"<[^>]+>", "", title_m.group(1))).strip()
-        if not plain_name:
-            continue
-        folder_m = _FLIP_FOLDER_HREF_RE.search(chunk)
-        if folder_m:
-            did = folder_m.group(1)
-            if did not in seen_ids:
-                seen_ids.add(did)
-                entries.append({"id": did, "name": plain_name, "kind": "folder", "size": 0})
-            continue
-        file_m = _FLIP_FILE_HREF_RE.search(chunk)
-        if file_m:
-            did = file_m.group(1)
-            if did not in seen_ids:
-                seen_ids.add(did)
-                entries.append({"id": did, "name": plain_name, "kind": "file", "size": 0})
-    return entries
+_format_size_bytes = _gdrive_mod.format_size_bytes
+parse_drive_filename = _gdrive_mod.parse_drive_filename
+parse_drive_folder_name = _gdrive_mod.parse_drive_folder_name
+_parse_embedded_folder_html = _gdrive_mod.parse_embedded_folder_html
+_SAFE_GDRIVE_ID_RE = _gdrive_mod.SAFE_GDRIVE_ID_RE
+_SAFE_GDRIVE_UUID_RE = _gdrive_mod.SAFE_GDRIVE_UUID_RE
+_SAFE_STREAM_MIMES = _gdrive_mod.SAFE_STREAM_MIMES
+_read_response_prefix = _gdrive_mod.read_response_prefix
+_extract_safe_gdrive_uuid = _gdrive_mod.extract_safe_gdrive_uuid
+_probe_gdrive_file_size = _gdrive_client.probe_file_size
+_download_gdrive_small_bytes = _gdrive_client.download_small_bytes
+_start_drive_vods_poller = _gdrive_service.start_poller
+maybe_sync_drive_vods = _gdrive_service.maybe_sync
 
 
 def _list_gdrive_folder(folder_id: str) -> tuple[bool, list[dict[str, Any]]]:
-    """Возвращает (ok, entries), где каждый элемент: {id, name, kind: 'file'|'folder', size: int}."""
-    if not re.fullmatch(r"[A-Za-z0-9_-]{10,80}", folder_id):
-        return False, []
-
-    if GDRIVE_API_KEY:
-        try:
-            items: list[dict[str, Any]] = []
-            page_token = ""
-            for _ in range(10):
-                params: dict[str, Any] = {
-                    "q": f"'{folder_id}' in parents and trashed = false",
-                    "fields": "nextPageToken,files(id,name,mimeType,size)",
-                    "pageSize": 200,
-                    "supportsAllDrives": "true",
-                    "includeItemsFromAllDrives": "true",
-                    "key": GDRIVE_API_KEY,
-                }
-                if page_token:
-                    params["pageToken"] = page_token
-                resp = requests.get(
-                    "https://www.googleapis.com/drive/v3/files",
-                    params=params,
-                    headers={"User-Agent": "KrafenSite/1.0"},
-                    timeout=10,
-                )
-                if not resp.ok:
-                    break
-                payload = resp.json()
-                for f in payload.get("files") or []:
-                    fid = str(f.get("id") or "").strip()
-                    fname = str(f.get("name") or "").strip()
-                    if not fid or not fname:
-                        continue
-                    mime = str(f.get("mimeType") or "")
-                    kind = "folder" if mime == "application/vnd.google-apps.folder" else "file"
-                    try:
-                        fsize = int(f.get("size") or 0)
-                    except (TypeError, ValueError):
-                        fsize = 0
-                    items.append({"id": fid, "name": fname, "kind": kind, "size": fsize})
-                page_token = str(payload.get("nextPageToken") or "").strip()
-                if not page_token:
-                    return True, items
-            if items:
-                return True, items
-        except Exception:
-            pass
-
-    try:
-        res = requests.get(
-            f"https://drive.google.com/embeddedfolderview?id={folder_id}#list",
-            headers={"User-Agent": "Mozilla/5.0 (compatible; KrafenSite/1.0)"},
-            timeout=10,
-        )
-        if not res.ok:
-            return False, []
-        body = res.text
-        if "flip-entries" not in body and "flip-entry" not in body:
-            return False, []
-        return True, _parse_embedded_folder_html(body)
-    except Exception:
-        return False, []
+    res = _gdrive_client.list_folder(folder_id)
+    return res.ok, res.entries
 
 
-def _read_response_prefix(resp: requests.Response, max_bytes: int = 131072) -> str:
-    """Читает префикс тела ответа через iter_content (без необработанных urllib3-исключений)."""
-    buf = bytearray()
-    try:
-        for chunk in resp.iter_content(chunk_size=16384):
-            if not chunk:
-                continue
-            buf.extend(chunk)
-            if len(buf) >= max_bytes:
-                break
-    except (requests.RequestException, OSError):
-        pass
-    return bytes(buf[:max_bytes]).decode("utf-8", errors="ignore")
-
-
-_SAFE_GDRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,80}$")
-_SAFE_GDRIVE_UUID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
-_SAFE_STREAM_MIMES = {
-    "video/mp4",
-    "video/webm",
-    "video/x-matroska",
-    "video/quicktime",
-    "video/mp2t",
-    "application/octet-stream",
-}
-
-
-def _extract_safe_gdrive_uuid(sample: str) -> str:
-    uuid_m = re.search(r'name="uuid"\s+value="([^"]+)"', sample)
-    if not uuid_m:
-        return ""
-    cand = uuid_m.group(1).strip()
-    return cand if _SAFE_GDRIVE_UUID_RE.fullmatch(cand) else ""
-
-
-def _probe_gdrive_file_size(drive_id: str) -> int:
-    """Определяет точный размер файла на Google Drive по 1-байтовому Range-запросу."""
-    if not _SAFE_GDRIVE_ID_RE.fullmatch(drive_id):
-        return 0
-    base_url = "https://drive.usercontent.google.com/download"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
-        "Range": "bytes=0-0",
-    }
-    params: dict[str, str] = {"id": drive_id, "export": "download", "confirm": "t"}
-    session = requests.Session()
-    try:
-        resp = session.get(base_url, params=params, headers=headers, stream=True, timeout=(3, 8))
-        ctype = (resp.headers.get("content-type") or "").lower()
-        if "text/html" in ctype:
-            sample = _read_response_prefix(resp)
-            resp.close()
-            found_uuid = _extract_safe_gdrive_uuid(sample)
-            if not found_uuid:
-                return 0
-            params["uuid"] = found_uuid
-            resp = session.get(base_url, params=params, headers=headers, stream=True, timeout=(3, 8))
-        cr = resp.headers.get("Content-Range") or ""
-        cl = resp.headers.get("Content-Length") or ""
-        resp.close()
-        m = re.search(r"/(\d+)\s*$", cr)
-        if m:
-            return int(m.group(1))
-        if resp.status_code == 200 and cl.isdigit():
-            return int(cl)
-    except Exception:
-        return 0
-    finally:
-        session.close()
-    return 0
-
-
-def _download_gdrive_small_bytes(drive_id: str, max_bytes: int = 8 * 1024 * 1024) -> bytes | None:
-    """Скачивает небольшой публичный файл с Google Drive (meta.json, chat.jsonl, thumb.jpg)."""
-    if not _SAFE_GDRIVE_ID_RE.fullmatch(drive_id):
-        return None
-    base_url = "https://drive.usercontent.google.com/download"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
-    }
-    params: dict[str, str] = {"id": drive_id, "export": "download", "confirm": "t"}
-    session = requests.Session()
-    try:
-        resp = session.get(base_url, params=params, headers=headers, stream=True, timeout=(4, 15))
-        ctype = (resp.headers.get("content-type") or "").lower()
-        if "text/html" in ctype:
-            sample = _read_response_prefix(resp)
-            resp.close()
-            found_uuid = _extract_safe_gdrive_uuid(sample)
-            if not found_uuid:
-                return None
-            params["uuid"] = found_uuid
-            resp = session.get(base_url, params=params, headers=headers, stream=True, timeout=(4, 15))
-            ctype = (resp.headers.get("content-type") or "").lower()
-
-        if resp.status_code >= 400 or "text/html" in ctype:
-            resp.close()
-            return None
-
-        buf = io.BytesIO()
-        total = 0
-        for chunk in resp.iter_content(chunk_size=32 * 1024):
-            if not chunk:
-                continue
-            total += len(chunk)
-            if total > max_bytes:
-                resp.close()
-                return None
-            buf.write(chunk)
-        resp.close()
-        return buf.getvalue()
-    except (requests.RequestException, OSError):
-        return None
-    finally:
-        session.close()
-
-
-def _upsert_drive_vod(conn: sqlite3.Connection, row_data: dict[str, Any]) -> None:
-    # Удаляем конфликтующие дубли с тем же drive_id под другим id, если такие были
-    conn.execute(
-        "DELETE FROM drive_vods WHERE drive_id = ? AND id != ?",
-        (row_data["drive_id"], row_data["id"]),
-    )
-    conn.execute(
-        """
-        INSERT INTO drive_vods (
-            id, drive_id, title, size_label, note, sort_key,
-            folder_drive_id, chat_drive_id, thumb_drive_id, meta_drive_id, transcript_drive_id,
-            game, duration_s, started_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-            drive_id = excluded.drive_id,
-            title = excluded.title,
-            size_label = CASE WHEN excluded.size_label != '' THEN excluded.size_label ELSE drive_vods.size_label END,
-            note = CASE WHEN drive_vods.note != '' AND excluded.note = '' THEN drive_vods.note ELSE excluded.note END,
-            sort_key = excluded.sort_key,
-            folder_drive_id = excluded.folder_drive_id,
-            chat_drive_id = excluded.chat_drive_id,
-            thumb_drive_id = excluded.thumb_drive_id,
-            meta_drive_id = excluded.meta_drive_id,
-            transcript_drive_id = excluded.transcript_drive_id,
-            game = excluded.game,
-            duration_s = CASE WHEN excluded.duration_s > 0 THEN excluded.duration_s ELSE drive_vods.duration_s END,
-            started_at = CASE WHEN excluded.started_at != '' THEN excluded.started_at ELSE drive_vods.started_at END
-        """,
-        (
-            row_data["id"],
-            row_data["drive_id"],
-            row_data["title"],
-            row_data.get("size_label", ""),
-            row_data.get("note", ""),
-            row_data["sort_key"],
-            row_data.get("folder_drive_id", ""),
-            row_data.get("chat_drive_id", ""),
-            row_data.get("thumb_drive_id", ""),
-            row_data.get("meta_drive_id", ""),
-            row_data.get("transcript_drive_id", ""),
-            row_data.get("game", ""),
-            int(row_data.get("duration_s") or 0),
-            row_data.get("started_at", ""),
-        ),
-    )
+def _upsert_drive_vod(row_data: dict[str, Any]) -> None:
+    _vod_service.upsert_vod(row_data)
 
 
 def _inspect_drive_vod_subfolder(
@@ -7700,400 +3609,26 @@ def _inspect_drive_vod_subfolder(
     existing: dict[str, Any] | None,
     force: bool = False,
 ) -> dict[str, Any] | None:
-    """
-    Читает структуру подпапки записи на Google Drive формата:
-      <vod_folder>/
-        ├── video.mp4
-        ├── chat.jsonl
-        ├── meta.json
-        └── thumb.jpg
-    """
-    parsed_folder = parse_drive_folder_name(folder_name, folder_drive_id[:12])
-    if (
-        not force
-        and existing
-        and existing.get("drive_id")
-        and existing.get("size_label")
-        and (existing.get("meta_drive_id") or existing.get("thumb_drive_id"))
-    ):
-        return None
-
-    ok, sub_entries = _list_gdrive_folder(folder_drive_id)
-    if not ok or not sub_entries:
-        return None
-
-    files_by_lower: dict[str, dict[str, Any]] = {}
-    all_files: list[dict[str, Any]] = []
-    for item in sub_entries:
-        if item["kind"] != "file":
-            continue
-        all_files.append(item)
-        files_by_lower[item["name"].lower()] = item
-
-    meta_entry = files_by_lower.get("meta.json")
-    meta_obj: dict[str, Any] = {}
-    if meta_entry:
-        raw_meta = _download_gdrive_small_bytes(meta_entry["id"], max_bytes=256 * 1024)
-        if raw_meta:
-            try:
-                loaded = json.loads(raw_meta.decode("utf-8", errors="replace"))
-                if isinstance(loaded, dict):
-                    meta_obj = loaded
-            except Exception:
-                meta_obj = {}
-
-    preferred_video = str(meta_obj.get("video_file") or "video.mp4").strip().lower()
-    preferred_chat = str(meta_obj.get("chat_file") or "chat.jsonl").strip().lower()
-    preferred_thumb = str(meta_obj.get("thumb_file") or "thumb.jpg").strip().lower()
-    preferred_transcript = str(meta_obj.get("transcript_file") or "transcript.vtt").strip().lower()
-
-    video_entry = files_by_lower.get(preferred_video) or files_by_lower.get("video.mp4")
-    if not video_entry:
-        for f in all_files:
-            low = f["name"].lower()
-            if low.endswith((".mp4", ".mkv", ".webm", ".mov")) and not re.search(r"\.part\d+\.mp4$", low):
-                video_entry = f
-                break
-    if not video_entry:
-        return None
-
-    chat_entry = files_by_lower.get(preferred_chat) or files_by_lower.get("chat.jsonl")
-    if not chat_entry:
-        for f in all_files:
-            if f["name"].lower().endswith(".jsonl"):
-                chat_entry = f
-                break
-
-    thumb_entry = files_by_lower.get(preferred_thumb) or files_by_lower.get("thumb.jpg")
-    if not thumb_entry:
-        for f in all_files:
-            low = f["name"].lower()
-            if low.startswith("thumb.") and low.endswith((".jpg", ".jpeg", ".png", ".webp")):
-                thumb_entry = f
-                break
-        if not thumb_entry:
-            for f in all_files:
-                if f["name"].lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
-                    thumb_entry = f
-                    break
-
-    raw_title = str(meta_obj.get("title") or "").strip()
-    title = (raw_title or parsed_folder["fallback_title"] or "Запись стрима")[:260]
-    game = str(meta_obj.get("game") or "").strip()[:120]
-    note = str(meta_obj.get("note") or "").strip()[:180]
-    started_at = str(meta_obj.get("started_at") or meta_obj.get("record_started_at") or "").strip()[:64]
-    try:
-        duration_s = max(0, int(float(meta_obj.get("duration_s") or 0)))
-    except (TypeError, ValueError):
-        duration_s = 0
-
-    size_label = str(meta_obj.get("size_label") or "").strip()[:40]
-    if not size_label:
-        size_bytes = video_entry.get("size") or meta_obj.get("size_bytes") or 0
-        try:
-            size_bytes = int(size_bytes)
-        except (TypeError, ValueError):
-            size_bytes = 0
-        if size_bytes <= 0:
-            size_bytes = _probe_gdrive_file_size(video_entry["id"])
-        size_label = _format_size_bytes(size_bytes)
-
-    transcript_entry = (
-        files_by_lower.get(preferred_transcript)
-        or files_by_lower.get("transcript.vtt")
-        or files_by_lower.get("subtitles.vtt")
-    )
-    if not transcript_entry:
-        for f in all_files:
-            if f["name"].lower().endswith(".vtt"):
-                transcript_entry = f
-                break
-
-    return {
-        "id": parsed_folder["id"],
-        "drive_id": video_entry["id"],
-        "title": title,
-        "size_label": size_label,
-        "note": note,
-        "sort_key": parsed_folder["sort_key"],
-        "folder_drive_id": folder_drive_id,
-        "chat_drive_id": chat_entry["id"] if chat_entry else "",
-        "thumb_drive_id": thumb_entry["id"] if thumb_entry else "",
-        "meta_drive_id": meta_entry["id"] if meta_entry else "",
-        "transcript_drive_id": transcript_entry["id"] if transcript_entry else "",
-        "game": game,
-        "duration_s": duration_s,
-        "started_at": started_at,
-    }
+    return _gdrive_service.inspect_subfolder(folder_drive_id, folder_name, existing, force=force)
 
 
 def _sync_drive_vods_worker(folder_id: str, force: bool = False) -> None:
-    global _drive_sync_failures
-    if not re.fullmatch(r"[A-Za-z0-9_-]{10,80}", folder_id):
-        return
-    if not _drive_sync_worker_lock.acquire(blocking=False):
-        return
-    try:
-        ok, top_entries = _list_gdrive_folder(folder_id)
-        if not ok:
-            _drive_sync_failures += 1
-            if _drive_sync_failures >= 3:
-                _maybe_send_admin_tg_alert(
-                    "gdrive_sync",
-                    f"[krafen.me] Google Drive VOD sync не отвечает ({_drive_sync_failures} попытки подряд)",
-                    cooldown_s=7200.0,
-                )
-            return
-        _drive_sync_failures = 0
-
-        with _db_lock, db_connect() as conn:
-            existing_rows = {
-                str(r["folder_drive_id"]): dict(r)
-                for r in conn.execute("SELECT * FROM drive_vods WHERE folder_drive_id != ''").fetchall()
-            }
-
-        prepared_rows: list[dict[str, Any]] = []
-        seen_folder_ids: set[str] = set()
-        seen_flat_drive_ids: set[str] = set()
-
-        for entry in top_entries:
-            if entry["kind"] == "folder":
-                f_id = entry["id"]
-                seen_folder_ids.add(f_id)
-                sub_row = _inspect_drive_vod_subfolder(
-                    f_id,
-                    entry["name"],
-                    existing_rows.get(f_id),
-                    force=force,
-                )
-                if sub_row:
-                    prepared_rows.append(sub_row)
-            elif entry["kind"] == "file":
-                plain_title = entry["name"]
-                if not plain_title.lower().endswith((".mp4", ".mkv", ".webm", ".mov")):
-                    continue
-                seen_flat_drive_ids.add(entry["id"])
-                parsed = parse_drive_filename(plain_title, entry["id"][:12])
-                prepared_rows.append(
-                    {
-                        "id": parsed["id"],
-                        "drive_id": entry["id"],
-                        "title": parsed["title"],
-                        "size_label": _format_size_bytes(entry.get("size") or 0),
-                        "note": parsed["note"],
-                        "sort_key": parsed["sort_key"],
-                        "folder_drive_id": "",
-                        "chat_drive_id": "",
-                        "thumb_drive_id": "",
-                        "meta_drive_id": "",
-                        "transcript_drive_id": "",
-                        "game": "",
-                        "duration_s": 0,
-                        "started_at": "",
-                    }
-                )
-
-        if not top_entries and not GDRIVE_API_KEY:
-            return
-
-        with _db_lock, db_connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                for row_data in prepared_rows:
-                    _upsert_drive_vod(conn, row_data)
-                if top_entries:
-                    # Удаляем записи подпапок, которые были удалены из Google Drive
-                    for old_folder_id, old_row in existing_rows.items():
-                        if old_folder_id not in seen_folder_ids:
-                            conn.execute("DELETE FROM drive_vods WHERE id = ?", (old_row["id"],))
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-    except Exception:
-        pass
-    finally:
-        _drive_sync_worker_lock.release()
+    _gdrive_service.sync_folder(folder_id, force=force)
 
 
-_drive_poller_started = False
-
-
-def _start_drive_vods_poller() -> None:
-    global _drive_poller_started
-    if _drive_poller_started or not GDRIVE_FOLDER_ID:
-        return
-    _drive_poller_started = True
-
-    def _poller() -> None:
-        maybe_sync_drive_vods(force=False)
-        while True:
-            time.sleep(90)
-            maybe_sync_drive_vods(force=False)
-
-    threading.Thread(target=_poller, name="gdrive-vods-poller", daemon=True).start()
-
-
-def maybe_sync_drive_vods(force: bool = False) -> None:
-    global _drive_sync_ts
-    if not GDRIVE_FOLDER_ID:
-        return
-    now = time.time()
-    min_interval = 12.0 if force else 60.0
-    with _drive_sync_lock:
-        if now - _drive_sync_ts < min_interval:
-            return
-        _drive_sync_ts = now
-    if force:
-        _sync_drive_vods_worker(GDRIVE_FOLDER_ID, force=True)
-    else:
-        threading.Thread(target=_sync_drive_vods_worker, args=(GDRIVE_FOLDER_ID, False), daemon=True).start()
-
-
-def _parse_vod_chapters(raw_chapters: Any) -> list[dict[str, Any]]:
-    if not isinstance(raw_chapters, list):
-        return []
-    out: list[dict[str, Any]] = []
-    for entry in raw_chapters[:40]:
-        if isinstance(entry, dict):
-            sec = max(0, _safe_int(entry.get("t") if "t" in entry else entry.get("time"), 0))
-            title = text(entry.get("title") or entry.get("label") or entry.get("name"), 120)
-            if title:
-                out.append({"t": sec, "title": title})
-    return sorted(out, key=lambda x: x["t"])
+_parse_vod_chapters = _vod_svc_mod.parse_vod_chapters
 
 
 def list_vods(force_sync: bool = False, *, include_hidden: bool = False) -> list[dict[str, Any]]:
-    if force_sync:
-        maybe_sync_drive_vods(force=True)
-
-    vods_by_id: dict[str, dict[str, Any]] = {}
-
-    if RECORD_DIR.exists():
-        for folder in sorted(RECORD_DIR.iterdir(), reverse=True):
-            if not folder.is_dir() or not safe_name(folder.name):
-                continue
-            meta_file = folder / "meta.json"
-            if not meta_file.is_file():
-                continue
-            try:
-                raw_meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            if not isinstance(raw_meta, dict):
-                continue
-            raw_vfile = text(raw_meta.get("video_file"), 120) or "video.mp4"
-            video_file = raw_vfile if safe_name(raw_vfile) else "video.mp4"
-            raw_tfile = text(raw_meta.get("thumb_file"), 120) or "thumb.jpg"
-            thumb_file = raw_tfile if safe_name(raw_tfile) else "thumb.jpg"
-            q_id = quote(folder.name, safe="")
-            vods_by_id[folder.name] = {
-                "id": folder.name,
-                "source": "local",
-                "title": text(raw_meta.get("title"), 260) or folder.name,
-                "game": text(raw_meta.get("game"), 120),
-                "duration_s": max(0, _safe_int(raw_meta.get("duration_s"), 0)),
-                "started_at": text(raw_meta.get("started_at") or raw_meta.get("record_started_at"), 64),
-                "size_label": text(raw_meta.get("size_label"), 40),
-                "note": text(raw_meta.get("note"), 180),
-                "video_file": video_file,
-                "has_chat": (folder / "chat.jsonl").is_file(),
-                "has_transcript": any((folder / fn).is_file() for fn in ("transcript.vtt", "subtitles.vtt")),
-                "has_video": (folder / video_file).is_file() or (folder / "video.mp4").is_file(),
-                "has_thumb": (folder / thumb_file).is_file() or (folder / "thumb.jpg").is_file(),
-                "thumb_url": f"/api/vods/{q_id}/thumb",
-                "thumb_fallbacks": [],
-                "chapters": _parse_vod_chapters(raw_meta.get("chapters")),
-                "sort_key": folder.name,
-            }
-
-    with _db_lock, db_connect() as conn:
-        rows = conn.execute("SELECT * FROM drive_vods ORDER BY sort_key DESC").fetchall()
-        for r in rows:
-            vid = r["id"]
-            if vid in vods_by_id:
-                continue
-            q_vid = quote(vid, safe="")
-            drive_id = r["drive_id"]
-            thumb_drive_id = r["thumb_drive_id"] or ""
-            chat_drive_id = r["chat_drive_id"] or ""
-            folder_drive_id = r["folder_drive_id"] or ""
-
-            raw_fallbacks: list[str] = []
-            if thumb_drive_id:
-                raw_fallbacks.append(f"https://drive.google.com/thumbnail?id={thumb_drive_id}&sz=w960")
-                raw_fallbacks.append(f"https://lh3.googleusercontent.com/d/{thumb_drive_id}=w960")
-            raw_fallbacks.append(f"https://drive.google.com/thumbnail?id={drive_id}&sz=w960")
-            raw_fallbacks.append(f"https://lh3.googleusercontent.com/d/{drive_id}=w960")
-            fallbacks = [f"/api/img?u={quote(u, safe='')}" for u in raw_fallbacks]
-
-            vods_by_id[vid] = {
-                "id": vid,
-                "source": "gdrive",
-                "drive_id": drive_id,
-                "folder_drive_id": folder_drive_id,
-                "title": r["title"],
-                "game": r["game"] or "",
-                "duration_s": int(r["duration_s"] or 0),
-                "started_at": r["started_at"] or "",
-                "size_label": r["size_label"] or "",
-                "note": r["note"] or "",
-                "stream_url": f"/api/vods/{q_vid}/stream",
-                "download_url": f"/api/vods/{q_vid}/stream?download=1",
-                "embed_url": f"https://drive.google.com/file/d/{drive_id}/preview",
-                "view_url": (
-                    f"https://drive.google.com/drive/folders/{folder_drive_id}"
-                    if folder_drive_id
-                    else f"https://drive.google.com/file/d/{drive_id}/view"
-                ),
-                "thumb_url": f"/api/vods/{q_vid}/thumb",
-                "thumb_fallbacks": fallbacks,
-                "has_chat": bool(chat_drive_id),
-                "has_transcript": bool((r["transcript_drive_id"] or "").strip()) if "transcript_drive_id" in r.keys() else False,
-                "has_video": True,
-                "sort_key": r["sort_key"],
-            }
-
-    overrides = read_vod_overrides()
-    final_vods: list[dict[str, Any]] = []
-    for vid, entry in vods_by_id.items():
-        ov = overrides.get(vid) if isinstance(overrides.get(vid), dict) else None
-        is_hidden = bool(ov and ov.get("hidden"))
-        if is_hidden and not include_hidden:
-            continue
-        orig_title = str(entry.get("title") or "")
-        orig_note = str(entry.get("note") or "")
-        custom_title = text(ov.get("custom_title"), 260) if ov else ""
-        custom_note = text(ov.get("custom_note"), 180) if ov else ""
-        if custom_title:
-            entry["title"] = custom_title
-        if custom_note:
-            entry["note"] = custom_note
-        if include_hidden:
-            entry["orig_title"] = orig_title
-            entry["orig_note"] = orig_note
-            entry["custom_title"] = custom_title
-            entry["custom_note"] = custom_note
-            entry["hidden"] = is_hidden
-        final_vods.append(entry)
-
-    if not force_sync:
-        maybe_sync_drive_vods(force=False)
-    return sorted(final_vods, key=lambda x: str(x.get("sort_key") or x.get("id") or ""), reverse=True)
+    return _vod_service.list_vods(force_sync=force_sync, include_hidden=include_hidden)
 
 
 def find_vod(vod_id: str) -> Path | None:
-    if not safe_name(vod_id):
-        return None
-    folder = RECORD_DIR / vod_id
-    return folder if folder.is_dir() else None
+    return _vod_service.find_local_vod(vod_id)
 
 
 def _get_drive_vod_row(vod_id: str) -> dict[str, Any] | None:
-    if not safe_name(vod_id):
-        return None
-    with _db_lock, db_connect() as conn:
-        row = conn.execute("SELECT * FROM drive_vods WHERE id = ?", (vod_id,)).fetchone()
-        return dict(row) if row else None
+    return _vod_service.get_drive_vod(vod_id)
 
 
 @app.get("/api/vods")
@@ -8108,641 +3643,28 @@ def api_vods(request: Request, refresh: str = "") -> JSONResponse:
     )
 
 
-@app.get("/api/vods/{vod_id}/chat")
-def vod_chat(vod_id: str, request: Request):
-    rate_limit(request, "vod_chat", 60, 60)
-    if not safe_name(vod_id):
-        return j({"error": "not found"}, 404)
-    chat_headers = {"X-Content-Type-Options": "nosniff"}
-    folder = find_vod(vod_id)
-    chat = folder / "chat.jsonl" if folder else None
-    if chat and chat.is_file():
-        return FileResponse(chat, media_type=MIME[".jsonl"], headers=chat_headers)
-
-    row = _get_drive_vod_row(vod_id)
-    chat_drive_id = str(row.get("chat_drive_id") or "").strip() if row else ""
-    if not chat_drive_id:
-        return j({"error": "no chat"}, 404)
-
-    cached_chat = CHAT_CACHE_DIR / f"{_vod_cache_stem(vod_id)}.jsonl"
-    pub_chat_headers = {"Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff"}
-    if cached_chat.is_file() and cached_chat.stat().st_size > 0:
-        return FileResponse(cached_chat, media_type=MIME[".jsonl"], headers=pub_chat_headers)
-
-
-def _parse_vtt_seconds(raw_ts: str) -> float:
-    parts = raw_ts.strip().replace(",", ".").split(":")
-    try:
-        if len(parts) == 3:
-            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
-        if len(parts) == 2:
-            return int(parts[0]) * 60 + float(parts[1])
-        return float(parts[0])
-    except ValueError:
-        return 0.0
-
-
-def _parse_webvtt_cues(vtt_text: str) -> list[dict[str, Any]]:
-    cues: list[dict[str, Any]] = []
-    blocks = re.split(r"\r?\n\s*\r?\n", vtt_text.strip())
-    for block in blocks:
-        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
-        if not lines or lines[0].upper().startswith(("WEBVTT", "NOTE", "STYLE")):
-            continue
-        ts_idx = 0 if "-->" in lines[0] else (1 if len(lines) > 1 and "-->" in lines[1] else -1)
-        if ts_idx < 0:
-            continue
-        start_s, _, end_rest = lines[ts_idx].partition("-->")
-        end_s = end_rest.strip().split()[0] if end_rest.strip() else "0"
-        cue_txt = " ".join(lines[ts_idx + 1 :]).strip()
-        if not cue_txt:
-            continue
-        cues.append(
-            {
-                "start": round(_parse_vtt_seconds(start_s), 2),
-                "end": round(_parse_vtt_seconds(end_s), 2),
-                "text": cue_txt[:300],
-            }
-        )
-    return cues[:6000]
-
-
-@app.get("/api/vods/{vod_id}/transcript")
-def vod_transcript(vod_id: str, request: Request, format: str = "json") -> Response:
-    rate_limit(request, "vod_transcript", 60, 60)
-    if not safe_name(vod_id):
-        return j({"error": "not found"}, 404)
-    raw_vtt: bytes | None = None
-    folder = find_vod(vod_id)
-    if folder:
-        for fn in ("transcript.vtt", "subtitles.vtt"):
-            cand = folder / fn
-            if cand.is_file():
-                raw_vtt = cand.read_bytes()
-                break
-    if raw_vtt is None:
-        row = _get_drive_vod_row(vod_id)
-        tr_drive_id = str(row.get("transcript_drive_id") or "").strip() if row else ""
-        if not tr_drive_id:
-            return j({"cues": []})
-        cached_vtt = CHAT_CACHE_DIR / f"sub_{_vod_cache_stem(vod_id)}.vtt"
-        if cached_vtt.is_file() and cached_vtt.stat().st_size > 0:
-            raw_vtt = cached_vtt.read_bytes()
-        else:
-            raw_vtt = _download_gdrive_small_bytes(tr_drive_id, max_bytes=10 * 1024 * 1024)
-            if raw_vtt:
-                CHAT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                with contextlib.suppress(OSError):
-                    cached_vtt.write_bytes(raw_vtt)
-    if not raw_vtt:
-        return j({"cues": []})
-    vtt_str = raw_vtt.decode("utf-8", errors="replace")
-    if format == "vtt":
-        return Response(content=vtt_str.encode("utf-8"), media_type="text/vtt; charset=utf-8")
-    return j({"cues": _parse_webvtt_cues(vtt_str)})
-
-    raw_chat = _download_gdrive_small_bytes(chat_drive_id, max_bytes=20 * 1024 * 1024)
-    if not raw_chat:
-        return j({"error": "chat_unavailable"}, 502)
-
-    CHAT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp_chat = cached_chat.with_name(f".{cached_chat.stem}.{secrets.token_hex(4)}.jsonl")
-    try:
-        tmp_chat.write_bytes(raw_chat)
-        tmp_chat.replace(cached_chat)
-    except OSError:
-        return Response(content=raw_chat, media_type=MIME[".jsonl"], headers=chat_headers)
-    finally:
-        if tmp_chat.exists():
-            tmp_chat.unlink(missing_ok=True)
-
-    return FileResponse(cached_chat, media_type=MIME[".jsonl"], headers=pub_chat_headers)
-
-
-def _parse_vtt_seconds(raw_ts: str) -> float:
-    parts = raw_ts.strip().replace(",", ".").split(":")
-    try:
-        if len(parts) == 3:
-            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
-        if len(parts) == 2:
-            return int(parts[0]) * 60 + float(parts[1])
-        return float(parts[0])
-    except ValueError:
-        return 0.0
-
-
-def _parse_webvtt_cues(vtt_text: str) -> list[dict[str, Any]]:
-    cues: list[dict[str, Any]] = []
-    blocks = re.split(r"\r?\n\s*\r?\n", vtt_text.strip())
-    for block in blocks:
-        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
-        if not lines or lines[0].upper().startswith(("WEBVTT", "NOTE", "STYLE")):
-            continue
-        ts_idx = 0 if "-->" in lines[0] else (1 if len(lines) > 1 and "-->" in lines[1] else -1)
-        if ts_idx < 0:
-            continue
-        start_s, _, end_rest = lines[ts_idx].partition("-->")
-        end_s = end_rest.strip().split()[0] if end_rest.strip() else "0"
-        cue_txt = " ".join(lines[ts_idx + 1 :]).strip()
-        if not cue_txt:
-            continue
-        cues.append(
-            {
-                "start": round(_parse_vtt_seconds(start_s), 2),
-                "end": round(_parse_vtt_seconds(end_s), 2),
-                "text": cue_txt[:300],
-            }
-        )
-    return cues[:6000]
-
-
-@app.get("/api/vods/{vod_id}/transcript")
-def vod_transcript(vod_id: str, request: Request, format: str = "json") -> Response:
-    rate_limit(request, "vod_transcript", 60, 60)
-    if not safe_name(vod_id):
-        return j({"error": "not found"}, 404)
-    raw_vtt: bytes | None = None
-    folder = find_vod(vod_id)
-    if folder:
-        for fn in ("transcript.vtt", "subtitles.vtt"):
-            cand = folder / fn
-            if cand.is_file():
-                raw_vtt = cand.read_bytes()
-                break
-    if raw_vtt is None:
-        row = _get_drive_vod_row(vod_id)
-        tr_drive_id = str(row.get("transcript_drive_id") or "").strip() if row else ""
-        if not tr_drive_id:
-            return j({"cues": []})
-        cached_vtt = CHAT_CACHE_DIR / f"sub_{_vod_cache_stem(vod_id)}.vtt"
-        if cached_vtt.is_file() and cached_vtt.stat().st_size > 0:
-            raw_vtt = cached_vtt.read_bytes()
-        else:
-            raw_vtt = _download_gdrive_small_bytes(tr_drive_id, max_bytes=10 * 1024 * 1024)
-            if raw_vtt:
-                CHAT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                with contextlib.suppress(OSError):
-                    cached_vtt.write_bytes(raw_vtt)
-    if not raw_vtt:
-        return j({"cues": []})
-    vtt_str = raw_vtt.decode("utf-8", errors="replace")
-    if format == "vtt":
-        return Response(content=vtt_str.encode("utf-8"), media_type="text/vtt; charset=utf-8")
-    return j({"cues": _parse_webvtt_cues(vtt_str)})
+_parse_vtt_seconds = _vod_svc_mod.parse_vtt_seconds
+_parse_webvtt_cues = _vod_svc_mod.parse_webvtt_cues
 
 
 def video_file_for(folder: Path, filename: str) -> Path | None:
-    if not safe_name(filename):
-        return None
-    direct = folder / filename
-    if direct.is_file():
-        return direct
-    fallback = folder / "video.mp4"
-    return fallback if fallback.is_file() else None
+    return _vod_service.resolve_video_file(folder, filename)
 
 
 @app.api_route("/vods/{vod_id}/{filename}", methods=["GET", "HEAD"])
 def vod_video(vod_id: str, filename: str, request: Request) -> Response:
-    folder = find_vod(vod_id)
-    if not folder:
-        return j({"error": "not found"}, 404)
-    video = video_file_for(folder, filename or "video.mp4")
-    if not video:
-        return j({"error": "not found"}, 404)
-    size = video.stat().st_size
-    media_type = MIME.get(video.suffix.lower(), "video/mp4")
-    start, end = 0, max(0, size - 1)
     range_header = (request.headers.get("range") or "").strip()
-    status_code = 200
-    if range_header and range_header.lower().startswith("bytes="):
-        if size <= 0:
-            return j({"error": "range not satisfiable"}, 416, {"Content-Range": "bytes */0"})
-        raw_range = range_header[6:].strip()
-        if "," in raw_range or "-" not in raw_range:
-            return j({"error": "bad range"}, 416, {"Content-Range": f"bytes */{size}"})
-        start_s, _, end_s = raw_range.partition("-")
-        start_s, end_s = start_s.strip(), end_s.strip()
-        if not start_s and not end_s:
-            return j({"error": "bad range"}, 416, {"Content-Range": f"bytes */{size}"})
-        try:
-            if not start_s:
-                suffix_len = int(end_s)
-                if suffix_len <= 0:
-                    return j({"error": "range not satisfiable"}, 416, {"Content-Range": f"bytes */{size}"})
-                start = max(0, size - suffix_len)
-                end = size - 1
-            else:
-                start = int(start_s)
-                end = int(end_s) if end_s else size - 1
-                if start < 0 or start >= size or end < start:
-                    return j({"error": "range not satisfiable"}, 416, {"Content-Range": f"bytes */{size}"})
-                end = min(end, size - 1)
-        except ValueError:
-            return j({"error": "bad range"}, 416, {"Content-Range": f"bytes */{size}"})
-        status_code = 206
-    length = (end - start + 1) if size > 0 else 0
-
-    headers = {"Accept-Ranges": "bytes", "Content-Length": str(length)}
-    if status_code == 206:
-        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-
-    if request.method == "HEAD":
-        return Response(status_code=status_code, media_type=media_type, headers=headers)
-
-    def iterator():
-        with video.open("rb") as fh:
-            fh.seek(start)
-            remaining = length
-            while remaining > 0:
-                chunk = fh.read(min(64 * 1024, remaining))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-                yield chunk
-
-    return StreamingResponse(iterator(), status_code=status_code, media_type=media_type, headers=headers)
-
-
-_gdrive_uuid_cache: dict[str, tuple[float, str]] = {}
-_gdrive_uuid_lock = threading.Lock()
-_gdrive_unreachable_until: float = 0.0
-_thumb_locks_guard = threading.Lock()
-_thumb_locks: dict[str, threading.Lock] = {}
-_thumb_sem = threading.BoundedSemaphore(2)
-
-
-def _get_thumb_lock(vod_id: str) -> threading.Lock:
-    with _thumb_locks_guard:
-        if len(_thumb_locks) > 512:
-            for k in list(_thumb_locks.keys())[:256]:
-                if not _thumb_locks[k].locked():
-                    _thumb_locks.pop(k, None)
-        lk = _thumb_locks.get(vod_id)
-        if lk is None:
-            lk = threading.Lock()
-            _thumb_locks[vod_id] = lk
-        return lk
-
-
-def _atomic_write_bytes(dest: Path, payload: bytes) -> bool:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f".{dest.stem}.{secrets.token_hex(4)}.jpg")
-    try:
-        tmp.write_bytes(payload)
-        tmp.replace(dest)
-        return True
-    except OSError:
-        return dest.is_file() and dest.stat().st_size > 1024
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-
-
-def _find_ffmpeg_bin() -> str | None:
-    for candidate in (ROOT / "ffmpeg.exe", ROOT / "ffmpeg", ROOT / "recorder" / "ffmpeg.exe"):
-        if candidate.is_file():
-            return str(candidate.resolve())
-    return shutil.which("ffmpeg")
-
-
-def _extract_ffmpeg_frame(input_target: str, dest: Path, seek_seconds: list[int]) -> bool:
-    ffmpeg_exe = _find_ffmpeg_bin()
-    if not ffmpeg_exe:
-        return False
-    is_remote = input_target.startswith("https://")
-    proto_whitelist = "http,https,tcp,tls,crypto" if is_remote else "file,crypto,data"
-    safe_target = input_target if is_remote else str(Path(input_target).resolve())
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f".{dest.stem}.{secrets.token_hex(4)}.jpg")
-    for ss in seek_seconds:
-        try:
-            subprocess.run(
-                [
-                    ffmpeg_exe, "-nostdin", "-y",
-                    "-protocol_whitelist", proto_whitelist,
-                    "-ss", str(int(ss)),
-                    "-i", safe_target,
-                    "-frames:v", "1",
-                    "-vf", "scale=960:-2",
-                    "-q:v", "3",
-                    str(tmp),
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=_WIN_NO_WINDOW,
-                timeout=22,
-                check=False,
-            )
-            if tmp.is_file() and tmp.stat().st_size > 1024:
-                try:
-                    tmp.replace(dest)
-                except OSError:
-                    pass
-                return dest.is_file() and dest.stat().st_size > 1024
-        except Exception:
-            pass
-        finally:
-            if tmp.exists():
-                tmp.unlink(missing_ok=True)
-    return False
-
-
-def _cache_gdrive_uuid(drive_id: str, found_uuid: str) -> None:
-    now = time.time()
-    with _gdrive_uuid_lock:
-        if len(_gdrive_uuid_cache) > 512:
-            expired = [k for k, v in _gdrive_uuid_cache.items() if v[0] <= now]
-            for k in expired:
-                _gdrive_uuid_cache.pop(k, None)
-            if len(_gdrive_uuid_cache) > 512:
-                _gdrive_uuid_cache.pop(next(iter(_gdrive_uuid_cache)))
-        _gdrive_uuid_cache[drive_id] = (now + 1200, found_uuid)
-
-
-def _resolve_gdrive_direct_url(drive_id: str) -> str | None:
-    global _gdrive_unreachable_until
-    if not _SAFE_GDRIVE_ID_RE.fullmatch(drive_id):
-        return None
-    now = time.time()
-    if now < _gdrive_unreachable_until:
-        return None
-    with _gdrive_uuid_lock:
-        entry = _gdrive_uuid_cache.get(drive_id)
-        if entry and entry[0] > now and _SAFE_GDRIVE_UUID_RE.fullmatch(entry[1]):
-            return f"https://drive.usercontent.google.com/download?id={drive_id}&export=download&confirm=t&uuid={entry[1]}"
-
-    base_url = "https://drive.usercontent.google.com/download"
-    params = {"id": drive_id, "export": "download", "confirm": "t"}
-    headers = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
-        "Range": "bytes=0-1023",
-    }
-    try:
-        with requests.get(base_url, params=params, headers=headers, stream=True, timeout=(3, 10)) as r:
-            ctype = (r.headers.get("content-type") or "").lower()
-            if "text/html" in ctype:
-                sample = _read_response_prefix(r)
-                found_uuid = _extract_safe_gdrive_uuid(sample)
-                if found_uuid:
-                    _cache_gdrive_uuid(drive_id, found_uuid)
-                    return f"{base_url}?id={drive_id}&export=download&confirm=t&uuid={found_uuid}"
-                return None
-            if r.status_code in (200, 206):
-                return f"{base_url}?id={drive_id}&export=download&confirm=t"
-    except (requests.RequestException, OSError):
-        _gdrive_unreachable_until = time.time() + 25
-    return None
-
-
-@app.get("/api/vods/{vod_id}/thumb")
-def vod_thumb(vod_id: str) -> Response:
-    global _gdrive_unreachable_until
-    if not safe_name(vod_id):
-        return j({"error": "not found"}, 404)
-
-    cache_headers = {"Cache-Control": "public, max-age=86400"}
-    folder = find_vod(vod_id)
-    if folder:
-        thumb_path = folder / "thumb.jpg"
-        if thumb_path.is_file() and thumb_path.stat().st_size > 512:
-            return FileResponse(thumb_path, media_type="image/jpeg", headers=cache_headers)
-        meta_file = folder / "meta.json"
-        video_name = "video.mp4"
-        duration_s = 0
-        if meta_file.is_file():
-            try:
-                m = json.loads(meta_file.read_text(encoding="utf-8"))
-                video_name = text(m.get("video_file"), 120) or "video.mp4"
-                duration_s = int(m.get("duration_s") or 0)
-            except Exception:
-                pass
-        video = video_file_for(folder, video_name)
-        if video:
-            with _get_thumb_lock(vod_id):
-                if not (thumb_path.is_file() and thumb_path.stat().st_size > 512):
-                    with _thumb_sem:
-                        seeks = [min(180, max(5, duration_s // 5)) if duration_s > 10 else 5, 1]
-                        _extract_ffmpeg_frame(str(video), thumb_path, seeks)
-            if thumb_path.is_file() and thumb_path.stat().st_size > 512:
-                return FileResponse(thumb_path, media_type="image/jpeg", headers=cache_headers)
-        return j({"error": "no thumb"}, 404)
-
-    row = _get_drive_vod_row(vod_id)
-    drive_id = str(row.get("drive_id") or "").strip() if row else ""
-    thumb_drive_id = str(row.get("thumb_drive_id") or "").strip() if row else ""
-    if not drive_id:
-        return j({"error": "not found"}, 404)
-
-    cached_path = THUMB_CACHE_DIR / f"{_vod_cache_stem(vod_id)}.jpg"
-    if cached_path.is_file() and cached_path.stat().st_size > 512:
-        return FileResponse(cached_path, media_type="image/jpeg", headers=cache_headers)
-
-    if time.time() < _gdrive_unreachable_until:
-        return j({"error": "thumb_unavailable"}, 404)
-
-    with _get_thumb_lock(vod_id):
-        if cached_path.is_file() and cached_path.stat().st_size > 512:
-            return FileResponse(cached_path, media_type="image/jpeg", headers=cache_headers)
-        if time.time() < _gdrive_unreachable_until:
-            return j({"error": "thumb_unavailable"}, 404)
-
-        with _thumb_sem:
-            # 1) Если в подпапке записи на Google Drive лежит готовый thumb.jpg — забираем его напрямую
-            if thumb_drive_id:
-                raw_thumb = _download_gdrive_small_bytes(thumb_drive_id, max_bytes=4 * 1024 * 1024)
-                if raw_thumb and len(raw_thumb) > 512:
-                    if _atomic_write_bytes(cached_path, raw_thumb):
-                        return FileResponse(cached_path, media_type="image/jpeg", headers=cache_headers)
-
-            # 2) Локальный ffmpeg по прямому потоку видео
-            if _find_ffmpeg_bin():
-                direct_url = _resolve_gdrive_direct_url(drive_id)
-                if direct_url and _extract_ffmpeg_frame(direct_url, cached_path, [180, 30, 3]):
-                    return FileResponse(cached_path, media_type="image/jpeg", headers=cache_headers)
-
-            # 3) Превью от Google Drive (для thumb.jpg или для video.mp4)
-            if time.time() >= _gdrive_unreachable_until:
-                ua = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"}
-                candidate_urls: list[str] = []
-                if thumb_drive_id:
-                    candidate_urls.append(f"https://drive.google.com/thumbnail?id={thumb_drive_id}&sz=w960")
-                    candidate_urls.append(f"https://lh3.googleusercontent.com/d/{thumb_drive_id}=w960")
-                candidate_urls.append(f"https://drive.google.com/thumbnail?id={drive_id}&sz=w960")
-                candidate_urls.append(f"https://lh3.googleusercontent.com/d/{drive_id}=w960")
-                for candidate_url in candidate_urls:
-                    try:
-                        r = requests.get(candidate_url, headers=ua, timeout=(3, 10))
-                        ctype = (r.headers.get("content-type") or "").lower()
-                        if r.status_code == 200 and ctype.startswith("image/") and len(r.content) > 512:
-                            if _atomic_write_bytes(cached_path, r.content):
-                                return FileResponse(cached_path, media_type="image/jpeg", headers=cache_headers)
-                    except (requests.RequestException, OSError):
-                        continue
-
-    return j({"error": "thumb_unavailable"}, 404)
-
-
-@app.post("/api/vods/{vod_id}/thumb")
-async def cache_client_vod_thumb(vod_id: str, request: Request) -> JSONResponse:
-    if not safe_name(vod_id):
-        return j({"error": "not found"}, 404)
-    require_same_origin(request)
-    rate_limit(request, "vod_thumb_cache", 24, 60)
-
-    folder = find_vod(vod_id)
-    if folder:
-        dest = folder / "thumb.jpg"
-    elif _resolve_drive_id(vod_id):
-        dest = THUMB_CACHE_DIR / f"{_vod_cache_stem(vod_id)}.jpg"
-    else:
-        return j({"error": "not found"}, 404)
-
-    if dest.is_file() and dest.stat().st_size > 1024:
-        return j({"cached": True, "already": True})
-
-    raw = await request.body()
-    if len(raw) < 1024 or len(raw) > 524288:
-        return j({"error": "invalid_size"}, 400)
-    if raw[:3] != b"\xff\xd8\xff" or raw[-2:] != b"\xff\xd9":
-        return j({"error": "invalid_jpeg"}, 400)
-
-    with _get_thumb_lock(vod_id):
-        if not (dest.is_file() and dest.stat().st_size > 1024):
-            _atomic_write_bytes(dest, raw)
-    return j({"cached": True})
+    res = _vod_stream_service.open_local_video_stream(
+        vod_id,
+        filename or "video.mp4",
+        method=request.method,
+        range_header=range_header,
+    )
+    return vod_stream_result_to_response(res, j)
 
 
 def _resolve_drive_id(vod_id: str) -> str | None:
-    if not safe_name(vod_id):
-        return None
-    with _db_lock, db_connect() as conn:
-        row = conn.execute("SELECT drive_id FROM drive_vods WHERE id = ?", (vod_id,)).fetchone()
-        return str(row["drive_id"]) if row and row["drive_id"] else None
-
-
-@app.api_route("/api/vods/{vod_id}/stream", methods=["GET", "HEAD"])
-def vod_stream(vod_id: str, request: Request) -> Response:
-    folder = find_vod(vod_id)
-    if folder:
-        meta_path = folder / "meta.json"
-        video_name = "video.mp4"
-        if meta_path.is_file():
-            try:
-                meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
-                video_name = str(meta_obj.get("video_file") or "video.mp4")
-            except Exception:
-                pass
-        return vod_video(vod_id, video_name, request)
-
-    drive_id = _resolve_drive_id(vod_id)
-    if not drive_id or not _SAFE_GDRIVE_ID_RE.fullmatch(drive_id):
-        return j({"error": "not found"}, 404)
-
-    now = time.time()
-    cached_uuid = ""
-    with _gdrive_uuid_lock:
-        entry = _gdrive_uuid_cache.get(drive_id)
-        if entry and entry[0] > now and _SAFE_GDRIVE_UUID_RE.fullmatch(entry[1]):
-            cached_uuid = entry[1]
-
-    req_headers = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
-    }
-    range_header = (request.headers.get("range") or "").strip()
-    if range_header:
-        if not re.fullmatch(r"bytes=\d{0,16}-\d{0,16}", range_header, flags=re.IGNORECASE):
-            return j({"error": "bad range"}, 416)
-        req_headers["Range"] = range_header
-
-    base_url = "https://drive.usercontent.google.com/download"
-    params: dict[str, str] = {"id": drive_id, "export": "download", "confirm": "t"}
-    if cached_uuid:
-        params["uuid"] = cached_uuid
-
-    session = requests.Session()
-    try:
-        upstream = session.request(
-            "GET" if request.method == "HEAD" and not cached_uuid else request.method,
-            base_url,
-            params=params,
-            headers=req_headers,
-            stream=True,
-            timeout=(4, 30),
-        )
-        ctype = (upstream.headers.get("content-type") or "").lower()
-        if "text/html" in ctype:
-            if cached_uuid:
-                with _gdrive_uuid_lock:
-                    _gdrive_uuid_cache.pop(drive_id, None)
-            html_sample = _read_response_prefix(upstream)
-            upstream.close()
-            found_uuid = _extract_safe_gdrive_uuid(html_sample)
-            if not found_uuid and request.method == "HEAD" and cached_uuid:
-                probe_params = {"id": drive_id, "export": "download", "confirm": "t"}
-                probe_headers = dict(req_headers)
-                probe_headers.setdefault("Range", "bytes=0-1023")
-                with session.get(base_url, params=probe_params, headers=probe_headers, stream=True, timeout=(4, 15)) as probe:
-                    if "text/html" in (probe.headers.get("content-type") or "").lower():
-                        found_uuid = _extract_safe_gdrive_uuid(_read_response_prefix(probe))
-            if found_uuid:
-                _cache_gdrive_uuid(drive_id, found_uuid)
-                params["uuid"] = found_uuid
-                upstream = session.request(
-                    request.method,
-                    base_url,
-                    params=params,
-                    headers=req_headers,
-                    stream=True,
-                    timeout=(4, 30),
-                )
-                ctype = (upstream.headers.get("content-type") or "").lower()
-
-        if upstream.status_code >= 400 or "text/html" in ctype:
-            upstream.close()
-            session.close()
-            return j({"error": "upstream_unavailable"}, 502)
-    except (requests.RequestException, OSError):
-        session.close()
-        return j({"error": "upstream_unreachable"}, 502)
-
-    want_download = (request.query_params.get("download") or "").strip() == "1"
-    dl_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", vod_id)[:80].strip("_.") or "stream"
-    out_headers: dict[str, str] = {
-        "Accept-Ranges": "bytes",
-        "X-Content-Type-Options": "nosniff",
-        "Content-Disposition": f'attachment; filename="{dl_name}.mp4"' if want_download else "inline",
-    }
-    for h_name in ("Content-Length", "Content-Range"):
-        val = upstream.headers.get(h_name)
-        if val:
-            out_headers[h_name] = val
-    raw_mime = (upstream.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-    media_type = raw_mime if raw_mime in _SAFE_STREAM_MIMES else "video/mp4"
-    status_code = upstream.status_code if upstream.status_code in (200, 206) else 200
-
-    if request.method == "HEAD":
-        upstream.close()
-        session.close()
-        return Response(status_code=status_code, media_type=media_type, headers=out_headers)
-
-    def stream_chunks():
-        sent = 0
-        try:
-            for chunk in upstream.iter_content(chunk_size=64 * 1024):
-                if chunk:
-                    sent += len(chunk)
-                    yield chunk
-        except (requests.RequestException, OSError):
-            return
-        finally:
-            if sent > 0:
-                with contextlib.suppress(Exception):
-                    record_vod_stream_bytes(vod_id, sent)
-            upstream.close()
-            session.close()
-
-    return StreamingResponse(stream_chunks(), status_code=status_code, media_type=media_type, headers=out_headers)
+    return _vod_service.resolve_drive_id(vod_id)
 
 
 # ----------------------------- Статика -----------------------------
@@ -8812,7 +3734,7 @@ def resolve_static(full_path: str) -> Path | None:
     parts = rel.split("/")
     if any(p.startswith(".") for p in parts):
         return None
-    if parts[0] in STATIC_BLOCKED_ROOTS:
+    if parts[0].lower() in STATIC_BLOCKED_ROOTS:
         return None
     path = (ROOT / rel).resolve()
     try:
@@ -8968,9 +3890,32 @@ def start_recorder() -> subprocess.Popen | None:
     return subprocess.Popen([runner, str(script)], **kwargs)
 
 
+def _handle_cli_flags(argv: list[str]) -> int | None:
+    """Обрабатывает управляющие CLI-флаги до инициализации БД и запуска uvicorn."""
+    if "--disable-cf-ech" in argv:
+        idx = argv.index("--disable-cf-ech")
+        return _disable_cloudflare_ech_cli(argv[idx + 1 :])
+    for fast_flag in ("--stop", "--status", "--uninstall-autostart"):
+        if fast_flag in argv:
+            return _manage_autostart_cli(_CLI_MGMT_FLAGS[fast_flag])
+    _maybe_run_startup_auto_update()
+    for upd_flag in ("--install-autostart", "--restart"):
+        if upd_flag in argv:
+            return _manage_autostart_cli(_CLI_MGMT_FLAGS[upd_flag])
+    return None
+
+
 def main() -> None:
     global _ACTIVE_REC_PROC
+    with contextlib.suppress(OSError):
+        os.chdir(ROOT)
+    _configure_stdio_utf8()
+    cli_exit = _handle_cli_flags(sys.argv[1:])
+    if cli_exit is not None:
+        raise SystemExit(cli_exit)
+
     _configure_stdio_utf8(mirror_console_to_log=True)
+    init_infrastructure()
     mode_label = "фоновый режим" if _HEADLESS_LOG_FH is not None else "консоль"
     print(f"\n=== [{time.strftime('%Y-%m-%d %H:%M:%S')}] запуск krafen ({mode_label}, PID {os.getpid()}) ===", flush=True)
     with contextlib.suppress(OSError):
@@ -8982,10 +3927,10 @@ def main() -> None:
         print("ВНИМАНИЕ: ADMIN_PASSWORD оставлен как 'change-me' из примера — вход в админ-режим отключён до смены пароля", flush=True)
     elif not ADMIN_PASSWORD:
         print("ВНИМАНИЕ: ADMIN_PASSWORD не задан, вход в админ-режим отключён", flush=True)
-    rec_proc = start_recorder() if os.environ.get("RECORDER") == "1" else None
+    rec_proc = start_recorder() if _SETTINGS.recorder_enabled else None
     _ACTIVE_REC_PROC = rec_proc
-    ssl_certfile = (os.environ.get("SSL_CERTFILE") or "").strip() or None
-    ssl_keyfile = (os.environ.get("SSL_KEYFILE") or "").strip() or None
+    ssl_certfile = _SETTINGS.ssl_certfile
+    ssl_keyfile = _SETTINGS.ssl_keyfile
     scheme_lbl = "https" if (ssl_certfile and ssl_keyfile) else "http"
     print(f"krafen server → {scheme_lbl}://{HOST}:{PORT}", flush=True)
     print(f"статика: {ROOT}", flush=True)
