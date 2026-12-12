@@ -10,6 +10,7 @@ from krafen_app.config import (  # noqa: F401
     IPINFO_URL_TEMPLATE,
     ITEM_ID_PATTERN,
     LASTFM_API_BASE,
+    LISTENBRAINZ_API_BASE,
     LIST_SPECS,
     MAX_TAG_LEN,
     MAX_TAGS,

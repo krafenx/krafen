@@ -667,10 +667,23 @@
                     let res = await fetch('/api/spotify', { headers: { Accept: 'application/json' }, cache: 'no-store' });
                     let data = res.ok ? await res.json() : null;
                     if (!data?.track) {
-                        source = 'Last.fm';
-                        res = await fetch('/api/lastfm', { headers: { Accept: 'application/json' }, cache: 'no-store' });
-                        if (!res.ok) throw new Error('music_unavailable');
-                        data = await res.json();
+                        res = await fetch('/api/listenbrainz', { headers: { Accept: 'application/json' }, cache: 'no-store' });
+                        const lbData = res.ok ? await res.json() : null;
+                        if (lbData?.track) {
+                            source = 'ListenBrainz';
+                            data = lbData;
+                        } else {
+                            res = await fetch('/api/lastfm', { headers: { Accept: 'application/json' }, cache: 'no-store' });
+                            if (res.ok) {
+                                source = 'Last.fm';
+                                data = await res.json();
+                            } else if (lbData) {
+                                source = 'ListenBrainz';
+                                data = lbData;
+                            } else {
+                                throw new Error('music_unavailable');
+                            }
+                        }
                     }
 
                     const track = data?.track;

@@ -158,6 +158,7 @@ IGDB_CLIENT_SECRET: str = _SETTINGS.igdb_client_secret
 IGDB_ACCESS_TOKEN: str = _SETTINGS.igdb_access_token
 LASTFM_API_KEY: str = _SETTINGS.lastfm_api_key
 LASTFM_USER: str = _SETTINGS.lastfm_user
+LISTENBRAINZ_USER: str = _SETTINGS.listenbrainz_user
 TMDB_ACCESS_TOKEN: str = _SETTINGS.tmdb_access_token
 TMDB_API_KEY: str = _SETTINGS.tmdb_api_key
 SPOTIFY_CLIENT_ID: str = _SETTINGS.spotify_client_id
@@ -196,7 +197,7 @@ def _apply_settings(settings: config.Settings) -> None:
     global SECURE_COOKIES_MODE, TRUST_PROXY_MODE
     global TWITCH_CHANNEL, RECORDER_CHANNEL, VAPID_SUBJECT
     global TWITCH_CLIENT_ID, TWITCH_CLIENT_SECRET, IGDB_CLIENT_ID, IGDB_CLIENT_SECRET, IGDB_ACCESS_TOKEN
-    global LASTFM_API_KEY, LASTFM_USER, TMDB_ACCESS_TOKEN, TMDB_API_KEY
+    global LASTFM_API_KEY, LASTFM_USER, LISTENBRAINZ_USER, TMDB_ACCESS_TOKEN, TMDB_API_KEY
     global SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET, DISCORD_INVITE_CODE
     global GDRIVE_FOLDER_ID, GDRIVE_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_ADMIN_CHAT_ID
     global ALERT_MIN_FREE_GB, RECORDER_TOKEN, TG_BACKUP_DAILY, ALLOW_E2B_PREVIEW
@@ -234,6 +235,7 @@ def _apply_settings(settings: config.Settings) -> None:
     IGDB_ACCESS_TOKEN = settings.igdb_access_token
     LASTFM_API_KEY = settings.lastfm_api_key
     LASTFM_USER = settings.lastfm_user
+    LISTENBRAINZ_USER = settings.listenbrainz_user
     TMDB_ACCESS_TOKEN = settings.tmdb_access_token
     TMDB_API_KEY = settings.tmdb_api_key
     SPOTIFY_CLIENT_ID = settings.spotify_client_id
@@ -333,6 +335,7 @@ SHIKIMORI_BASE = config.SHIKIMORI_BASE
 IGDB_BASE = config.IGDB_BASE
 TWITCH_TOKEN_URL = config.TWITCH_TOKEN_URL
 LASTFM_API_BASE = config.LASTFM_API_BASE
+LISTENBRAINZ_API_BASE = config.LISTENBRAINZ_API_BASE
 SPOTIFY_API_BASE = config.SPOTIFY_API_BASE
 SPOTIFY_AUTH_URL = config.SPOTIFY_AUTH_URL
 SPOTIFY_TOKEN_URL = config.SPOTIFY_TOKEN_URL
@@ -2285,6 +2288,117 @@ def game_search(request: Request, q: str = "") -> JSONResponse:
 
 # ----------------------------- Музыка (Spotify + Last.fm) -----------------------------
 
+_MUSIC_REQUEST_HEADERS = {"Accept": "application/json", "User-Agent": "krafen-site/2.0"}
+_MUSIC_STALE_TTL_SEC = 900.0
+
+
+def _sanitize_upstream_error(raw: Any, *secrets: str) -> str:
+    msg = re.sub(
+        r"([?&](?:api_key|token|access_token|refresh_token|client_secret|secret)=)[^&\s'\"]+",
+        r"\1[REDACTED]",
+        str(raw or ""),
+        flags=re.IGNORECASE,
+    )
+    for sec in secrets:
+        if sec:
+            msg = msg.replace(sec, "[REDACTED]")
+    return text(msg, 300)
+
+
+def _safe_response_json(res: Any) -> dict[str, Any]:
+    if not getattr(res, "content", None):
+        return {}
+    try:
+        data = res.json()
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _retry_after_seconds(res: Any, default: float = 60.0, minimum: float = 30.0, maximum: float = 600.0) -> float:
+    raw = None
+    headers = getattr(res, "headers", None)
+    if headers:
+        raw = headers.get("Retry-After")
+    parsed = _safe_int(raw, 0)
+    if parsed <= 0:
+        return default
+    return float(max(minimum, min(maximum, parsed)))
+
+
+def _stale_music_payload(stale_hit: tuple[int, dict[str, Any]] | None) -> dict[str, Any] | None:
+    if not stale_hit or stale_hit[0] != 200 or not isinstance(stale_hit[1], dict):
+        return None
+    src = stale_hit[1]
+    track = src.get("track")
+    track_copy = (
+        {**track, "nowPlaying": False, "currentPlayback": False}
+        if isinstance(track, dict)
+        else None
+    )
+    recent = src.get("recent")
+    recent_copy = list(recent) if isinstance(recent, list) else []
+    return {"track": track_copy, "recent": recent_copy, "stale": True}
+
+
+def _music_error_response(
+    cache_key: str,
+    stale_key: str,
+    log_prefix: str,
+    error_name: str,
+    reason: str,
+    *,
+    ttl: float = 15.0,
+    upstream_status: int | None = None,
+    error_code: int | None = None,
+    detail: str = "",
+    allow_stale: bool = False,
+    extra: dict[str, Any] | None = None,
+) -> JSONResponse:
+    parts = [f"[{log_prefix}] {reason}:"]
+    if upstream_status is not None:
+        parts.append(f"status={upstream_status}")
+    if error_code is not None:
+        parts.append(f"api_error={error_code}")
+    if detail:
+        parts.append(detail)
+    print(" ".join(parts), flush=True)
+
+    if allow_stale:
+        stale_payload = _stale_music_payload(cached_api_get(stale_key))
+        if stale_payload is not None:
+            cached_api_set(cache_key, ttl, 200, stale_payload)
+            return j(stale_payload)
+
+    err_payload: dict[str, Any] = {"error": error_name, "reason": reason}
+    if extra:
+        err_payload.update(extra)
+    cached_api_set(cache_key, ttl, 502, err_payload)
+    return j(err_payload, 502)
+
+
+def _lastfm_error_response(
+    reason: str,
+    *,
+    ttl: float = 15.0,
+    upstream_status: int | None = None,
+    error_code: int | None = None,
+    detail: str = "",
+    allow_stale: bool = False,
+) -> JSONResponse:
+    return _music_error_response(
+        "lastfm",
+        "lastfm_stale",
+        "lastfm",
+        "lastfm_unavailable",
+        reason,
+        ttl=ttl,
+        upstream_status=upstream_status,
+        error_code=error_code,
+        detail=detail,
+        allow_stale=allow_stale,
+    )
+
 
 def _parse_lastfm_track_item(raw_track: Any) -> dict[str, Any] | None:
     if not isinstance(raw_track, dict):
@@ -2330,11 +2444,76 @@ def lastfm(request: Request) -> JSONResponse:
                 "format": "json",
                 "limit": 8,
             },
+            headers=_MUSIC_REQUEST_HEADERS,
             timeout=15,
         )
-        data = res.json() if res.content else {}
-        if not res.ok or data.get("error"):
-            return j({"error": "lastfm_unavailable"}, 502)
+        data = _safe_response_json(res)
+        api_err = _safe_int(data.get("error"), 0) or None
+        if not res.ok or api_err is not None:
+            api_msg = _sanitize_upstream_error(data.get("message") or "", LASTFM_API_KEY)
+            if res.status_code == 429 or api_err == 29:
+                return _lastfm_error_response(
+                    "rate_limited",
+                    ttl=_retry_after_seconds(res, default=60.0),
+                    upstream_status=res.status_code,
+                    error_code=api_err,
+                    detail=api_msg,
+                    allow_stale=True,
+                )
+            if api_err in {10, 26}:
+                return _lastfm_error_response(
+                    "invalid_or_suspended_key",
+                    ttl=60.0,
+                    upstream_status=res.status_code,
+                    error_code=api_err,
+                    detail=api_msg,
+                    allow_stale=False,
+                )
+            if api_err == 17:
+                return _lastfm_error_response(
+                    "private_recent_tracks",
+                    ttl=60.0,
+                    upstream_status=res.status_code,
+                    error_code=api_err,
+                    detail=api_msg,
+                    allow_stale=False,
+                )
+            if api_err == 6:
+                return _lastfm_error_response(
+                    "user_not_found",
+                    ttl=60.0,
+                    upstream_status=res.status_code,
+                    error_code=api_err,
+                    detail=api_msg,
+                    allow_stale=False,
+                )
+            if res.status_code == 403:
+                return _lastfm_error_response(
+                    "upstream_forbidden",
+                    ttl=60.0,
+                    upstream_status=res.status_code,
+                    error_code=api_err,
+                    detail=api_msg,
+                    allow_stale=False,
+                )
+            if res.status_code >= 500 or api_err in {8, 11, 16}:
+                return _lastfm_error_response(
+                    "upstream_error",
+                    ttl=15.0,
+                    upstream_status=res.status_code,
+                    error_code=api_err,
+                    detail=api_msg,
+                    allow_stale=True,
+                )
+            reason = f"http_{res.status_code}" if not res.ok else f"api_error_{api_err}"
+            return _lastfm_error_response(
+                reason,
+                ttl=15.0,
+                upstream_status=res.status_code,
+                error_code=api_err,
+                detail=api_msg,
+                allow_stale=bool(res.ok),
+            )
         recent = data.get("recenttracks") if isinstance(data.get("recenttracks"), dict) else {}
         raw_list = recent.get("track")
         items_raw = raw_list if isinstance(raw_list, list) else ([raw_list] if isinstance(raw_list, dict) else [])
@@ -2343,9 +2522,181 @@ def lastfm(request: Request) -> JSONResponse:
         history = parsed_tracks[1:7] if len(parsed_tracks) > 1 else []
         payload = {"track": track, "recent": history}
         cached_api_set("lastfm", 5.0, 200, payload)
+        cached_api_set("lastfm_stale", _MUSIC_STALE_TTL_SEC, 200, payload)
         return j(payload)
-    except Exception:
-        return j({"error": "lastfm_unavailable"}, 502)
+    except Exception as exc:
+        detail = _sanitize_upstream_error(exc, LASTFM_API_KEY)
+        return _lastfm_error_response(
+            "request_failed",
+            ttl=15.0,
+            detail=f"{type(exc).__name__}: {detail}",
+            allow_stale=True,
+        )
+
+
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+
+
+def _parse_listenbrainz_listen(
+    raw_listen: Any,
+    *,
+    username: str,
+    now_playing: bool = False,
+) -> dict[str, Any] | None:
+    if not isinstance(raw_listen, dict):
+        return None
+    meta = raw_listen.get("track_metadata") if isinstance(raw_listen.get("track_metadata"), dict) else {}
+    additional = meta.get("additional_info") if isinstance(meta.get("additional_info"), dict) else {}
+    mbid_map = meta.get("mbid_mapping") if isinstance(meta.get("mbid_mapping"), dict) else {}
+
+    track_name = text(meta.get("track_name"), 200)
+    if not track_name:
+        return None
+
+    release_mbid = text(mbid_map.get("release_mbid") or additional.get("release_mbid"), 64)
+    recording_mbid = text(mbid_map.get("recording_mbid") or additional.get("recording_mbid"), 64)
+
+    image = clean_url(additional.get("cover_art_url") or additional.get("image_url"))
+    if not image and _UUID_RE.match(release_mbid):
+        image = f"https://coverartarchive.org/release/{release_mbid.lower()}/front-250"
+
+    track_url = clean_url(additional.get("origin_url"))
+    if not track_url and _UUID_RE.match(recording_mbid):
+        track_url = f"https://musicbrainz.org/recording/{recording_mbid.lower()}"
+    if not track_url:
+        track_url = f"https://listenbrainz.org/user/{quote(username, safe='')}/"
+
+    return {
+        "name": track_name,
+        "artist": text(meta.get("artist_name"), 200),
+        "album": text(meta.get("release_name"), 200),
+        "image": image,
+        "url": track_url,
+        "nowPlaying": bool(now_playing),
+        "playedAt": _safe_int(raw_listen.get("listened_at"), 0),
+    }
+
+
+def _listenbrainz_error_response(
+    reason: str,
+    *,
+    ttl: float = 15.0,
+    upstream_status: int | None = None,
+    detail: str = "",
+    allow_stale: bool = False,
+) -> JSONResponse:
+    return _music_error_response(
+        "listenbrainz",
+        "listenbrainz_stale",
+        "listenbrainz",
+        "listenbrainz_unavailable",
+        reason,
+        ttl=ttl,
+        upstream_status=upstream_status,
+        detail=detail,
+        allow_stale=allow_stale,
+    )
+
+
+def _fetch_listenbrainz_json(url: str, *, params: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+    res = requests.get(url, params=params, headers=_MUSIC_REQUEST_HEADERS, timeout=10)
+    data = _safe_response_json(res)
+    if res.ok:
+        return data, None
+    err_msg = _sanitize_upstream_error(data.get("error") or "")
+    if res.status_code == 429:
+        return None, _listenbrainz_error_response(
+            "rate_limited",
+            ttl=_retry_after_seconds(res, default=60.0),
+            upstream_status=res.status_code,
+            detail=err_msg,
+            allow_stale=True,
+        )
+    if res.status_code == 404:
+        return None, _listenbrainz_error_response(
+            "user_not_found",
+            ttl=60.0,
+            upstream_status=res.status_code,
+            detail=err_msg,
+            allow_stale=False,
+        )
+    is_server_err = res.status_code >= 500
+    return None, _listenbrainz_error_response(
+        "upstream_error" if is_server_err else f"http_{res.status_code}",
+        ttl=15.0 if is_server_err else 30.0,
+        upstream_status=res.status_code,
+        detail=err_msg,
+        allow_stale=is_server_err,
+    )
+
+
+@app.get("/api/listenbrainz")
+def listenbrainz(request: Request) -> JSONResponse:
+    rate_limit(request, "listenbrainz", 60, 60)
+    username = text(LISTENBRAINZ_USER, 100)
+    if not username:
+        return j({"error": "listenbrainz_user_missing"}, 503)
+
+    hit = cached_api_get("listenbrainz")
+    if hit:
+        return j(hit[1], hit[0])
+
+    encoded_user = quote(username, safe="")
+    try:
+        np_data, np_err = _fetch_listenbrainz_json(f"{LISTENBRAINZ_API_BASE}/1/user/{encoded_user}/playing-now")
+        if np_err is not None:
+            return np_err
+        listens_data, listens_err = _fetch_listenbrainz_json(
+            f"{LISTENBRAINZ_API_BASE}/1/user/{encoded_user}/listens",
+            params={"count": 8},
+        )
+        if listens_err is not None:
+            return listens_err
+
+        np_payload = np_data.get("payload") if isinstance(np_data, dict) and isinstance(np_data.get("payload"), dict) else {}
+        np_items = np_payload.get("listens") if isinstance(np_payload.get("listens"), list) else []
+        np_active = bool(np_payload.get("playing_now")) or bool(np_items)
+        playing_track = (
+            _parse_listenbrainz_listen(np_items[0], username=username, now_playing=True)
+            if np_active and np_items
+            else None
+        )
+
+        listens_payload = (
+            listens_data.get("payload")
+            if isinstance(listens_data, dict) and isinstance(listens_data.get("payload"), dict)
+            else {}
+        )
+        raw_listens = listens_payload.get("listens") if isinstance(listens_payload.get("listens"), list) else []
+        parsed_listens = [
+            t
+            for t in (_parse_listenbrainz_listen(item, username=username, now_playing=False) for item in raw_listens[:8])
+            if t
+        ]
+
+        if playing_track:
+            track = playing_track
+            history = [
+                t
+                for t in parsed_listens
+                if (t.get("name"), t.get("artist")) != (track.get("name"), track.get("artist"))
+            ][:6]
+        else:
+            track = parsed_listens[0] if parsed_listens else None
+            history = parsed_listens[1:7] if len(parsed_listens) > 1 else []
+
+        payload = {"track": track, "recent": history}
+        cached_api_set("listenbrainz", 5.0, 200, payload)
+        cached_api_set("listenbrainz_stale", _MUSIC_STALE_TTL_SEC, 200, payload)
+        return j(payload)
+    except Exception as exc:
+        detail = _sanitize_upstream_error(exc)
+        return _listenbrainz_error_response(
+            "request_failed",
+            ttl=15.0,
+            detail=f"{type(exc).__name__}: {detail}",
+            allow_stale=True,
+        )
 
 
 def spotify_basic_auth() -> str:
@@ -2427,6 +2778,7 @@ def spotify_callback(request: Request, state: str = "", code: str = "", error: s
             "expires_at": time.time() + int(data.get("expires_in") or 3600),
         }
         write_tokens(tokens)
+        _api_cache.invalidate("spotify", "spotify_recent", "spotify_stale")
         response = RedirectResponse("/?spotify=connected", status_code=303)
         response.headers["Set-Cookie"] = clear_cookie
         return response
@@ -2544,17 +2896,20 @@ def spotify(request: Request) -> JSONResponse:
 
     try:
         token = get_spotify_access_token()
-    except Exception:
+    except Exception as exc:
+        print(f"[spotify] token_refresh_failed: {type(exc).__name__}: {_sanitize_upstream_error(exc, SPOTIFY_CLIENT_SECRET)}", flush=True)
         token = ""
     if not token:
         return j({"error": "spotify_not_connected"}, 503)
 
+    headers = {**_MUSIC_REQUEST_HEADERS, "Authorization": f"Bearer {token}"}
     try:
-        res = requests.get(f"{SPOTIFY_API_BASE}/me/player", headers={"Authorization": f"Bearer {token}"}, timeout=15)
+        res = requests.get(f"{SPOTIFY_API_BASE}/me/player", headers=headers, timeout=15)
         if res.status_code == 401:
             token = get_spotify_access_token(force_refresh=True)
             if token:
-                res = requests.get(f"{SPOTIFY_API_BASE}/me/player", headers={"Authorization": f"Bearer {token}"}, timeout=15)
+                headers["Authorization"] = f"Bearer {token}"
+                res = requests.get(f"{SPOTIFY_API_BASE}/me/player", headers=headers, timeout=15)
 
         item = None
         now_playing = False
@@ -2562,7 +2917,7 @@ def spotify(request: Request) -> JSONResponse:
         progress_ms = None
         recent_tracks: list[dict[str, Any]] = []
         if res.status_code == 200:
-            data = res.json() if res.content else {}
+            data = _safe_response_json(res)
             item = data.get("item") if isinstance(data.get("item"), dict) else None
             now_playing = bool(data.get("is_playing"))
             current_playback = bool(item)
@@ -2575,20 +2930,49 @@ def spotify(request: Request) -> JSONResponse:
                 history = recent_tracks[1:7]
                 payload = {"track": track_top, "recent": history}
                 cached_api_set("spotify", 3.0, 200, payload)
+                cached_api_set("spotify_stale", _MUSIC_STALE_TTL_SEC, 200, payload)
                 return j(payload)
             recent_res = requests.get(
                 f"{SPOTIFY_API_BASE}/me/player/recently-played?limit=7",
-                headers={"Authorization": f"Bearer {token}"},
+                headers=headers,
                 timeout=15,
             )
-            recent = recent_res.json() if recent_res.content else {}
+            recent = _safe_response_json(recent_res)
             if not recent_res.ok:
-                return j({"error": "spotify_recently_played_http_error", "status": recent_res.status_code}, 502)
+                is_rl = recent_res.status_code == 429
+                ttl = _retry_after_seconds(recent_res, default=60.0) if is_rl else (15.0 if recent_res.status_code >= 500 else 30.0)
+                return _music_error_response(
+                    "spotify",
+                    "spotify_stale",
+                    "spotify",
+                    "spotify_recently_played_http_error",
+                    "rate_limited" if is_rl else f"http_{recent_res.status_code}",
+                    ttl=ttl,
+                    upstream_status=recent_res.status_code,
+                    detail=_sanitize_upstream_error((recent.get("error") or {}).get("message") if isinstance(recent.get("error"), dict) else "", token),
+                    allow_stale=is_rl or recent_res.status_code >= 500,
+                    extra={"status": recent_res.status_code},
+                )
             items = recent.get("items") if isinstance(recent.get("items"), list) else []
             item = items[0].get("track") if items and isinstance(items[0], dict) and isinstance(items[0].get("track"), dict) else None
         else:
             err = "spotify_reauthorization_required" if res.status_code == 401 else "spotify_playback_http_error"
-            return j({"error": err, "status": res.status_code}, 502)
+            is_rl = res.status_code == 429
+            ttl = _retry_after_seconds(res, default=60.0) if is_rl else (15.0 if res.status_code >= 500 else 30.0)
+            body = _safe_response_json(res)
+            detail = _sanitize_upstream_error((body.get("error") or {}).get("message") if isinstance(body.get("error"), dict) else "", token)
+            return _music_error_response(
+                "spotify",
+                "spotify_stale",
+                "spotify",
+                err,
+                "rate_limited" if is_rl else f"http_{res.status_code}",
+                ttl=ttl,
+                upstream_status=res.status_code,
+                detail=detail,
+                allow_stale=is_rl or res.status_code >= 500,
+                extra={"status": res.status_code},
+            )
 
         track = _parse_spotify_track_item(
             item,
@@ -2603,9 +2987,20 @@ def spotify(request: Request) -> JSONResponse:
         ][:6]
         payload = {"track": track, "recent": history}
         cached_api_set("spotify", 3.0, 200, payload)
+        cached_api_set("spotify_stale", _MUSIC_STALE_TTL_SEC, 200, payload)
         return j(payload)
-    except Exception:
-        return j({"error": "spotify_failed"}, 502)
+    except Exception as exc:
+        detail = _sanitize_upstream_error(exc, token, SPOTIFY_CLIENT_SECRET)
+        return _music_error_response(
+            "spotify",
+            "spotify_stale",
+            "spotify",
+            "spotify_failed",
+            "request_failed",
+            ttl=15.0,
+            detail=f"{type(exc).__name__}: {detail}",
+            allow_stale=True,
+        )
 
 
 # ----------------------------- Twitch & Discord -----------------------------
@@ -3087,6 +3482,9 @@ def _og_fetch_live_track() -> dict[str, Any] | None:
                     }
         except Exception:
             pass
+    hit_lb = cached_api_get("listenbrainz")
+    if hit_lb and hit_lb[0] == 200 and isinstance(hit_lb[1], dict) and hit_lb[1].get("track"):
+        return hit_lb[1]["track"]
     hit_lfm = cached_api_get("lastfm")
     if hit_lfm and hit_lfm[0] == 200 and isinstance(hit_lfm[1], dict) and hit_lfm[1].get("track"):
         return hit_lfm[1]["track"]
