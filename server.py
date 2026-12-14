@@ -2208,7 +2208,9 @@ def _resolve_kino_ids(items: list[dict[str, Any]]) -> dict[str, str]:
     for kind, prop in (("movie", "P4947"), ("tv", "P4983")):
         ids = [row["id"].split("_")[-1] for row in items if row["id"].startswith(f"tmdb_{kind}_")]
         values = " ".join(f'"{value}"' for value in ids if re.fullmatch("[0-9]+", value))
-        if values:
+        if values and len(ids) == 1:
+            groups.append(f'{{ ?work wdt:{prop} {values} ; wdt:P2603 ?kp . BIND({values} AS ?id) BIND("{kind}" AS ?kind) }}')
+        elif values:
             groups.append(f'{{ VALUES ?id {{ {values} }} ?work wdt:{prop} ?id ; wdt:P2603 ?kp . BIND("{kind}" AS ?kind) }}')
     if not groups:
         return {}
