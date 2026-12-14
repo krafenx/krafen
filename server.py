@@ -71,6 +71,7 @@ from krafen_app.repositories.suggestions_repository import SuggestionsRepository
 from krafen_app.repositories.vod_repository import VodRepository
 from krafen_app.routes.admin import create_admin_router
 from krafen_app.routes.analytics import create_analytics_router, handle_http_telemetry
+from krafen_app.routes import members
 from krafen_app.routes.collections import create_collections_router
 from krafen_app.routes.vods import create_vods_router, vod_stream_result_to_response
 from krafen_app.security import csrf as _csrf_mod
@@ -1414,6 +1415,8 @@ def kv_set(key: str, value: Any) -> None:
 def init_auth_db() -> None:
     _kv_repo.init_schema_and_migrate(DATA_DIR)
     _auth_repo.init_schema()
+    with auth_db_connect() as conn:
+        members.init_schema(conn)
 
 
 def resolve_secret_key() -> str:
@@ -1625,7 +1628,7 @@ def init_db() -> None:
 
 # ----------------------------- Телеметрия и статистика (делегировано в krafen_app) -----------------------------
 
-_NOINDEX_PAGES = {"admin.html", "tasks.html", "kino.html", "404.html"}
+_NOINDEX_PAGES = {"account.html", "admin.html", "tasks.html", "kino.html", "404.html"}
 _fmt_short_day_ru = _analytics_svc_mod.fmt_short_day_ru
 IPINFO_URL_TEMPLATE = config.IPINFO_URL_TEMPLATE
 IPINFO_MAX_AGE_SEC = config.IPINFO_MAX_AGE_SEC
@@ -4415,6 +4418,16 @@ def resolve_static(full_path: str) -> Path | None:
     return path
 
 
+_MEMBER_RESERVED = {"api", "vods", "og", "recap", "danonshavods", *PROFILES}
+_MEMBER_RESERVED.update(path.stem.lower() for path in ROOT.glob("*.html"))
+_MEMBER_RESERVED.update(path.name.lower() for path in ROOT.iterdir() if path.is_dir())
+_MEMBER_RESERVED.update(path.strip("/").lower() for path in _STATIC_PAGE_REDIRECTS)
+
+app.include_router(members.create_router(
+    auth_db_connect, require_same_origin, require_admin, rate_limit, cookie_header, _MEMBER_RESERVED
+))
+
+
 @app.api_route("/{full_path:path}", methods=["GET", "HEAD"])
 def static_file(full_path: str, request: Request) -> Response:
     if not _SETTINGS.vod_enabled and full_path.rstrip("/") == "danonshavods":
@@ -4430,6 +4443,14 @@ def static_file(full_path: str, request: Request) -> Response:
         return RedirectResponse(dest, status_code=302 if is_external else 301)
 
     path = resolve_static(full_path)
+    username = full_path.rstrip("/").lower()
+    if not path and members.HANDLE.fullmatch(username) and username not in _MEMBER_RESERVED:
+        with auth_db_connect() as conn:
+            profile = members.visible_profile(conn, request, username)
+        if profile:
+            if full_path != username:
+                return RedirectResponse("/" + username, status_code=302)
+            path = ROOT / "account.html"
     if not path:
         accept = request.headers.get("accept", "")
         has_static_ext = bool(Path(full_path).suffix)

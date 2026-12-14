@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex, nofollow">
+    <title>Профиль · krafen</title>
+    <link rel="icon" href="/favicon.png">
+    <link rel="stylesheet" href="/fonts.css?v=11">
+    <link rel="stylesheet" href="/style.css?v=11">
+    <style nonce="__CSP_NONCE__">
+        [hidden] { display: none !important; }
+        .page-section { max-width: 760px; margin: auto; }
+        .glass { padding: clamp(20px,4vw,36px); margin-top: 24px; }
+        .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+        .field { display: block; margin: 20px 0; }
+        .field-label { display: block; margin-bottom: 8px; }
+        .kf-input, .kf-area { width: 100%; }
+        .page-display { font-size: clamp(46px,8vw,95px); }
+        h1, #bio, output { overflow-wrap: anywhere; }
+        #bio { white-space: pre-wrap; font-size: 18px; line-height: 1.65; }
+        #notice, output { display: block; margin-top: 16px; color: var(--silver-bright); }
+        #notice.error { color: #ffbaba; }
+        #invites p, .hint { margin: 12px 0 18px; color: var(--silver); }
+        input[type=checkbox] { accent-color: #ad2020; }
+    </style>
+    <script defer nonce="__CSP_NONCE__" src="/account.js?v=1"></script>
+</head>
+<body>
+    <div class="fog"></div><div class="vignette"></div><div class="grain"></div>
+    <nav class="topnav" aria-label="Навигация">
+        <a class="brand" href="/">kra<em>fen</em></a>
+        <a class="btn-action" href="/" id="back">← На главную</a>
+    </nav>
+    <main class="page-section">
+        <div class="sec-eyebrow" id="handle">Закрытая альфа</div>
+        <h1 class="page-display" id="heading">Профиль</h1>
+        <noscript>Для работы с профилем включи JavaScript.</noscript>
+        <p id="bio" class="glass no-lift" hidden></p>
+        <form class="glass no-lift" id="auth" method="post" hidden>
+            <div class="actions">
+                <button class="filter-pill active" id="login" type="button" aria-pressed="true">Вход</button>
+                <button class="filter-pill" id="register" type="button" aria-pressed="false">Регистрация</button>
+            </div>
+            <label class="field" id="invitation" hidden>
+                <span class="field-label">Код приглашения</span>
+                <input class="kf-input" name="code" autocomplete="off" maxlength="128" disabled>
+            </label>
+            <label class="field">
+                <span class="field-label">Имя пользователя</span>
+                <input class="kf-input" name="username" autocomplete="username" required pattern="[A-Za-z0-9_]{3,24}" maxlength="24" placeholder="username">
+            </label>
+            <label class="field">
+                <span class="field-label">Пароль</span>
+                <input class="kf-input" type="password" name="password" autocomplete="current-password" minlength="12" maxlength="256" required>
+            </label>
+            <p class="hint" id="rules" hidden>Имя — от 3 до 24 латинских букв, цифр или знаков _. Пароль — от 12 символов.</p>
+            <button class="btn-primary" id="enter">Войти</button>
+        </form>
+        <form class="glass no-lift" id="edit" method="post" hidden>
+            <label class="field">
+                <span class="field-label">Отображаемое имя</span>
+                <input class="kf-input" name="display_name" maxlength="60" required>
+            </label>
+            <label class="field">
+                <span class="field-label">О себе</span>
+                <textarea class="kf-area" name="bio" maxlength="500" rows="4"></textarea>
+            </label>
+            <label class="field"><input type="checkbox" name="public"> Показывать профиль всем по ссылке</label>
+            <div class="actions">
+                <button class="btn-primary">Сохранить</button>
+                <a class="btn-action" id="preview">Моя страница ↗</a>
+                <button class="btn-action" type="button" id="logout">Выйти</button>
+            </div>
+        </form>
+        <section class="glass no-lift" id="invites" hidden>
+            <h2>Приглашения</h2>
+            <p>Передай другу адрес страницы регистрации и одноразовый код. Он действует 48 часов.</p>
+            <a class="btn-action" href="/account#register" id="signup-link"></a>
+            <button class="btn-primary sm" id="issue">Создать код</button>
+            <output id="code"></output>
+        </section>
+        <p role="status" id="notice">Загрузка…</p>
+    </main>
+</body>
+</html>
