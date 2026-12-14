@@ -230,6 +230,7 @@ class AdminService:
                 },
                 "by_status": {
                     "watched": sum(1 for i in wl_items if i.get("status") == "watched"),
+                    "watching": sum(1 for i in wl_items if i.get("status") == "watching"),
                     "planned": sum(1 for i in wl_items if i.get("status") == "planned"),
                     "dropped": sum(1 for i in wl_items if i.get("status") == "dropped"),
                 },

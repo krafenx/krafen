@@ -77,10 +77,11 @@
             color: rgba(160, 160, 160, .3); text-transform: uppercase;
         }
         .card-overlay {
+            overflow-y: auto;
             position: absolute; inset: 0;
             background: rgba(5, 5, 5, .82);
             backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
-            display: flex; flex-direction: column; justify-content: center; gap: 7px;
+            display: flex; flex-direction: column; justify-content: safe center; gap: 7px;
             padding: 14px;
             opacity: 0; pointer-events: none;
             transition: opacity .25s var(--ease);
@@ -96,6 +97,10 @@
             background: rgba(12, 12, 15, .85); border: 1px solid rgba(160, 160, 160, .24);
             color: var(--silver-bright); cursor: pointer; transition: all .2s var(--ease);
         }
+        .status-badge.watching, .stat-chip.watching, .ov-btn.watching, .add-mini.watching {
+            color: #93c5fd; border-color: rgba(96, 165, 250, .4);
+        }
+        .ov-btn.watching:hover, .add-mini.watching:hover { background: rgba(59, 130, 246, .22); color: #fff; }
         .ov-btn.watched { color: #86efac; border-color: rgba(34, 197, 94, .4); }
         .ov-btn.watched:hover { background: rgba(22, 163, 74, .22); color: #fff; }
         .ov-btn.planned { color: var(--silver-bright); border-color: rgba(160, 160, 160, .35); }
@@ -324,6 +329,7 @@
                     <div class="filter-group" id="status-filters">
                         <button class="filter-pill active" type="button" data-status="all">Все</button>
                         <button class="filter-pill" type="button" data-status="watched">Просмотрено</button>
+                        <button class="filter-pill" type="button" data-status="watching">Смотрю</button>
                         <button class="filter-pill" type="button" data-status="planned">Планирую</button>
                         <button class="filter-pill" type="button" data-status="dropped">Брошено</button>
                     </div>

@@ -5,8 +5,8 @@
 })(() => {
     const { escapeHTML, proxyImgUrl, toast, smoothSwap, openModal, closeModal, bindModalDismiss, createAdminController, addTag, collectTags, normalizeTags, exportCollection, sanitizeItems, TAG_LIMIT, TAG_MAX_LEN, profileFetch, profilePath } = window.KrafenUI;
 
-    const STATUS_LABEL = { watched: 'Просмотрено', planned: 'Планирую', dropped: 'Брошено' };
-    const STATUS_BADGE = { watched: 'ok', planned: 'muted', dropped: 'crimson' };
+    const STATUS_LABEL = { watched: 'Просмотрено', watching: 'Смотрю', planned: 'Планирую', dropped: 'Брошено' };
+    const STATUS_BADGE = { watched: 'ok', watching: 'watching', planned: 'muted', dropped: 'crimson' };
     const TYPE_LABEL = { movie: 'Фильм', series: 'Сериал', anime: 'Аниме' };
 
     const REVIEW_LIMIT = 5000;
@@ -125,6 +125,7 @@
     function updateStats() {
         const total = list.length;
         const watched = list.filter((i) => i.status === 'watched').length;
+        const watching = list.filter((i) => i.status === 'watching').length;
         const planned = list.filter((i) => i.status === 'planned').length;
         const dropped = list.filter((i) => i.status === 'dropped').length;
         const rated = list.filter((i) => itemRating(i) > 0);
@@ -134,6 +135,7 @@
         document.getElementById('stats-row').innerHTML = `
             <span class="stat-chip"><strong>${total}</strong> всего</span>
             <span class="stat-chip watched"><strong>${watched}</strong> просмотрено</span>
+            <span class="stat-chip watching"><strong>${watching}</strong> смотрю</span>
             <span class="stat-chip"><strong>${planned}</strong> планирую</span>
             <span class="stat-chip dropped"><strong>${dropped}</strong> брошено</span>
             <span class="stat-chip"><strong>★ ${avg ? avg.toFixed(1) : '—'}</strong> средний балл</span>
@@ -182,6 +184,7 @@
                     <div class="card-overlay">
                         <button class="ov-btn review" type="button" data-card-action="review" data-id="${id}">${hasReview ? 'Рецензия ✎' : 'Оценить ★'}</button>
                         <button class="ov-btn watched" type="button" data-card-action="status" data-id="${id}" data-status="watched">Просмотрено</button>
+                        <button class="ov-btn watching" type="button" data-card-action="status" data-id="${id}" data-status="watching">Смотрю</button>
                         <button class="ov-btn planned" type="button" data-card-action="status" data-id="${id}" data-status="planned">Планирую</button>
                         <button class="ov-btn dropped" type="button" data-card-action="status" data-id="${id}" data-status="dropped">Брошено</button>
                         <button class="ov-btn remove" type="button" data-card-action="remove" data-id="${id}">Удалить</button>
@@ -456,6 +459,7 @@
                         </div>
                         <div class="search-actions">
                             <button class="add-mini watched" type="button" data-search-index="${idx}" data-status="watched">Смотрел + рецензия</button>
+                            <button class="add-mini watching" type="button" data-search-index="${idx}" data-status="watching">Смотрю</button>
                             <button class="add-mini planned" type="button" data-search-index="${idx}" data-status="planned">Планирую</button>
                             <button class="add-mini dropped" type="button" data-search-index="${idx}" data-status="dropped">Брошено</button>
                         </div>

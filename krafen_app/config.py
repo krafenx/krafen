@@ -53,7 +53,7 @@ PROFILES: dict[str, dict[str, Any]] = {
 }
 
 VALID_TYPES = {"anime", "movie", "series"}
-VALID_STATUSES = {"watched", "planned", "dropped"}
+VALID_STATUSES = {"watched", "watching", "planned", "dropped"}
 VALID_GAME_STATUSES = {"completed", "playing", "dropped", "wishlist", "paused"}
 VALID_SETUP_SECTIONS = {"pc", "gear"}
 VALID_SETUP_ICONS = {
