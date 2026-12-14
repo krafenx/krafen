@@ -8,7 +8,8 @@ import time
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from krafen_app.config import DEFAULT_PROFILE
+from krafen_app.config import DEFAULT_PROFILE, LIST_SPECS
+from krafen_app.repositories.collections_repository import ensure_columns
 
 COOKIE = "kf_member"
 SESSION_TTL = 14 * 86400
@@ -36,6 +37,9 @@ def init_schema(conn):
             expires INTEGER NOT NULL
         );
     """)
+    ensure_columns(conn, "members", (("collection_key", "TEXT"),))
+    conn.execute("UPDATE members SET collection_key=lower(hex(randomblob(16))) WHERE collection_key IS NULL")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS member_collection_key ON members(collection_key)")
 
 
 def digest(value):
@@ -71,13 +75,15 @@ def field(body, name, limit):
 
 def visible_profile(conn, request, username):
     viewer = current(conn, request)
+    viewer_id = viewer["id"] if viewer else None
     return conn.execute(
-        "SELECT username, display_name, bio FROM members WHERE username=? AND (public=1 OR id=?)",
-        (username.lower(), viewer["id"] if viewer else None),
+        "SELECT username, display_name, bio, collection_key, id IS ? AS editable "
+        "FROM members WHERE username=? AND (public=1 OR id=?)",
+        (viewer_id, username.lower(), viewer_id),
     ).fetchone()
 
 
-def create_router(connect, same_origin, require_admin, rate_limit, cookie_header, reserved):
+def create_router(connect, same_origin, require_admin, rate_limit, cookie_header, reserved, collections):
     router = APIRouter(prefix="/api/members")
 
     @router.post("/invites")
@@ -117,8 +123,8 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
                 if not consumed.rowcount:
                     raise HTTPException(400, "invalid_invite")
                 created = conn.execute(
-                    "INSERT INTO members(username, display_name, salt, password_hash) "
-                    "VALUES (?,?,?,?) ON CONFLICT(username) DO NOTHING",
+                    "INSERT INTO members(username, display_name, salt, password_hash, collection_key) "
+                    "VALUES (?,?,?,?,lower(hex(randomblob(16)))) ON CONFLICT(username) DO NOTHING",
                     (username, username, salt, hashed),
                 )
                 if not created.rowcount:
@@ -179,6 +185,43 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
             row = visible_profile(conn, request, username)
         if not row:
             raise HTTPException(404, "missing")
-        return reply(member=dict(row))
+        return reply(member={key: row[key] for key in ("username", "display_name", "bio")})
+
+    @router.get("/{username}/collections/{name}")
+    def read_collection(username: str, name: str, request: Request):
+        if name not in LIST_SPECS:
+            raise HTTPException(404, "missing")
+        with connect() as conn:
+            profile = visible_profile(conn, request, username)
+            if not profile:
+                raise HTTPException(404, "missing")
+        state = collections.read_list(name, owner="member:" + profile["collection_key"])
+        return reply(profile=profile["username"], **state)
+
+    @router.put("/{username}/collections/{name}")
+    def save_collection(username: str, name: str, request: Request, body: dict):
+        same_origin(request)
+        if name not in LIST_SPECS:
+            raise HTTPException(404, "missing")
+        rate_limit(request, "member_write", 60, 60)
+        with connect() as conn:
+            profile = visible_profile(conn, request, username)
+            if not profile or not profile["editable"]:
+                raise HTTPException(401, "signed_out")
+            key = profile["collection_key"]
+        revision = body.get("revision")
+        items = body.get("items")
+        if type(revision) is not int or revision < 0 or not isinstance(items, list):
+            raise HTTPException(422, "invalid_collection")
+        if len(items) > LIST_SPECS[name]["max_items"]:
+            raise HTTPException(422, "collection_full")
+        cleaned = collections.normalize_items(name, items)
+        if len({item["id"] for item in cleaned}) != len(items):
+            raise HTTPException(422, "invalid_items")
+        ok, state = collections.update_list_atomic(name, revision, cleaned, owner="member:" + key)
+        if not ok:
+            return JSONResponse({"error": "revision_conflict", **state}, status_code=409,
+                                headers={"Cache-Control": "no-store"})
+        return reply(ok=True, **state)
 
     return router

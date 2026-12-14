@@ -13,6 +13,7 @@
         .page-section { max-width: 760px; margin: auto; }
         .glass { padding: clamp(20px,4vw,36px); margin-top: 24px; }
         .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+        #collections { margin-top: 24px; }
         .field { display: block; margin: 20px 0; }
         .field-label { display: block; margin-bottom: 8px; }
         .kf-input, .kf-area { width: 100%; }
@@ -24,7 +25,7 @@
         #invites p, .hint { margin: 12px 0 18px; color: var(--silver); }
         input[type=checkbox] { accent-color: #ad2020; }
     </style>
-    <script defer nonce="__CSP_NONCE__" src="/account.js?v=1"></script>
+    <script defer nonce="__CSP_NONCE__" src="/account.js?v=2"></script>
 </head>
 <body>
     <div class="fog"></div><div class="vignette"></div><div class="grain"></div>
@@ -36,6 +37,12 @@
         <div class="sec-eyebrow" id="handle">Закрытая альфа</div>
         <h1 class="page-display" id="heading">Профиль</h1>
         <noscript>Для работы с профилем включи JavaScript.</noscript>
+        <nav class="actions" id="collections" aria-label="Коллекции" hidden>
+            <a class="btn-action" data-section="watchlist">Watchlist</a>
+            <a class="btn-action" data-section="gamelist">Gamelist</a>
+            <a class="btn-action" data-section="wishlist">Wishlist</a>
+            <a class="btn-action" data-section="setup">Setup</a>
+        </nav>
         <p id="bio" class="glass no-lift" hidden></p>
         <form class="glass no-lift" id="auth" method="post" hidden>
             <div class="actions">
@@ -66,7 +73,7 @@
                 <span class="field-label">О себе</span>
                 <textarea class="kf-area" name="bio" maxlength="500" rows="4"></textarea>
             </label>
-            <label class="field"><input type="checkbox" name="public"> Показывать профиль всем по ссылке</label>
+            <label class="field"><input type="checkbox" name="public"> Показывать профиль и все четыре коллекции всем по ссылке</label>
             <div class="actions">
                 <button class="btn-primary">Сохранить</button>
                 <a class="btn-action" id="preview">Моя страница ↗</a>

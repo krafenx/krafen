@@ -1764,7 +1764,9 @@ def _max_body_bytes_for_path(path: str) -> int:
         return _MAX_BODY_RESTORE
     if path.startswith("/api/admin"):
         return _MAX_BODY_ADMIN
-    if path in _COLLECTION_PUT_PATHS:
+    if path in _COLLECTION_PUT_PATHS or (
+        path.startswith("/api/members/") and "/collections/" in path
+    ):
         return _MAX_BODY_COLLECTION
     if path.startswith("/api/vods/") and path.endswith("/thumb"):
         return _MAX_BODY_THUMB
@@ -4424,7 +4426,7 @@ _MEMBER_RESERVED.update(path.name.lower() for path in ROOT.iterdir() if path.is_
 _MEMBER_RESERVED.update(path.strip("/").lower() for path in _STATIC_PAGE_REDIRECTS)
 
 app.include_router(members.create_router(
-    auth_db_connect, require_same_origin, require_admin, rate_limit, cookie_header, _MEMBER_RESERVED
+    auth_db_connect, require_same_origin, require_admin, rate_limit, cookie_header, _MEMBER_RESERVED, _collections_service
 ))
 
 
@@ -4443,14 +4445,18 @@ def static_file(full_path: str, request: Request) -> Response:
         return RedirectResponse(dest, status_code=302 if is_external else 301)
 
     path = resolve_static(full_path)
-    username = full_path.rstrip("/").lower()
-    if not path and members.HANDLE.fullmatch(username) and username not in _MEMBER_RESERVED:
+    member_collection = None
+    username, separator, section = full_path.rstrip("/").lower().partition("/")
+    member_route = not separator or section in LIST_SPECS
+    if not path and member_route and members.HANDLE.fullmatch(username) and username not in _MEMBER_RESERVED:
         with auth_db_connect() as conn:
             profile = members.visible_profile(conn, request, username)
         if profile:
-            if full_path != username:
-                return RedirectResponse("/" + username, status_code=302)
-            path = ROOT / "account.html"
+            canonical = username + separator + section
+            if full_path != canonical:
+                return RedirectResponse("/" + canonical, status_code=302)
+            member_collection = section or None
+            path = ROOT / ((section or "account") + ".html")
     if not path:
         accept = request.headers.get("accept", "")
         has_static_ext = bool(Path(full_path).suffix)
@@ -4470,6 +4476,12 @@ def static_file(full_path: str, request: Request) -> Response:
         status = 404 if path.name.lower() == "404.html" else 200
         nonce = b64url(secrets.token_bytes(16))
         body = path.read_text(encoding="utf-8", errors="replace").replace("__CSP_NONCE__", nonce)
+        if member_collection:
+            editable = "true" if profile["editable"] else "false"
+            body = body.replace("<html ", f'<html data-member="{username}" data-edit="{editable}" ', 1)
+            body = body.replace("/app.js?v=11", "/app.js?v=members1")
+            body = body.replace("https://krafen.me/" + section, f"https://krafen.me/{username}/{section}")
+            body = body.replace(" krafen —", f" {username} —")
         if path == ROOT / "index.html":
             body = body.replace("__SPOTIFY_PLAYBACK__", "on" if _admin_service.spotify_playback_enabled() else "off")
         if not _SETTINGS.vod_enabled and path.name in {"danonsha.html", "admin.html", "wrapped.html"}:
@@ -4481,7 +4493,9 @@ def static_file(full_path: str, request: Request) -> Response:
         }
         # Панель управления, личный профиль и служебные страницы не индексируются.
         relative = path.relative_to(ROOT).as_posix()
-        if path.name.lower() in _NOINDEX_PAGES or relative.startswith("danonsha/"):
+        if member_collection or path.name == "account.html":
+            headers["Cache-Control"] = "private, no-store"
+        if member_collection or path.name.lower() in _NOINDEX_PAGES or relative.startswith("danonsha/"):
             headers["X-Robots-Tag"] = "noindex, nofollow"
         headers.update(
             security_headers(

@@ -72,7 +72,7 @@ byId('edit').onsubmit = event => {
     body.public = form.elements.public.checked;
     perform(form.querySelector('button'), async () => {
         await api('me', 'PUT', body);
-        notice(body.public ? 'Профиль доступен по ссылке.' : 'Профиль виден только тебе.');
+        notice(body.public ? 'Профиль и коллекции доступны по ссылке.' : 'Профиль и коллекции видны только тебе.');
     });
 };
 
@@ -85,10 +85,19 @@ byId('issue').onclick = () => perform(byId('issue'), async () => {
     byId('code').textContent = data.code;
 });
 
+function showCollections(username) {
+    const nav = byId('collections');
+    for (const link of nav.querySelectorAll('[data-section]')) {
+        link.href = '/' + username + '/' + link.dataset.section;
+    }
+    nav.hidden = false;
+}
+
 async function load() {
     const slug = location.pathname.split('/')[1].toLowerCase();
     if (!['account', 'account.html'].includes(slug)) {
         const { member } = await api('profile/' + encodeURIComponent(slug));
+        showCollections(member.username);
         byId('heading').textContent = member.display_name;
         document.title = member.display_name + ' · krafen';
         byId('handle').textContent = '/' + member.username;
@@ -102,6 +111,7 @@ async function load() {
 
     const { member } = await api('me');
     if (member) {
+        showCollections(member.username);
         const form = byId('edit');
         form.elements.display_name.value = member.display_name;
         form.elements.bio.value = member.bio;

@@ -29,6 +29,8 @@
     // Профиль берётся из адреса: /danonsha/* — личный профиль, всё остальное — основной.
     // Через заголовок X-Krafen-Profile сервер понимает, чью коллекцию читать и чью
     // сессию проверять; у каждого профиля своя cookie.
+    const member = document.documentElement.dataset.member;
+    const collectionPath = /^\/(watchlist|gamelist|wishlist|setup)$/;
     const PAGE_PROFILE = (location.pathname === '/danonsha' || location.pathname.startsWith('/danonsha/'))
         ? 'danonsha'
         : 'krafen';
@@ -53,6 +55,11 @@
     }
 
     function profileFetch(url, options = {}) {
+        if (member && url.startsWith('/api/') && collectionPath.test(url.slice(4))) {
+            return fetch('/api/members/' + member + '/collections' + url.slice(4), {
+                ...options, credentials: 'same-origin', cache: 'no-store'
+            });
+        }
         const headers = new Headers(options.headers || {});
         headers.set('X-Krafen-Profile', activeProfile);
         return fetch(url, { ...options, headers, credentials: 'same-origin' });
@@ -693,7 +700,48 @@
     }
 
     /* ---------- единый менеджер админ-сессии ---------- */
+    function memberEditor(onChange) {
+        let editing = false;
+        const home = '/' + member;
+        document.querySelectorAll('.topnav .links a, .mobile-nav a').forEach(link => {
+            if (collectionPath.test(link.pathname)) link.href = home + link.pathname;
+            else if (link.pathname === '/') {
+                link.href = home;
+                link.textContent = 'Профиль';
+            } else if (link.pathname === '/danonsha') {
+                link.href = '/account';
+                link.textContent = 'Кабинет';
+            }
+        });
+        document.querySelectorAll('#lock-btn, #modal-admin, a[href^="/api/card/"], a[href^="/suggest"]').forEach(el => el.remove());
+        const bar = document.getElementById('admin-bar');
+        const account = document.createElement('a');
+        account.className = 'btn-action';
+        account.href = '/account';
+        account.textContent = 'Мой кабинет';
+        bar?.replaceChildren('Редактирование коллекции', account);
+        const heading = document.querySelector('.page-header-row .sec-eyebrow');
+        if (heading) heading.textContent = home + ' · ' + heading.textContent;
+        const footer = document.querySelector('.foot-name');
+        if (footer) footer.textContent = member;
+        window.addEventListener('pageshow', event => {
+            if (event.persisted) location.reload();
+        });
+        function setAdmin(value) {
+            editing = value && document.documentElement.dataset.edit === 'true';
+            document.body.classList.toggle('is-admin', editing);
+            onChange?.(editing);
+        }
+        return {
+            isAdmin: () => editing,
+            setAdmin,
+            check() {},
+            collectionLoaded: () => setAdmin(true)
+        };
+    }
+
     function createAdminController({ onChange } = {}) {
+        if (member) return memberEditor(onChange);
         let active = false;
         const lockBtn = document.getElementById('lock-btn');
         const logoutBtn = document.getElementById('admin-logout-btn');
@@ -1217,7 +1265,10 @@
                 busy = false;
             }
         }
-        save.loaded = rows => { base = structuredClone(rows); };
+        save.loaded = rows => {
+            base = structuredClone(rows);
+            admin.collectionLoaded?.();
+        };
         return save;
     }
 
