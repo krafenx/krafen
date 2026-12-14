@@ -25,7 +25,7 @@ from krafen_app.config import DEFAULT_PROFILE, LIST_SPECS, MSK_TZ
 from krafen_app.repositories.db import verify_sqlite_file
 from krafen_app.security.url_safety import text
 
-CODE_PREFIXES = ("danonsha/", "krafen_app/", "recorder/", "tests/", "images/")
+CODE_PREFIXES = ("fonts/", "danonsha/", "krafen_app/", "recorder/", "tests/", "images/")
 BACKUP_SKIP_DIRS = {
     ".git",
     ".venv",

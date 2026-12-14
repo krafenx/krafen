@@ -36,6 +36,21 @@ class BackupTests(unittest.TestCase):
             tg_backup_daily_provider=lambda: True, now_fn=lambda: self.now,
         )
 
+    def test_font_assets_survive_restore(self):
+        assets = {
+            "fonts.css": b'@font-face { src: url("/fonts/example.woff2"); }',
+            "fonts/example.woff2": b"wOF2-test",
+            "fonts/example-LICENSE.txt": b"license",
+        }
+        (self.root / "fonts").mkdir()
+        for name, content in assets.items():
+            (self.root / name).write_bytes(content)
+        archive = self.service.build_full_server_backup_zip()
+        dest = self.root.parent / "restored-fonts"
+        self.service.restore_from_zip(archive, target_root=dest)
+        for name, content in assets.items():
+            self.assertEqual((dest / name).read_bytes(), content)
+
     def test_roundtrip(self):
         for size in (29, 30, 31):
             with self.subTest(mib=size), closing(sqlite3.connect(self.db)) as con:
