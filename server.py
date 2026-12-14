@@ -2546,6 +2546,60 @@ def _load_lastfm() -> JSONResponse:
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
 
+def _recent_spotify_track(track_id: str) -> bool:
+    for source in ("listenbrainz_stale", "spotify_stale"):
+        hit = cached_api_get(source)
+        if not hit:
+            continue
+        data = hit[1]
+        for item in [data.get("track"), *(data.get("recent") or [])]:
+            if item and re.fullmatch(
+                rf"https://open\.spotify\.com/(?:intl-[a-z]{{2}}/)?track/{track_id}/?(?:[?#].*)?",
+                item.get("url") or "",
+            ):
+                return True
+    return False
+
+
+_cover_locks = [threading.Lock() for _ in range(16)]
+
+
+@app.get("/api/music-cover/{track_id}")
+def music_cover(track_id: str, request: Request) -> Response:
+    """Resolve missing artwork lazily, without blocking the music status poll."""
+    rate_limit(request, "music_cover", 90, 60)
+    if not re.fullmatch(r"[a-zA-Z0-9]{22}", track_id):
+        return Response(status_code=404)
+    key = f"music_cover:{track_id}"
+    with _cover_locks[hash(track_id) % len(_cover_locks)]:
+        hit = cached_api_get(key)
+        if hit:
+            image = hit[1].get("image")
+        else:
+            if not _recent_spotify_track(track_id):
+                return Response(status_code=404)
+            image = None
+            try:
+                result = requests.get(
+                    "https://open.spotify.com/oembed",
+                    params={"url": f"https://open.spotify.com/track/{track_id}"},
+                    timeout=(2, 3),
+                )
+                if result.status_code == 200:
+                    body = result.json()
+                    thumb = body.get("thumbnail_url") if isinstance(body, dict) else None
+                    if isinstance(thumb, str) and re.fullmatch(
+                        r"https://(?:i\.scdn\.co|[a-z0-9.-]+\.spotifycdn\.com)/image/[a-zA-Z0-9_-]+", thumb
+                    ):
+                        image = thumb
+            except (requests.RequestException, ValueError):
+                pass
+            cached_api_set(key, 21600 if image else 60, 200 if image else 404, {"image": image})
+    if not image:
+        return Response(status_code=404, headers={"Cache-Control": "no-store"})
+    return RedirectResponse(image, status_code=302, headers={"Cache-Control": "public, max-age=3600"})
+
+
 def _parse_listenbrainz_listen(
     raw_listen: Any,
     *,
@@ -2562,7 +2616,7 @@ def _parse_listenbrainz_listen(
     if not track_name:
         return None
 
-    release_mbid = text(mbid_map.get("release_mbid") or additional.get("release_mbid"), 64)
+    release_mbid = text(mbid_map.get("caa_release_mbid") or mbid_map.get("release_mbid") or additional.get("release_mbid"), 64)
     recording_mbid = text(mbid_map.get("recording_mbid") or additional.get("recording_mbid"), 64)
 
     image = clean_url(additional.get("cover_art_url") or additional.get("image_url"))

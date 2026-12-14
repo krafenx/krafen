@@ -17,6 +17,29 @@ const assert = require('node:assert/strict');
                 return route.fulfill({path:file});
             return route.fulfill({json:{items:[], revision:1}});
         });
+        // Artwork should survive repeated polling and late events from old tracks.
+        let song = {name:'One',url:'https://open.spotify.com/track/' + 'A'.repeat(22)};
+        await page.route('**/api/spotify', r => r.fulfill({json:{
+            track:song, recent:[{name:'Broken',image:'https://site.test/missing-cover'}]
+        }}));
+        await page.route('**/api/music-cover/*', r => r.fulfill({path:'icon-192.png'}));
+        await page.route('**/missing-cover', r => r.fulfill({status:404}));
+        await page.goto('https://site.test/index.html');
+        await page.waitForFunction(() => document.querySelector('#music-art-container img')?.naturalWidth > 0);
+        await page.click('#music-history-toggle');
+        await page.waitForFunction(() => document.querySelector('.music-history-art')?.textContent === '♪');
+        const oldArt = await page.locator('#music-art-container img').elementHandle();
+        const repoll = () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+        await Promise.all([page.waitForResponse('**/api/spotify'), repoll()]);
+        await page.evaluate(() => new Promise(requestAnimationFrame));
+        assert(await oldArt.evaluate(img => img.isConnected));
+        song = {name:'Two',url:'https://open.spotify.com/track/' + 'B'.repeat(22)};
+        await repoll();
+        await page.waitForFunction(() => document.querySelector('#music-blur').style.backgroundImage.includes('BBBB'));
+        await oldArt.evaluate(img => img.dispatchEvent(new Event('error')));
+        assert(await page.locator('#music-art-container img').evaluate(img => img.naturalWidth > 0));
+        await page.unroute('**/api/spotify');
+        console.log('Passed music covers and history fallback');
         // A delayed font must not resize the brand after the first frame.
         await page.setViewportSize({width:390,height:844});
         await page.route('**/*.woff2', async route => {

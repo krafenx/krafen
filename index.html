@@ -658,6 +658,45 @@
                     `${Math.floor((totalSecs % 3600) / 60)}м ${totalSecs % 60}с`;
             }
 
+            function showArtwork(container, track, blur = null) {
+                const direct = window.KrafenUI.safeHttpUrl(track.image);
+                const sources = [window.KrafenUI.proxyImgUrl(direct)];
+                if (direct && direct.startsWith('https://')) sources.push(direct);
+                const match = /^https:\/\/open\.spotify\.com\/(?:intl-[a-z]{2}\/)?track\/([a-zA-Z0-9]{22})(?:[/?#]|$)/.exec(track.url || '');
+                if (match) sources.push('/api/music-cover/' + match[1]);
+                const urls = [...new Set(sources.filter(Boolean))];
+                const key = JSON.stringify(urls);
+                if (container.dataset.imgSrc === key && Date.now() < (Number(container.dataset.retryAt) || Infinity)) return;
+                container.dataset.imgSrc = key;
+                delete container.dataset.retryAt;
+                if (blur) blur.style.backgroundImage = 'none';
+                container.textContent = '♪';
+                if (!urls.length) return;
+
+                const img = new Image();
+                img.alt = '';
+                img.decoding = 'async';
+                if (!blur) img.loading = 'lazy';
+                img.style.opacity = '0';
+                img.referrerPolicy = 'no-referrer';
+                img.onload = () => {
+                    if (!img.isConnected || img.parentNode !== container) return;
+                    img.style.opacity = '1';
+                    if (blur) blur.style.backgroundImage = 'url(' + JSON.stringify(img.src) + ')';
+                };
+                img.onerror = () => {
+                    if (!img.isConnected || img.parentNode !== container) return;
+                    if (urls.length) {
+                        img.src = urls.shift();
+                        return;
+                    }
+                    container.textContent = '♪';
+                    container.dataset.retryAt = String(Date.now() + 60000);
+                };
+                container.replaceChildren(img);
+                img.src = urls.shift();
+            }
+
             async function fetchMusic() {
                 const artContainer = document.getElementById('music-art-container');
                 const trackName = document.getElementById('track-name');
@@ -709,29 +748,11 @@
                         blurBg.style.backgroundImage = 'none';
                         artContainer.dataset.imgSrc = '';
                         artContainer.textContent = '—';
+                        renderMusicHistory([]);
                         return;
                     }
 
-                    const safeTrackImage = window.KrafenUI.proxyImgUrl(track.image);
-                    if (safeTrackImage) {
-                        if (artContainer.dataset.imgSrc !== safeTrackImage) {
-                            artContainer.dataset.imgSrc = safeTrackImage;
-                            artContainer.innerHTML = `<img src="${escapeHTML(safeTrackImage)}" alt="Обложка" decoding="async">`;
-                            const artImg = artContainer.querySelector('img');
-                            if (artImg) {
-                                artImg.addEventListener('error', () => {
-                                    artContainer.dataset.imgSrc = '';
-                                    artContainer.textContent = '♪';
-                                    blurBg.style.backgroundImage = 'none';
-                                }, { once: true });
-                            }
-                            blurBg.style.backgroundImage = `url(${JSON.stringify(safeTrackImage)})`;
-                        }
-                    } else {
-                        artContainer.dataset.imgSrc = '';
-                        artContainer.textContent = '♪';
-                        blurBg.style.backgroundImage = 'none';
-                    }
+                    showArtwork(artContainer, track, blurBg);
 
                     trackName.textContent = track.name || 'Неизвестный трек';
                     trackArtist.textContent = track.artist || 'Неизвестный исполнитель';
@@ -801,18 +822,31 @@
                     toggleBtn.hidden = true;
                     box.hidden = true;
                     box.innerHTML = '';
+                    delete box.dataset.tracks;
+                    toggleBtn.classList.remove('open');
+                    toggleBtn.setAttribute('aria-expanded', 'false');
+                    toggleBtn.textContent = 'История ▾';
                     return;
                 }
                 toggleBtn.hidden = false;
+                const signature = JSON.stringify(list.map(t => [t.name, t.artist, t.url, t.image, t.playedAt]));
+                if (box.dataset.tracks === signature) {
+                    box.querySelectorAll('.music-history-art').forEach((el, i) => showArtwork(el, list[i]));
+                    box.querySelectorAll('.music-history-row').forEach((row, i) => {
+                        const time = row.querySelector('.music-history-time');
+                        if (time) time.textContent = fmtPlayedAgo(list[i].playedAt);
+                    });
+                    return;
+                }
+                box.dataset.tracks = signature;
                 box.innerHTML = list.map((item) => {
-                    const imgUrl = window.KrafenUI.proxyImgUrl(item.image);
                     const safeHref = window.KrafenUI.safeHttpUrl(item.url);
                     const tag = safeHref ? 'a' : 'div';
                     const hrefAttr = safeHref ? ` href="${escapeHTML(safeHref)}" target="_blank" rel="noopener noreferrer"` : '';
                     const ago = fmtPlayedAgo(item.playedAt);
                     return `
                         <${tag} class="music-history-row"${hrefAttr}>
-                            <div class="music-history-art">${imgUrl ? `<img src="${escapeHTML(imgUrl)}" alt="" loading="lazy" decoding="async">` : '♪'}</div>
+                            <div class="music-history-art" aria-hidden="true">♪</div>
                             <div class="music-history-meta">
                                 <div class="music-history-name">${escapeHTML(item.name || 'Трек')}</div>
                                 <div class="music-history-artist">${escapeHTML(item.artist || 'Исполнитель')}</div>
@@ -820,6 +854,7 @@
                             ${ago ? `<span class="music-history-time">${escapeHTML(ago)}</span>` : ''}
                         </${tag}>`;
                 }).join('');
+                box.querySelectorAll('.music-history-art').forEach((el, i) => showArtwork(el, list[i]));
             }
 
             const musicHistoryToggle = document.getElementById('music-history-toggle');

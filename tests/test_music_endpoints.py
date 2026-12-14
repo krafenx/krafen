@@ -68,6 +68,32 @@ class MusicEndpointsTests(unittest.TestCase):
         server._api_cache.clear()
         server._rate_limiter.clear()
 
+    def test_missing_art_resolved_by_exact_track_and_cached(self):
+        track_id = "A" * 22
+        url = "https://open.spotify.com/track/" + track_id
+        art = "https://image-cdn-fa.spotifycdn.com/image/ab67616d00001e02example"
+        req = _fake_request("/api/music-cover/" + track_id)
+        with mock.patch.object(server.requests, "get", return_value=_FakeResponse(200, {"thumbnail_url": art})) as get:
+            self.assertEqual(server.music_cover(track_id, req).status_code, 404)
+            get.assert_not_called()
+            server.cached_api_set("listenbrainz_stale", 900, 200, {"recent": [{"url": url + "?si=example"}]})
+            for _ in range(2):
+                response = server.music_cover(track_id, req)
+                self.assertEqual(response.status_code, 302)
+                self.assertEqual(response.headers["location"], art)
+            get.assert_called_once()
+            self.assertEqual(get.call_args.kwargs["params"], {"url": url})
+
+    def test_cover_timeout_is_cached_separately_from_music(self):
+        track_id = "B" * 22
+        track = {"url": "https://open.spotify.com/track/" + track_id}
+        server.cached_api_set("spotify_stale", 900, 200, {"track": track})
+        with mock.patch.object(server.requests, "get", side_effect=requests.Timeout()) as get:
+            for _ in range(2):
+                self.assertEqual(server.music_cover(track_id, _fake_request()).status_code, 404)
+            get.assert_called_once()
+        self.assertEqual(server.cached_api_get("spotify_stale")[1]["track"], track)
+
     def test_lastfm_missing_key_returns_503(self) -> None:
         with mock.patch.object(server, "LASTFM_API_KEY", ""), mock.patch.object(server, "LASTFM_USER", "krafen"):
             resp = server.lastfm(_fake_request())
