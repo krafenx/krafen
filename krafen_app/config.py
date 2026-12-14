@@ -22,7 +22,7 @@ MSK_TZ = timezone(timedelta(hours=3))
 
 TMDB_BASE = "https://api.themoviedb.org"
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w342"
-SHIKIMORI_BASE = "https://shikimori.one"
+SHIKIMORI_BASE = "https://shikimori.io"
 IGDB_BASE = "https://api.igdb.com/v4"
 TWITCH_TOKEN_URL = "https://id.twitch.tv/oauth2/token"
 LASTFM_API_BASE = "https://ws.audioscrobbler.com/2.0/"

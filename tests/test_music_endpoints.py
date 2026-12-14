@@ -108,6 +108,18 @@ class MusicEndpointsTests(unittest.TestCase):
             self.assertIsNone(server._catalog_art(dict(track, artist="Other")))
             self.assertIsNone(server._catalog_art(dict(track, name="Song")))
 
+    def test_cover_from_another_track_on_same_album(self):
+        track = {"artist": "Artist", "name": "Song (prod. by Guest)", "album": "Release"}
+        art = "https://is1-ssl.mzstatic.com/image/thumb/Music/100x100bb.jpg"
+        row = {"artistName": "Artist & Guest", "trackName": "Another song",
+               "collectionName": "Release", "artworkUrl100": art}
+        for album, expected in (("Release", art), ("Other", None)):
+            with self.subTest(album=album), mock.patch.object(server.requests, "get", side_effect=[
+                _FakeResponse(200, {"results": []}), _FakeResponse(200, {"results": [row]})
+            ]) as get:
+                self.assertEqual(server._catalog_art(dict(track, album=album)), expected)
+                self.assertEqual(get.call_args.kwargs["params"]["term"], "Artist " + album)
+
     def test_lastfm_missing_key_returns_503(self) -> None:
         with mock.patch.object(server, "LASTFM_API_KEY", ""), mock.patch.object(server, "LASTFM_USER", "krafen"):
             resp = server.lastfm(_fake_request())

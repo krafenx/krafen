@@ -29,6 +29,7 @@ PROXY_IMG_HOSTS = frozenset(
     {
         "cdn.discordapp.com",
         "media.discordapp.net",
+        "shikimori.io",
         "shikimori.one",
         "nyaa.shikimori.one",
         "desu.shikimori.one",

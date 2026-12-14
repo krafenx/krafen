@@ -8,7 +8,7 @@
     const PROXY_IMG_HOSTS = new Set([
         'cdn.discordapp.com',
         'media.discordapp.net',
-        'shikimori.one',
+        'shikimori.io', 'shikimori.one',
         'nyaa.shikimori.one',
         'desu.shikimori.one',
         'dere.shikimori.one',

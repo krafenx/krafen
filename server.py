@@ -2612,28 +2612,35 @@ def _catalog_art(track: dict[str, Any]) -> str | None:
     artist, title = norm(track["artist"]), norm(track["name"])
     if not artist or not title:
         return None
-    result = requests.get(
-        "https://itunes.apple.com/search",
-        params={"term": f"{track['artist']} {track['name']}", "entity": "song", "limit": 10},
-        timeout=(2, 4),
-    )
-    if result.status_code != 200:
-        return None
-    body = result.json()
-    candidates = body.get("results") if isinstance(body, dict) else None
-    matches = []
-    for row in candidates if isinstance(candidates, list) else []:
-        if not isinstance(row, dict) or norm(row.get("trackName")) != title:
+    for term, by_album in ((track["name"], False), (track.get("album"), True)):
+        if not norm(term) or (by_album and norm(term) == title):
             continue
-        artists = str(row.get("artistName") or "")
-        if artist != norm(artists) and artist not in map(norm, re.split(r" & |, | feat\. ", artists, flags=re.I)):
-            continue
-        art = row.get("artworkUrl100")
-        if not isinstance(art, str) or not re.fullmatch(r"https://is\d+[-\w]*\.mzstatic\.com/image/[^?#\s]+", art):
-            continue
-        album = re.sub(r" - (Single|EP)$", "", str(row.get("collectionName") or ""), flags=re.I)
-        matches.append((norm(album) == norm(track.get("album")), art))
-    return max(matches, key=lambda match: match[0])[1] if matches else None
+        result = requests.get(
+            "https://itunes.apple.com/search",
+            params={"term": f"{track['artist']} {term}", "entity": "song", "limit": 10},
+            timeout=(2, 4),
+        )
+        if result.status_code != 200:
+            return None
+        body = result.json()
+        candidates = body.get("results") if isinstance(body, dict) else None
+        matches = []
+        for row in candidates if isinstance(candidates, list) else []:
+            if not isinstance(row, dict) or (not by_album and norm(row.get("trackName")) != title):
+                continue
+            artists = str(row.get("artistName") or "")
+            if artist != norm(artists) and artist not in map(norm, re.split(r" & |, | feat\. ", artists, flags=re.I)):
+                continue
+            art = row.get("artworkUrl100")
+            if not isinstance(art, str) or not re.fullmatch(r"https://is\d+[-\w]*\.mzstatic\.com/image/[^?#\s]+", art):
+                continue
+            album = re.sub(r" - (Single|EP)$", "", str(row.get("collectionName") or ""), flags=re.I)
+            same_album = norm(album) == norm(track.get("album"))
+            if same_album or not by_album:
+                matches.append((same_album, art))
+        if matches:
+            return max(matches, key=lambda match: match[0])[1]
+    return None
 
 
 @app.get("/api/music-art/{identity}")
