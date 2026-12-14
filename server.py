@@ -2600,6 +2600,70 @@ def music_cover(track_id: str, request: Request) -> Response:
     return RedirectResponse(image, status_code=302, headers={"Cache-Control": "public, max-age=3600"})
 
 
+def _cover_identity(track: dict[str, Any]) -> str:
+    fields = [str(track.get(k) or "").strip().casefold() for k in ("artist", "name", "album")]
+    return hashlib.sha256("\0".join(fields).encode()).hexdigest()[:32]
+
+
+def _catalog_art(track: dict[str, Any]) -> str | None:
+    def norm(value):
+        return " ".join(re.findall(r"\w+", str(value or "").casefold()))
+
+    artist, title = norm(track["artist"]), norm(track["name"])
+    if not artist or not title:
+        return None
+    result = requests.get(
+        "https://itunes.apple.com/search",
+        params={"term": f"{track['artist']} {track['name']}", "entity": "song", "limit": 10},
+        timeout=(2, 4),
+    )
+    if result.status_code != 200:
+        return None
+    body = result.json()
+    candidates = body.get("results") if isinstance(body, dict) else None
+    matches = []
+    for row in candidates if isinstance(candidates, list) else []:
+        if not isinstance(row, dict) or norm(row.get("trackName")) != title:
+            continue
+        artists = str(row.get("artistName") or "")
+        if artist != norm(artists) and artist not in map(norm, re.split(r" & |, | feat\. ", artists, flags=re.I)):
+            continue
+        art = row.get("artworkUrl100")
+        if not isinstance(art, str) or not re.fullmatch(r"https://is\d+[-\w]*\.mzstatic\.com/image/[^?#\s]+", art):
+            continue
+        album = re.sub(r" - (Single|EP)$", "", str(row.get("collectionName") or ""), flags=re.I)
+        matches.append((norm(album) == norm(track.get("album")), art))
+    return max(matches, key=lambda match: match[0])[1] if matches else None
+
+
+@app.get("/api/music-art/{identity}")
+def music_art(identity: str, request: Request) -> Response:
+    """Only look up titles already published in the current ListenBrainz feed."""
+    rate_limit(request, "music_art", 90, 60)
+    if not re.fullmatch(r"[a-f0-9]{32}", identity):
+        return Response(status_code=404)
+    key = "music_art:" + identity
+    with _cover_locks[hash(key) % len(_cover_locks)]:
+        hit = cached_api_get(key)
+        if hit:
+            image = hit[1].get("image")
+        else:
+            feed = cached_api_get("listenbrainz_stale")
+            data = feed[1] if feed else {}
+            track = next((t for t in [data.get("track"), *(data.get("recent") or [])]
+                          if t and _cover_identity(t) == identity), None)
+            if not track:
+                return Response(status_code=404)
+            try:
+                image = _catalog_art(track)
+            except (requests.RequestException, ValueError):
+                image = None
+            cached_api_set(key, 21600 if image else 180, 200 if image else 404, {"image": image})
+    if not image:
+        return Response(status_code=404, headers={"Cache-Control": "no-store"})
+    return RedirectResponse(image, status_code=302, headers={"Cache-Control": "public, max-age=3600"})
+
+
 def _parse_listenbrainz_listen(
     raw_listen: Any,
     *,
@@ -2754,6 +2818,10 @@ def _load_listenbrainz(username: str) -> JSONResponse:
             history = parsed_listens[1:7] if len(parsed_listens) > 1 else []
 
         payload = {"track": track, "recent": history}
+        for item in [track, *history]:
+            if (item and not item.get("image") and item.get("artist")
+                    and not re.match(r"https://open\.spotify\.com/(?:intl-[a-z]{2}/)?track/[a-zA-Z0-9]{22}(?:[/?#]|$)", item.get("url") or "")):
+                item["image"] = "/api/music-art/" + _cover_identity(item)
         cached_api_set("listenbrainz", 5.0, 200, payload)
         cached_api_set("listenbrainz_stale", _MUSIC_STALE_TTL_SEC, 200, payload)
         return j(payload)

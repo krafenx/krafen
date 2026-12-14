@@ -94,6 +94,19 @@ class MusicEndpointsTests(unittest.TestCase):
             get.assert_called_once()
         self.assertEqual(server.cached_api_get("spotify_stale")[1]["track"], track)
 
+    def test_cover_without_provider_id(self):
+        track = {"name": "Song (Remix)", "artist": "Artist", "album": "Song"}
+        identity = server._cover_identity(track)
+        art = "https://is1-ssl.mzstatic.com/image/thumb/Music/100x100bb.jpg"
+        row = {"trackName": "Song (remix)", "artistName": "Artist & Guest", "artworkUrl100": art}
+        server.cached_api_set("listenbrainz_stale", 900, 200, {"track": track})
+        with mock.patch.object(server.requests, "get", return_value=_FakeResponse(200, {"results": [row]})) as get:
+            self.assertEqual(server.music_art(identity, _fake_request()).headers["location"], art)
+            self.assertEqual(server.music_art(identity, _fake_request()).headers["location"], art)
+            get.assert_called_once()
+            self.assertIsNone(server._catalog_art(dict(track, artist="Other")))
+            self.assertIsNone(server._catalog_art(dict(track, name="Song")))
+
     def test_lastfm_missing_key_returns_503(self) -> None:
         with mock.patch.object(server, "LASTFM_API_KEY", ""), mock.patch.object(server, "LASTFM_USER", "krafen"):
             resp = server.lastfm(_fake_request())
