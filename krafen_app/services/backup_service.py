@@ -54,6 +54,15 @@ SAFE_DATA_PREFIXES = ("data/vod_chats/", "data/vod_thumbs/", "data/img_cache/")
 SAFE_DATA_EXACT = {"data/krafen.db", "data/analytics.db", "data/seed.sql"}
 
 
+REQUIRED_DATABASES = {"data/krafen.db", "data/analytics.db"}
+MAX_ENTRY = 48 * 1024 * 1024
+MAX_TOTAL = 128 * 1024 * 1024
+
+
+class BackupBuildError(RuntimeError):
+    """Stable error code for a failed full export."""
+
+
 class BackupValidationError(ValueError):
     """Ошибка проверки безопасности или целостности ZIP-архива резервной копии."""
 
@@ -169,25 +178,35 @@ class BackupService:
 
     def build_full_server_backup_zip(self) -> bytes:
         """Формирует полный ZIP-бэкап сервера без секретов и пользовательских кэшей окружения."""
+        try:
+            result = self._build_zip()
+            entries = self.validate_backup_zip(result)
+            if not REQUIRED_DATABASES.issubset(entries):
+                raise BackupBuildError("backup_incomplete")
+            return result
+        except (OSError, sqlite3.Error, zipfile.BadZipFile, BackupValidationError) as exc:
+            raise BackupBuildError("backup_validation_failed") from exc
+
+    def _build_zip(self) -> bytes:
         root = self._root()
         db_path = self._db_path()
         analytics_db_path = self._analytics_db_path()
         img_cache_dir = self._img_cache_dir()
 
         buf = io.BytesIO()
-        max_zip_raw = 42 * 1024 * 1024
         added_raw = 0
 
-        def _add_path(zf: zipfile.ZipFile, src: Path, arc: str, limit: int = max_zip_raw) -> None:
+        def _add_path(zf: zipfile.ZipFile, src: Path, arc: str, *, optional: bool = False) -> None:
             nonlocal added_raw
-            if not src.is_file():
+            if not is_allowed_archive_member(arc):
                 return
-            with contextlib.suppress(OSError):
-                sz = src.stat().st_size
-                if sz > 30 * 1024 * 1024 or added_raw + sz > limit:
+            size = src.stat().st_size
+            if size > MAX_ENTRY or added_raw + size > MAX_TOTAL or len(zf.filelist) >= 5000:
+                if optional:
                     return
-                zf.write(src, arcname=arc)
-                added_raw += sz
+                raise BackupBuildError("backup_too_large")
+            zf.write(src, arcname=arc)
+            added_raw += size
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_root = Path(tmpdir)
@@ -195,7 +214,13 @@ class BackupService:
                 seen_arcs: set[str] = set()
                 root_and_code_files: list[tuple[str, Path]] = []
                 vod_cache_files: list[tuple[str, Path]] = []
-                for fpath in sorted(root.rglob("*")):
+                def code_files():
+                    for parent, directories, names in os.walk(root):
+                        directories[:] = sorted(d for d in directories if d not in BACKUP_SKIP_DIRS)
+                        for name in sorted(names):
+                            yield Path(parent) / name
+
+                for fpath in code_files():
                     if not fpath.is_file():
                         continue
                     try:
@@ -218,46 +243,47 @@ class BackupService:
                     elif "/" not in rel or rel.startswith(CODE_PREFIXES):
                         root_and_code_files.append((rel, fpath))
 
+                # Snapshot both databases before allocating any space to code or caches.
+                for src_db, arc in ((db_path, "data/krafen.db"), (analytics_db_path, "data/analytics.db")):
+                    if not src_db.is_file() or not src_db.stat().st_size:
+                        raise BackupBuildError("backup_database_missing")
+                    dst_db = tmp_root / Path(arc).name
+                    uri = src_db.resolve().as_uri() + "?mode=ro"
+                    with (
+                        contextlib.closing(sqlite3.connect(uri, uri=True, timeout=15)) as source,
+                        contextlib.closing(sqlite3.connect(dst_db)) as dest,
+                    ):
+                        source.backup(dest)
+                    if not verify_sqlite_file(dst_db):
+                        raise BackupBuildError("backup_database_invalid")
+                    _add_path(zf, dst_db, arc)
+                    seen_arcs.add(arc)
+
                 for rel, fpath in root_and_code_files:
                     if rel not in seen_arcs:
-                        _add_path(zf, fpath, rel, max_zip_raw)
+                        _add_path(zf, fpath, rel)
                         seen_arcs.add(rel)
-
-                for src_db in (db_path, analytics_db_path):
-                    if not src_db.is_file():
-                        continue
-                    dst_db = tmp_root / src_db.name
-                    try:
-                        with (
-                            contextlib.closing(sqlite3.connect(src_db, timeout=15)) as sconn,
-                            contextlib.closing(sqlite3.connect(dst_db)) as dconn,
-                        ):
-                            sconn.backup(dconn)
-                        arc = f"data/{src_db.name}"
-                        if arc not in seen_arcs:
-                            _add_path(zf, dst_db, arc, max_zip_raw)
-                            seen_arcs.add(arc)
-                    except Exception:
-                        continue
 
                 for rel, fpath in vod_cache_files:
                     if rel not in seen_arcs:
-                        _add_path(zf, fpath, rel, max_zip_raw)
+                        _add_path(zf, fpath, rel, optional=True)
                         seen_arcs.add(rel)
                 if img_cache_dir.is_dir():
                     for img_f in sorted(img_cache_dir.iterdir()):
+                        if not img_f.is_file():
+                            continue
                         arc = f"data/img_cache/{img_f.name}"
                         if arc not in seen_arcs:
-                            _add_path(zf, img_f, arc, max_zip_raw)
+                            _add_path(zf, img_f, arc, optional=True)
                             seen_arcs.add(arc)
         return buf.getvalue()
 
+    @staticmethod
     def validate_backup_zip(
-        self,
         zip_bytes: bytes,
         *,
         max_files: int = 5000,
-        max_uncompressed_bytes: int = 128 * 1024 * 1024,
+        max_uncompressed_bytes: int = MAX_TOTAL,
     ) -> list[str]:
         """Проверяет ZIP на Zip Slip, симлинки, секретные файлы, zip-бомбы и целостность."""
         try:
@@ -282,31 +308,45 @@ class BackupService:
                     raise BackupValidationError(f"symlink_forbidden:{info.filename}")
                 if not is_allowed_archive_member(info.filename):
                     raise BackupValidationError(f"disallowed_path:{info.filename}")
-                if info.file_size > 48 * 1024 * 1024:
+                if info.file_size > MAX_ENTRY:
                     raise BackupValidationError(f"entry_too_large:{info.filename}")
                 total_uncompressed += max(0, int(info.file_size))
                 if total_uncompressed > max_uncompressed_bytes:
                     raise BackupValidationError("archive_too_large")
                 entries.append(info.filename)
 
-            bad_member = zf.testzip()
+            if len(set(entries)) != len(entries):
+                raise BackupValidationError("duplicate_entries")
+            try:
+                bad_member = zf.testzip()
+            except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+                raise BackupValidationError("corrupt_archive") from exc
             if bad_member is not None:
                 raise BackupValidationError(f"corrupt_entry:{bad_member}")
             return entries
 
+    @classmethod
     def restore_from_zip(
-        self,
+        cls,
         zip_bytes: bytes,
         *,
         target_root: Path,
         allowed_prefixes: tuple[str, ...] | None = None,
     ) -> list[str]:
         """Безопасно проверяет и распаковывает ZIP во временную папку перед заменой файлов."""
-        entries = self.validate_backup_zip(zip_bytes)
+        entries = cls.validate_backup_zip(zip_bytes)
+        if allowed_prefixes is None and not REQUIRED_DATABASES.issubset(entries):
+            raise BackupValidationError("incomplete_backup")
         root_resolved = target_root.resolve()
+        if allowed_prefixes is None:
+            # Publish the full tree in a single rename on the same filesystem.
+            if root_resolved.exists():
+                raise BackupValidationError("restore_target_exists")
+            root_resolved.parent.mkdir(parents=True, exist_ok=True)
         staged_files: list[tuple[Path, Path]] = []
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        staging_parent = root_resolved.parent if allowed_prefixes is None else None
+        with tempfile.TemporaryDirectory(dir=staging_parent) as tmpdir:
             stage_root = Path(tmpdir) / "stage"
             stage_root.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
@@ -322,9 +362,13 @@ class BackupService:
                     staged.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(rel, "r") as src_fh, staged.open("wb") as dst_fh:
                         shutil.copyfileobj(src_fh, dst_fh)
-                    if rel in {"data/krafen.db", "data/analytics.db"} and not verify_sqlite_file(staged):
+                    if rel in REQUIRED_DATABASES and not verify_sqlite_file(staged):
                         raise BackupValidationError(f"corrupt_sqlite:{rel}")
                     staged_files.append((staged, dest))
+
+            if allowed_prefixes is None:
+                stage_root.rename(root_resolved)
+                return entries
 
             for staged, dest in staged_files:
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -345,7 +389,10 @@ class BackupService:
         chat_id = self._tg_chat_id_provider()
         if not token or not chat_id:
             return False, "telegram_not_configured"
-        zip_bytes = self.build_full_server_backup_zip()
+        try:
+            zip_bytes = self.build_full_server_backup_zip()
+        except BackupBuildError as exc:
+            return False, str(exc)
         if not zip_bytes:
             return False, "empty_backup"
         if len(zip_bytes) > 49 * 1024 * 1024:
@@ -381,31 +428,37 @@ class BackupService:
         def _worker() -> None:
             while True:
                 try:
-                    now_msk = datetime.now(MSK_TZ)
-                    target_msk = next_msk_midnight(now_msk)
-                    while True:
-                        rem = (target_msk - datetime.now(MSK_TZ)).total_seconds()
-                        if rem <= 0:
-                            break
-                        time.sleep(min(30.0, rem))
-                    if self._tg_backup_daily_provider() and self._tg_bot_token_provider() and self._tg_chat_id_provider():
-                        today_key = target_msk.strftime("%Y-%m-%d")
-                        if self._kv.get("last_tg_backup_msk_day") != today_key:
-                            ok, detail = self.send_telegram_backup_zip()
-                            if ok:
-                                self._kv.set("last_tg_backup_msk_day", today_key)
-                            if self._audit_log_fn is not None:
-                                self._audit_log_fn(
-                                    None,
-                                    "tg_backup",
-                                    "ok" if ok else "error",
-                                    f"Плановый (00:00 МСК): {detail}",
-                                )
+                    delay = self._daily_backup_tick()
                 except Exception as exc:
                     print(f"[backup] ошибка планировщика: {type(exc).__name__}", flush=True)
-                    time.sleep(60)
+                    delay = 300
+                time.sleep(delay)
 
         threading.Thread(target=_worker, name="daily-msk-tg-backup", daemon=True).start()
+
+    def _daily_backup_tick(self) -> int:
+        """Catch up after downtime. Retry failed deliveries after 5, 15 and 60 minutes."""
+        if not (self._tg_backup_daily_provider() and self._tg_bot_token_provider() and self._tg_chat_id_provider()):
+            return 60
+        now = self._now_fn()
+        day = datetime.fromtimestamp(now, MSK_TZ).strftime("%Y-%m-%d")
+        if self._kv.get("last_tg_backup_msk_day") == day:
+            return 30
+        retry = self._kv.get("tg_backup_retry") or {}
+        if retry.get("day") != day:
+            retry = {}
+        attempts = int(retry.get("attempts", 0))
+        if attempts >= 4 or now < retry.get("after", 0):
+            return 30
+        ok, detail = self.send_telegram_backup_zip()
+        if ok:
+            self._kv.set("last_tg_backup_msk_day", day)
+        else:
+            delay = (300, 900, 3600, 0)[attempts]
+            self._kv.set("tg_backup_retry", {"day": day, "attempts": attempts + 1, "after": now + delay})
+        if self._audit_log_fn is not None:
+            self._audit_log_fn(None, "tg_backup", "ok" if ok else "error", f"Плановый, попытка {attempts + 1}: {detail}")
+        return 30
 
     def export_collections_backup(self, profile: str) -> tuple[str, bytes]:
         """Экспортирует коллекции профиля (и vod_overrides для основного профиля) в JSON."""

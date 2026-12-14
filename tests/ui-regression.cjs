@@ -1,0 +1,192 @@
+const { chromium } = require(process.env.PW_MODULE || 'playwright');
+const assert = require('node:assert/strict');
+
+
+(async () => {
+    const browser = await chromium.launch({executablePath: process.env.CHROME_PATH, timeout: 8000});
+    try {
+        const page = await browser.newPage({serviceWorkers:'block'});
+        page.setDefaultTimeout(4000);
+        const errors = [];
+        page.on('pageerror', e => errors.push(e.message));
+        await page.route('**/*', route => {
+            const url = new URL(route.request().url());
+            if (url.origin !== 'https://site.test') return route.abort();
+            const file = url.pathname.slice(1);
+            if (/^(danonsha\/)?(index|setup|wishlist|gamelist|watchlist|wrapped|danonsha|tasks)\.html$|^(app|cmdk|setup|wishlist|gamelist|watchlist)\.js$|^(style|fonts)\.css$|^fonts\/[\w-]+\.woff2$/.test(file))
+                return route.fulfill({path:file});
+            return route.fulfill({json:{items:[], revision:1}});
+        });
+        // A delayed font must not resize the brand after the first frame.
+        await page.setViewportSize({width:390,height:844});
+        await page.route('**/*.woff2', async route => {
+            await new Promise(resolve => setTimeout(resolve, 900));
+            await route.fallback();
+        });
+        await page.goto('https://site.test/wrapped.html', {waitUntil:'domcontentloaded'});
+        const brand = page.locator('.brand').first();
+        const initialWidth = await brand.evaluate(el => el.offsetWidth);
+        await page.evaluate(() => document.fonts.ready);
+        assert.equal(await brand.evaluate(el => el.offsetWidth), initialWidth);
+        assert(await page.evaluate(() => [...document.fonts].some(face =>
+            face.family.includes('Medula One') && face.status === 'loaded')));
+        await page.unroute('**/*.woff2');
+        console.log('Passed delayed fonts');
+        for (const width of [320,375,390,768,1024,1440,1920,2560,3440,3840]) {
+            await page.setViewportSize({width,height:800});
+            await page.goto('https://site.test/index.html');
+            assert.equal(await page.locator('.copy-btn').count(), 4);
+            assert(await page.locator('.copy-btn').evaluateAll(nodes => nodes.every(node => {
+                const rect = node.getBoundingClientRect();
+                return rect.width && rect.left >= 0 && rect.right <= innerWidth;
+            })), 'copy at ' + width);
+        }
+        await page.setViewportSize({width:375,height:800});
+        for (const file of ['index','danonsha']) {
+            await page.goto('https://site.test/' + file + '.html');
+            await page.click('#menu-toggle');
+            await page.keyboard.press('Shift+Tab');
+            assert(await page.evaluate(() => !!document.activeElement.closest('.mobile-nav')));
+            await page.keyboard.press('Escape');
+            assert.equal(await page.evaluate(() => document.activeElement.id), 'menu-toggle');
+        }
+        await page.route('**/api/gamelist*', route => route.fulfill({
+            json: {items:[{id:'sample',title:'Example',rating:5}],revision:1}
+        }));
+        await page.goto('https://site.test/gamelist.html');
+        const game = page.locator('.game-name button').first();
+        await game.press('Enter');
+        await page.waitForSelector('#modal-view.open');
+        for (const key of ['Shift+Tab','Tab']) {
+            await page.keyboard.press(key);
+            assert(await page.evaluate(() => !!document.activeElement.closest('#modal-view')));
+        }
+        await page.keyboard.press('Escape');
+        assert(await game.evaluate(el => el === document.activeElement));
+        await page.unroute('**/api/gamelist*');
+        await page.goto('https://site.test/tasks.html');
+        const task = page.locator('[data-task-id]').first();
+        const pressed = await task.getAttribute('aria-pressed');
+        await task.press('Space');
+        assert.notEqual(await task.getAttribute('aria-pressed'), pressed);
+        assert(await task.evaluate(el => el === document.activeElement));
+        await page.route('**/api/wrapped*', async route => {
+            const second = route.request().headers()['x-krafen-profile'] === 'danonsha';
+            if (!second) await new Promise(resolve => setTimeout(resolve, 600));
+            await route.fulfill({json:{summary:{total_watched:second ? 42 : 1}}}).catch(() => {});
+        });
+        await page.goto('https://site.test/wrapped.html');
+        await page.click('[data-prof="danonsha"]');
+        await page.waitForFunction(() => document.querySelector('#kpi-watched').textContent === '42');
+        await page.waitForTimeout(700);
+        assert.equal(await page.textContent('#kpi-watched'), '42');
+        console.log('Passed copy controls, menus, tasks and Wrapped race');
+        for (const width of [360,1440]) {
+            await page.setViewportSize({width,height:800});
+            for (const prefix of ['', 'danonsha/']) {
+                for (const name of ['index','setup','wishlist','gamelist','watchlist']) {
+                    const path = prefix + name + '.html';
+                    await page.goto('https://site.test/' + path);
+                    assert.deepEqual(errors, [], path + JSON.stringify(errors));
+                    await page.waitForFunction(() => window.KrafenUI?.collectionSaver);
+                    if (name !== 'index') {
+                        await page.waitForSelector('#save-indicator[role=status]', {state:'attached'});
+                        continue;
+                    }
+                    await page.waitForFunction(() => window.__kfCmdkLoaded);
+                    await page.evaluate(() => {
+                        const b = document.createElement('button');
+                        b.id = 'origin'; document.body.append(b); b.focus();
+                    });
+                    await page.keyboard.press('Control+k');
+                    await page.waitForSelector('#kf-cmd-input:focus');
+                    await page.keyboard.type('zzzzz12345');
+                    for (const key of ['Shift+Tab','Tab','Tab','Tab']) {
+                        await page.keyboard.press(key);
+                        assert(await page.evaluate(() => !!document.activeElement.closest('.kf-cmd-backdrop')));
+                    }
+                    await page.keyboard.press('Escape');
+                    assert.equal(await page.evaluate(() => document.activeElement.id), 'origin');
+                }
+            }
+            console.log('Passed width',width);
+        }
+        await page.goto('https://site.test/index.html');
+        const counts = await page.evaluate(async () => {
+            const timers = new Map();
+            let id = 0, calls = 0;
+            const schedule = window.setTimeout;
+            window.setTimeout = (fn, delay, ...args) => {
+                if (delay !== 5000) return schedule(fn, delay, ...args);
+                timers.set(--id, fn);
+                return id;
+            };
+            const cancel = window.clearTimeout;
+            window.clearTimeout = key => { timers.delete(key); cancel(key); };
+            const request = window.fetch;
+            window.fetch = (url, opts) => {
+                if (url === '/api/spotify') calls++;
+                return request(url, opts);
+            };
+            async function change(hidden) {
+                Object.defineProperty(document, 'hidden', {configurable:true, value:hidden});
+                document.dispatchEvent(new Event('visibilitychange'));
+                await new Promise(resolve => schedule(resolve, 100));
+            }
+            await change(true);
+            calls = 0;
+            for (let i=0; i<10; i++) {
+                await change(false);
+                await change(true);
+                if (timers.size) throw Error('Music timer still active');
+            }
+            await change(false);
+            return [calls, timers.size];
+        });
+        assert.deepEqual(counts, [11,1]);
+        console.log('Passed ten visibility cycles');
+        await page.goto('https://site.test/gamelist.html');
+        const result = await page.evaluate(async () => {
+            let rows = [{id:'a', title:'old'}], revision = 1, attempts = 0;
+            const indicator = document.createElement('span');
+            document.body.append(indicator);
+            const save = window.KrafenUI.collectionSaver({
+                admin: {isAdmin: () => true}, indicator,
+                status: (_, message) => indicator.textContent = message,
+                read: () => rows,
+                apply(items, rev) { if (items) rows = items; revision = rev; },
+                async send(items) {
+                    attempts++;
+                    if (attempts === 1) {
+                        await new Promise(resolve => setTimeout(resolve, 20));
+                        return Response.json({revision:2, items:[{id:'a',title:'old'}, {id:'b'}]}, {status:409});
+                    }
+                    if (attempts === 2) {
+                        return Response.json({revision:3, items:[{id:'a',title:'remote'}, {id:'b'}]}, {status:409});
+                    }
+                    if (attempts === 3) throw Error('offline');
+                    return Response.json({items,revision:revision+1});
+                }
+            });
+            save.loaded(rows);
+            rows[0].title = 'mine';
+            const first = save();
+            rows.push({id:'c'});
+            save();
+            const observer = new MutationObserver(() => {
+                const button = document.querySelector('.version-choice button');
+                if (button) { observer.disconnect(); button.click(); }
+            });
+            observer.observe(document.body, {childList:true});
+            await first;
+            const error = indicator.textContent;
+            indicator.nextElementSibling.click();
+            await new Promise(resolve => setTimeout(resolve, 30));
+            return {rows, revision, attempts, error, status:indicator.textContent};
+        });
+        assert.deepEqual(result, {rows:[{id:'c'},{id:'a',title:'mine'},{id:'b'}],
+            revision:4, attempts:4, error:'Не сохранено', status:'сохранено'});
+        console.log('Passed concurrent edits, repeated conflict, offline retry');
+        assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+})().catch(err => { console.error(err); process.exitCode = 1; });

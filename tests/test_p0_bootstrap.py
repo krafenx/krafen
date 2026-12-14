@@ -21,6 +21,7 @@ class P0BootstrapTests(unittest.TestCase):
             record_dir = Path(tmp) / "isolated_vods"
             env = os.environ.copy()
             env["DATA_DIR"] = str(data_dir)
+            env["VOD_ENABLED"] = "1"
             env["RECORD_DIR"] = str(record_dir)
             env["ENV_SYNC"] = "0"
             env["AUTO_UPDATE"] = "0"
@@ -56,6 +57,7 @@ print(json.dumps(report))
                 [sys.executable, "-c", script],
                 cwd=str(ROOT),
                 env=env,
+                timeout=45,
                 capture_output=True,
                 text=True,
                 check=True,
@@ -83,6 +85,7 @@ print(json.dumps(report))
             record_dir = Path(tmp) / "asgi_vods"
             env = os.environ.copy()
             env["DATA_DIR"] = str(data_dir)
+            env["VOD_ENABLED"] = "1"
             env["RECORD_DIR"] = str(record_dir)
             env["ENV_SYNC"] = "0"
             env["AUTO_UPDATE"] = "0"
@@ -114,6 +117,7 @@ with TestClient(server.app, base_url="https://krafen.me") as client:
                 [sys.executable, "-c", script],
                 cwd=str(ROOT),
                 env=env,
+                timeout=45,
                 capture_output=True,
                 text=True,
                 check=True,
@@ -147,6 +151,7 @@ with TestClient(server.app, base_url="https://krafen.me") as client:
                 [sys.executable, "server.py", "--status"],
                 cwd=str(ROOT),
                 env=env,
+                timeout=45,
                 capture_output=True,
                 text=True,
                 check=True,

@@ -504,6 +504,7 @@ class P1VodThumbnailSliceTests(unittest.TestCase):
             )
 
             env = os.environ.copy()
+            env["VOD_ENABLED"] = "1"
             env["DATA_DIR"] = str(data_dir)
             env["RECORD_DIR"] = str(record_dir)
             env["ENV_SYNC"] = "0"

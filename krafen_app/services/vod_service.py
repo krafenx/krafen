@@ -375,11 +375,11 @@ def _local_folder_to_vod_entry(folder: Path, *, record_dir: Path | None = None) 
         ),
         "has_video": (
             is_contained_regular_file(folder, folder / video_file)
-            or is_contained_regular_file(folder, folder / "video.mp4")
+            or (video_file != "video.mp4" and is_contained_regular_file(folder, folder / "video.mp4"))
         ),
         "has_thumb": (
             is_contained_regular_file(folder, folder / thumb_file)
-            or is_contained_regular_file(folder, folder / "thumb.jpg")
+            or (thumb_file != "thumb.jpg" and is_contained_regular_file(folder, folder / "thumb.jpg"))
         ),
         "thumb_url": f"/api/vods/{q_id}/thumb",
         "thumb_fallbacks": [],
@@ -409,6 +409,10 @@ class VodService:
         self._traffic_recorder = traffic_recorder
         self._notifications = notifications
         self._now_fn = now_fn
+        self._catalog_lock = threading.Lock()
+        self._local_catalog = {}
+        self._local_catalog_stamp = None
+        self._local_expiry = 0.0
         self._thumb_locks_guard = threading.Lock()
         self._thumb_locks: dict[str, threading.Lock] = {}
 
@@ -499,12 +503,21 @@ class VodService:
 
         vods_by_id: dict[str, dict[str, Any]] = {}
         record_dir = self._settings_provider().record_dir
-        if record_dir.exists() and not record_dir.is_symlink():
-            for folder in sorted(record_dir.iterdir(), reverse=True):
-                local_entry = _local_folder_to_vod_entry(folder, record_dir=record_dir)
-                if local_entry is not None:
-                    local_entry.pop("thumb_file", None)
-                    vods_by_id[local_entry["id"]] = local_entry
+        if record_dir.is_dir() and not record_dir.is_symlink():
+            with self._catalog_lock:
+                stamp = (record_dir, record_dir.stat().st_mtime_ns)
+                now = time.monotonic()
+                if force_sync or self._local_catalog_stamp != stamp or now >= self._local_expiry:
+                    fresh = {}
+                    for folder in record_dir.iterdir():
+                        entry = _local_folder_to_vod_entry(folder, record_dir=record_dir)
+                        if entry is not None:
+                            entry.pop("thumb_file", None)
+                            fresh[entry["id"]] = entry
+                    self._local_catalog = fresh
+                    self._local_catalog_stamp = stamp
+                    self._local_expiry = now + 5
+                vods_by_id = {key: dict(item) for key, item in self._local_catalog.items()}
 
         for r in self._repo.list_all():
             vid = str(r["id"])
@@ -714,6 +727,7 @@ class VodService:
             if not atomic_write_jpeg(dest_locked, raw):
                 return 404, {"error": "not found"}
             if is_local:
+                self._local_expiry = 0.0
                 self.mark_thumb_source(vod_id, "uploaded")
         return 200, {"cached": True}
 
@@ -732,6 +746,7 @@ class VodService:
             return 0
         try:
             thumb_path.unlink()
+            self._local_expiry = 0.0
             self.mark_thumb_source(vod_id, None)
             return 1
         except OSError:

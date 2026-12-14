@@ -22,18 +22,17 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="krafen">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Medula+One&family=Alice&family=Cormorant+Infant:ital,wght@0,400;0,500;1,400&family=Manrope:wght@300;400;500;600&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet" crossorigin media="print" data-async-css>
-    <noscript><link href="https://fonts.googleapis.com/css2?family=Medula+One&family=Alice&family=Cormorant+Infant:ital,wght@0,400;0,500;1,400&family=Manrope:wght@300;400;500;600&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet" crossorigin></noscript>
-    <script data-cfasync="false" nonce="__CSP_NONCE__" src="/cmdk.js" defer></script>
+    <link rel="preload" href="/fonts/manrope-cyrillic-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/fonts/manrope-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="/fonts.css?v=11">
+    <script data-cfasync="false" nonce="__CSP_NONCE__" src="/cmdk.js?v=11" defer></script>
     <style nonce="__CSP_NONCE__">
         :root {
             color-scheme: dark;
             --void: #050505;
             --abyss: #0a0a0c;
             --silver: #a0a0a0;
-            --silver-dim: #666666;
+            --silver-dim: #aaa;
             --silver-bright: #e0e0e0;
             --crimson: #7c0a0a;
             --crimson-bright: #a31313;
@@ -198,7 +197,11 @@
             opacity: 0; pointer-events: none;
             transition: opacity .35s var(--ease);
         }
-        .mobile-nav.open { opacity: 1; pointer-events: auto; }
+
+.mobile-nav:not(.open), .modal:not(.open) { visibility: hidden; }
+html:not(.motion-ready) .reveal { opacity: 1; transform: none; filter: none; }
+:focus-visible { outline: 2px solid #ffc68b; outline-offset: 3px; }
+.mobile-nav.open { opacity: 1; pointer-events: auto; }
         .mobile-nav a {
             font-family: var(--font-heading); font-size: clamp(24px, 6vw, 32px);
             color: var(--silver-bright); text-decoration: none;
@@ -443,7 +446,7 @@
         .social-card .chev { position: absolute; bottom: 26px; left: 28px; color: var(--silver-dim); font-size: 15px; transition: color .3s var(--ease), transform .3s var(--ease); }
         .social-card:hover .chev { color: #fff; transform: translateX(4px); }
 
-        /* ---------- архив VOD (Записи стримов) ---------- */
+/*VOD*/        /* ---------- архив VOD (Записи стримов) ---------- */
         .archive-head {
             display: flex; justify-content: space-between; align-items: flex-end; gap: 20px; flex-wrap: wrap;
             padding-bottom: 24px; margin-bottom: 30px;
@@ -908,6 +911,8 @@
         .empty-vods p { font-family: var(--font-serif); font-style: italic; font-size: 15px; line-height: 1.9; }
         .empty-vods code { font-size: 12px; color: var(--silver); }
 
+/*/VOD*/
+        /* Общие стили карточек и уведомлений доступны и без архива. */
         .inner-box { background: rgba(255,255,255,.025); border: 1px solid rgba(255,255,255,.07); border-radius: 14px; padding: 16px; }
         .btn-action { display: inline-block; padding: 10px 18px; border-radius: 999px; font-size: 10px; letter-spacing: .16em; text-transform: uppercase; color: var(--silver-bright); text-decoration: none; text-align: center; background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.1); cursor: pointer; transition: all .3s var(--ease); font-family: inherit; }
         .btn-action:hover { background: rgba(124,10,10,.25); border-color: rgba(124,10,10,.5); color: #fff; }
@@ -924,7 +929,6 @@
         .stack { display: flex; flex-direction: column; gap: 12px; }
         .shimmer { background: linear-gradient(90deg, transparent, rgba(255,255,255,.05), transparent); background-size: 200% 100%; animation: shimmer 1.8s infinite; }
         @keyframes shimmer { 0% { background-position: -200% 0; } 100% { background-position: 200% 0; } }
-
         /* ---------- док ---------- */
         .dock { position: fixed; left: 0; right: 0; bottom: 0; z-index: 60; display: flex; justify-content: space-between; align-items: flex-end; padding: 0 32px 26px; pointer-events: none; }
         .dock > * { pointer-events: auto; }
@@ -1041,7 +1045,7 @@
         <a class="brand" href="#hero">danon<em>sha</em></a>
         <div class="links">
             <a href="#stream">Эфир</a>
-            <a href="#archive">Записи</a>
+<!--VOD-->            <a href="#archive">Записи</a><!--/VOD-->
             <a href="#collections">Коллекции</a>
             <a href="#socials">Соцсети</a>
             <a href="#support">Поддержка</a>
@@ -1054,7 +1058,7 @@
         <button class="mobile-nav-close" type="button" aria-label="Закрыть меню">✕</button>
         <a href="#hero">Начало</a>
         <a href="#stream">Эфир</a>
-        <a href="#archive">Записи</a>
+<!--VOD-->        <a href="#archive">Записи</a><!--/VOD-->
         <a href="#collections">Коллекции</a>
         <a href="#socials">Соцсети</a>
         <a href="#support">Поддержка</a>
@@ -1066,7 +1070,7 @@
     <nav class="rail">
         <a href="#hero" data-sec="hero"><span class="dot"></span><span class="lbl">начало</span></a>
         <a href="#stream" data-sec="stream"><span class="dot"></span><span class="lbl">эфир</span></a>
-        <a href="#archive" data-sec="archive"><span class="dot"></span><span class="lbl">архив</span></a>
+<!--VOD-->        <a href="#archive" data-sec="archive"><span class="dot"></span><span class="lbl">архив</span></a><!--/VOD-->
         <a href="#collections" data-sec="collections"><span class="dot"></span><span class="lbl">списки</span></a>
         <a href="#socials" data-sec="socials"><span class="dot"></span><span class="lbl">сети</span></a>
         <a href="#support" data-sec="support"><span class="dot"></span><span class="lbl">поддержка</span></a>
@@ -1083,7 +1087,7 @@
                     <p class="hero-tagline">Стримы про игры, кино и ночные разговоры.<br>
                     <em>Каждый эфир остаётся в архиве</em> — с чатом и молниями за окном.</p>
                     <div class="hero-actions">
-                        <a class="btn-primary" href="#archive">▶ Смотреть записи</a>
+<!--VOD-->                        <a class="btn-primary" href="#archive">▶ Смотреть записи</a><!--/VOD-->
                         <a class="btn-ghost" href="https://twitch.tv/danonsha" target="_blank" rel="noopener noreferrer">
                             <svg width="15" height="15" viewBox="0 0 24 24"><path d="M4 2 2.5 6v14h5v3h3l3-3h4l5-5V2H4zm17.5 12.5-3 3H13l-3 3v-3H6V4h15.5v10.5zM17 7h-2v5h2V7zm-5 0h-2v5h2V7z"/></svg>
                             Twitch
@@ -1123,7 +1127,7 @@
             </div>
         </section>
 
-        <section class="section" id="archive">
+<!--VOD-->        <section class="section" id="archive">
             <div class="ghost">03</div>
             <div class="reveal archive-head">
                 <div>
@@ -1144,7 +1148,7 @@
                     <code>RECORDER=1 python3 server.py</code></p>
                 </div>
             </div>
-        </section>
+        </section><!--/VOD-->
 
         <section class="section" id="collections">
             <div class="ghost">04</div>
@@ -1221,7 +1225,7 @@
         </div>
     </div>
 
-    <div class="scroll-modal" id="scroll-modal" aria-hidden="true">
+<!--VOD-->    <div class="scroll-modal" id="scroll-modal" aria-hidden="true">
         <div class="scroll-modal-box" role="dialog" aria-modal="true" aria-labelledby="scroll-modal-title">
             <div class="scroll-modal-head">
                 <h3 class="archive-modal-title" id="scroll-modal-title">
@@ -1351,9 +1355,8 @@
             </aside>
         </div>
     </div>
-
+<!--/VOD-->
     <script data-cfasync="false" nonce="__CSP_NONCE__">
-        document.querySelectorAll('link[data-async-css]').forEach((el) => { el.media = 'all'; });
         const CONFIG = {
             twitch_user: 'danonsha',
             telegram_channel: 'danonshasad',
@@ -1719,6 +1722,7 @@
 
         function setAtmo(on, save) {
             document.body.classList.toggle('calm', !on);
+            document.dispatchEvent(new Event('atmochange'));
             const btn = document.getElementById('atmo');
             if (btn) btn.style.opacity = on ? '1' : '.6';
             if (save) {
@@ -1849,11 +1853,18 @@
 
             resumeRainLoop = () => {
                 const watchOpen = document.getElementById('vod-watch')?.classList.contains('open');
+                if (document.hidden || document.body.classList.contains('calm')) {
+                    cancelAnimationFrame(rainRaf);
+                    rainRaf = null;
+                    ctx.clearRect(0, 0, W, H);
+                    return;
+                }
                 if (!rainRaf && !document.hidden && !watchOpen) {
                     lastTs = 0;
                     rainRaf = requestAnimationFrame(loop);
                 }
             };
+            document.addEventListener('atmochange', resumeRainLoop);
             document.addEventListener('visibilitychange', resumeRainLoop);
             resumeRainLoop();
 
@@ -2074,7 +2085,7 @@
             kick();
         }
 
-        /* ---------- архив VOD и полноэкранный просмотр ---------- */
+/*VOD*/        /* ---------- архив VOD и полноэкранный просмотр ---------- */
         const vodGrid = document.getElementById('vod-grid');
         const scrollVodGrid = document.getElementById('scroll-vod-grid');
         const scrollModal = document.getElementById('scroll-modal');
@@ -2163,15 +2174,15 @@
             ]
         }));
 
-        const RU_MONTHS_SHORT = ['янв.', 'февр.', 'мар.', 'апр.', 'мая', 'июн.', 'июл.', 'авг.', 'сент.', 'окт.', 'нояб.', 'дек.'];
+        const RU_MONTHS_SHORT = ['янв.', 'февр.', 'мар.', 'апр.', 'мая', 'июн.', 'июл.', 'авг.', 'сент.', 'окт.', 'нояб.', 'дек.'];/*/VOD*/
 
         const menuToggle = document.getElementById('menu-toggle');
         const mobileNav = document.getElementById('mobile-nav');
 
         function syncBodyOverlayLock() {
             const locked = Boolean(
-                (scrollModal && scrollModal.classList.contains('open')) ||
-                (vodWatch && vodWatch.classList.contains('open')) ||
+/*VOD*/                (scrollModal && scrollModal.classList.contains('open')) ||
+                (vodWatch && vodWatch.classList.contains('open')) ||/*/VOD*/
                 (mobileNav && mobileNav.classList.contains('open'))
             );
             document.body.classList.toggle('overlay-open', locked);
@@ -2179,16 +2190,35 @@
 
         function closeMobileNav() {
             if (!mobileNav || !menuToggle) return;
+            if (!mobileNav.classList.contains('open')) return;
             mobileNav.classList.remove('open');
+            menuToggle.focus({preventScroll:true});
             menuToggle.setAttribute('aria-expanded', 'false');
             syncBodyOverlayLock();
         }
-        if (menuToggle && mobileNav) {
+        function trapTab(event, root) {
+        if (event.key !== 'Tab' || !root) return;
+        const items = [...root.querySelectorAll('a[href], button, input, select, textarea, [tabindex]')]
+            .filter(el => el.tabIndex >= 0 && !el.disabled && el.getClientRects().length && getComputedStyle(el).visibility === 'visible');
+        const edge = event.shiftKey ? items[0] : items.at(-1);
+        if (!root.contains(document.activeElement) || document.activeElement === edge) {
+            event.preventDefault();
+            (event.shiftKey ? items.at(-1) : items[0])?.focus();
+        }
+    }
+
+    if (menuToggle && mobileNav) {
+            document.addEventListener('keydown', event => {
+                if (!mobileNav.classList.contains('open')) return;
+                trapTab(event, mobileNav);
+                if (event.key === 'Escape') closeMobileNav();
+            });
             menuToggle.addEventListener('click', () => {
                 if (mobileNav.classList.contains('open')) {
                     closeMobileNav();
                 } else {
                     mobileNav.classList.add('open');
+                    mClose?.focus();
                     menuToggle.setAttribute('aria-expanded', 'true');
                     syncBodyOverlayLock();
                 }
@@ -2201,7 +2231,7 @@
             }, { passive: true });
         }
 
-        function fmtClock(sec) {
+/*VOD*/        function fmtClock(sec) {
             if (!Number.isFinite(sec) || sec < 0) return '0:00';
             sec = Math.floor(sec);
             const h = Math.floor(sec / 3600);
@@ -2771,23 +2801,28 @@
             return rate;
         }
 
+        let cueSource, cueEnds, searchTimer;
         function updateSubtitlesAtTime(curSec) {
             if (!watchSubtitles) return;
             if (!ccEnabled || !transcriptCues.length) {
                 watchSubtitles.hidden = true;
                 return;
             }
-            let matched = null;
-            for (let i = 0; i < transcriptCues.length; i++) {
-                const c = transcriptCues[i];
-                if (c.start <= curSec && c.end >= curSec) {
-                    matched = c;
-                    break;
-                }
-                if (c.start > curSec) break;
+            // Prefix maxima preserve the earliest active cue even for overlapping lines.
+            if (cueSource !== transcriptCues) {
+                cueSource = transcriptCues;
+                let end = -Infinity;
+                cueEnds = transcriptCues.map(cue => (end = Math.max(end, cue.end)));
             }
+            let left = 0, right = cueEnds.length;
+            while (left < right) {
+                const mid = (left + right) >>> 1;
+                if (cueEnds[mid] < curSec) left = mid + 1;
+                else right = mid;
+            }
+            const matched = transcriptCues[left]?.start <= curSec ? transcriptCues[left] : null;
             if (matched && matched.text) {
-                watchSubtitles.textContent = matched.text;
+                if (watchSubtitles.textContent !== matched.text) watchSubtitles.textContent = matched.text;
                 watchSubtitles.hidden = false;
             } else {
                 watchSubtitles.hidden = true;
@@ -3046,7 +3081,8 @@
         if (watchChatSearch) {
             watchChatSearch.addEventListener('input', () => {
                 chatSearchQuery = watchChatSearch.value;
-                renderChatSearchOrLive();
+                clearTimeout(searchTimer);
+                searchTimer = setTimeout(renderChatSearchOrLive, 150);
             });
         }
         if (watchModeChat && watchModeSpeech) {
@@ -3649,15 +3685,16 @@
                     }
                 })
                 .catch(() => {});
-        }
+        }/*/VOD*/
 
         function init() {
             initGrain();
-            loadVods();
+/*VOD*/            loadVods();/*/VOD*/
             renderSocialLinks();
             updateBirthdayWidget();
             fetchTwitch();
             initReveals();
+            document.documentElement.classList.add("motion-ready");
             initRain();
             initSmooth();
             initNavPrefetch();
@@ -3679,8 +3716,19 @@
         }
 
         init();
-        setInterval(fetchTwitch, 60 * 1000);
-        setInterval(updateBirthdayWidget, 1000);
+        let twitchTimer, birthdayTimer;
+        function scheduleWidgets() {
+            clearInterval(twitchTimer);
+            clearInterval(birthdayTimer);
+            if (document.hidden) return;
+            twitchTimer = setInterval(fetchTwitch, 60000);
+            birthdayTimer = setInterval(updateBirthdayWidget, 1000);
+        }
+        document.addEventListener('visibilitychange', () => {
+            scheduleWidgets();
+            if (!document.hidden) { fetchTwitch(); updateBirthdayWidget(); }
+        });
+        scheduleWidgets();
     </script>
 </body>
 </html>

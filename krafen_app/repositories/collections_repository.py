@@ -594,6 +594,17 @@ class CollectionsRepository:
                         (owner, name, now),
                     )
 
+    def get_counts(self, owner: str) -> dict[str, int]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT (SELECT count(*) FROM watchlist_items WHERE owner=:owner) AS watchlist,"
+                " (SELECT count(*) FROM gamelist_items WHERE owner=:owner) AS gamelist,"
+                " (SELECT count(*) FROM setup_items WHERE owner=:owner) AS setup,"
+                " (SELECT count(*) FROM wishlist_items WHERE owner=:owner) AS wishlist",
+                {"owner": owner},
+            ).fetchone()
+            return dict(row)
+
     def get_meta_map(self, owner: str = DEFAULT_PROFILE) -> dict[str, dict[str, int]]:
         """Возвращает ревизии и время обновления коллекций указанного профиля."""
         with self._lock, self._connect() as conn:

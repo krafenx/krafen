@@ -26,6 +26,7 @@ SHIKIMORI_BASE = "https://shikimori.one"
 IGDB_BASE = "https://api.igdb.com/v4"
 TWITCH_TOKEN_URL = "https://id.twitch.tv/oauth2/token"
 LASTFM_API_BASE = "https://ws.audioscrobbler.com/2.0/"
+LISTENBRAINZ_API_BASE = "https://api.listenbrainz.org"
 SPOTIFY_API_BASE = "https://api.spotify.com/v1"
 SPOTIFY_AUTH_URL = "https://accounts.spotify.com/authorize"
 SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
@@ -78,6 +79,7 @@ MIME = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
+    ".woff2": "font/woff2",
     ".webp": "image/webp",
     ".svg": "image/svg+xml",
     ".ico": "image/x-icon",
@@ -234,6 +236,7 @@ class Settings:
     igdb_access_token: str
     lastfm_api_key: str
     lastfm_user: str
+    listenbrainz_user: str
     tmdb_access_token: str
     tmdb_api_key: str
     spotify_client_id: str
@@ -261,6 +264,7 @@ class Settings:
     ipinfo_token: str
     ssl_certfile: str | None
     ssl_keyfile: str | None
+    vod_enabled: bool = False
 
 
 def load_settings(root: Path = ROOT, env_file_path: Path | None = None) -> Settings:
@@ -316,6 +320,7 @@ def load_settings(root: Path = ROOT, env_file_path: Path | None = None) -> Setti
         igdb_access_token=os.environ.get("IGDB_ACCESS_TOKEN", ""),
         lastfm_api_key=os.environ.get("LASTFM_API_KEY", ""),
         lastfm_user=os.environ.get("LASTFM_USER", "krafen"),
+        listenbrainz_user=os.environ.get("LISTENBRAINZ_USER", "krafen").strip(),
         tmdb_access_token=os.environ.get("TMDB_ACCESS_TOKEN", ""),
         tmdb_api_key=os.environ.get("TMDB_API_KEY", ""),
         spotify_client_id=os.environ.get("SPOTIFY_CLIENT_ID", ""),
@@ -326,7 +331,9 @@ def load_settings(root: Path = ROOT, env_file_path: Path | None = None) -> Setti
         telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_admin_chat_id=os.environ.get("TELEGRAM_ADMIN_CHAT_ID", "").strip(),
         alert_min_free_gb=_parse_float_env("ALERT_MIN_FREE_GB", 2.0, minimum=0.2),
-        recorder_enabled=os.environ.get("RECORDER", "").strip() == "1",
+        vod_enabled=os.environ.get("VOD_ENABLED", "0").strip() == "1",
+        recorder_enabled=(os.environ.get("VOD_ENABLED", "0").strip() == "1"
+                          and os.environ.get("RECORDER", "").strip() == "1"),
         recorder_token=os.environ.get("RECORDER_TOKEN", "").strip(),
         tg_backup_daily=_parse_bool_env("TG_BACKUP_DAILY", "0"),
         allow_e2b_preview=_parse_bool_env("ALLOW_E2B_PREVIEW", "0"),

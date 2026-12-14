@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import threading
 import time
 from collections.abc import Callable
@@ -20,7 +21,7 @@ class ApiCache:
         self._max_entries = max(1, int(max_entries))
         self._now_fn = now_fn
         self._lock = threading.Lock()
-        self._entries: dict[str, tuple[float, int, dict[str, Any]]] = {}
+        self._entries: OrderedDict[str, tuple[float, int, dict[str, Any]]] = OrderedDict()
 
     def get(self, key: str) -> tuple[int, dict[str, Any]] | None:
         """Возвращает `(status, payload)`, если запись существует и не истекла."""
@@ -33,17 +34,20 @@ class ApiCache:
             if exp <= now:
                 self._entries.pop(key, None)
                 return None
+            self._entries.move_to_end(key)
             return status, payload
 
     def set(self, key: str, ttl: float, status: int, payload: dict[str, Any]) -> None:
-        """Сохраняет ответ в кэш на `ttl` секунд, предварительно очищая просроченные ключи при переполнении."""
+        """Сохраняет ответ в кэш на `ttl` секунд, вытесняя давно не использованные записи."""
         now = self._now_fn()
         with self._lock:
+            if ttl <= 0:
+                self._entries.pop(key, None)
+                return
+            self._entries[key] = (now + float(ttl), int(status), payload)
+            self._entries.move_to_end(key)
             if len(self._entries) > self._max_entries:
-                expired = [k for k, v in self._entries.items() if v[0] <= now]
-                for k in expired:
-                    self._entries.pop(k, None)
-            self._entries[key] = (now + max(0.0, float(ttl)), int(status), payload)
+                self._entries.popitem(last=False)
 
     def invalidate(self, *keys: str) -> int:
         """Удаляет конкретные ключи из кэша и возвращает число удалённых записей."""
@@ -67,4 +71,6 @@ class ApiCache:
         """Возвращает количество непросроченных записей на текущий момент."""
         now = self._now_fn()
         with self._lock:
-            return sum(1 for exp, _, _ in self._entries.values() if exp > now)
+            for key in [k for k, entry in self._entries.items() if entry[0] <= now]:
+                del self._entries[key]
+            return len(self._entries)

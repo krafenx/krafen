@@ -89,12 +89,15 @@ class P1StabilizationTests(unittest.TestCase):
         self.assertEqual(cache.count_active(), 1)
         self.assertEqual(cache.get("k2"), (200, {"b": 2}))
 
-        # Вытеснение истёкших ключей при превышении max_entries
+        # Жёсткий лимит LRU действует и до истечения TTL.
         for idx in range(5):
             cache.set(f"extra_{idx}", 5.0, 200, {"idx": idx})
+        self.assertEqual(cache.count_active(), 4)
+        self.assertIsNone(cache.get("k2"))
         now_box[0] = 1020.0
         cache.set("fresh", 60.0, 200, {"fresh": True})
-        self.assertEqual(cache.count_active(), 2)  # k2 + fresh
+        self.assertEqual(cache.count_active(), 1)
+        cache.set("k2", 30.0, 200, {})
 
         self.assertEqual(cache.invalidate("k2", "missing"), 1)
         self.assertIsNone(cache.get("k2"))
@@ -202,6 +205,7 @@ class P1StabilizationTests(unittest.TestCase):
             env["IPINFO_TOKEN"] = ""
             env["TELEGRAM_BOT_TOKEN"] = ""
             env["ADMIN_PASSWORD"] = "stab-pass"
+            env["VOD_ENABLED"] = "1"
             env["RECORDER"] = "1"
             env["RECORDER_CHANNEL"] = "test_rec_chan"
 

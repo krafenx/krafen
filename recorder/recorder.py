@@ -39,6 +39,12 @@ import requests
 import websocket
 
 
+def _log_tail(path: Path) -> str:
+    with path.open("rb") as stream:
+        stream.seek(max(0, stream.seek(0, 2) - 65536))
+        return stream.read().decode("utf-8", errors="replace")
+
+
 def _read_dotenv_lines(env_file: Path) -> list[str]:
     if not env_file.is_file():
         return []
@@ -96,7 +102,7 @@ def _recorder_needs_log_file() -> bool:
     return False
 
 
-if _recorder_needs_log_file():
+if os.environ.get("VOD_ENABLED", "0").strip() == "1" and _recorder_needs_log_file():
     try:
         _log_dir = ROOT_DIR / "data"
         _log_dir.mkdir(parents=True, exist_ok=True)
@@ -363,12 +369,12 @@ class ChatRecorder(threading.Thread):
         self.channel = channel.lower()
         self.out_file = out_file
         self.start_ts = time.time()
-        self._stop = threading.Event()
+        self._chat_stop = threading.Event()
         self._buffer: list[str] = []
         self.ws = None
 
     def stop(self) -> None:
-        self._stop.set()
+        self._chat_stop.set()
         ws = self.ws
         if ws is not None:
             try:
@@ -426,7 +432,7 @@ class ChatRecorder(threading.Thread):
 
     def run(self) -> None:
         backoff = 5
-        while not self._stop.is_set():
+        while not self._chat_stop.is_set():
             try:
                 log("chat: подключение к IRC...")
                 self.ws = websocket.create_connection(
@@ -439,20 +445,20 @@ class ChatRecorder(threading.Thread):
                 self.ws.send(f"JOIN #{self.channel}")
                 backoff = 5
                 log("chat: в канале, пишу сообщения")
-                while not self._stop.is_set():
+                while not self._chat_stop.is_set():
                     try:
                         data = self.ws.recv()
                         if not data:
                             break
                         self._handle(data)
                     except websocket.WebSocketTimeoutException:
-                        if not self._stop.is_set():
+                        if not self._chat_stop.is_set():
                             self.ws.send("PING :tmi.twitch.tv")
             except Exception as exc:  # noqa: BLE001 - переподключаемся всегда
-                if self._stop.is_set():
+                if self._chat_stop.is_set():
                     break
                 log(f"chat: {exc} — повтор через {backoff}с")
-                self._stop.wait(backoff)
+                self._chat_stop.wait(backoff)
                 backoff = min(backoff * 2, 120)
             finally:
                 try:
@@ -477,11 +483,24 @@ def disk_free_gb() -> float:
 
 def rotate_old_recordings() -> None:
     """Удалять самые старые завершённые записи, пока свободно < MIN_FREE_GB."""
+    # Pending cloud jobs may be the only remaining copy.
+    if _effective_rclone_remote() or tg_configured():
+        if disk_free_gb() < MIN_FREE_GB:
+            log("Недостаточно места. Не удаляю записи, ожидающие выгрузки.")
+        return
+    def eligible(folder: Path) -> bool:
+        try:
+            meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+            return isinstance(meta, dict) and not meta.get("telegram_pending") and not meta.get("cloud_pending")
+        except (ValueError, OSError):
+            return False
+
     attempted: set[Path] = set()
     while disk_free_gb() < MIN_FREE_GB:
         candidates = sorted(
             (p for p in RECORD_DIR.iterdir()
-             if p not in attempted and p.is_dir() and (p / "meta.json").exists()),
+             if p not in attempted and p.is_dir() and (p / "meta.json").exists()
+             and not (p / ".processing.json").exists() and eligible(p)),
             key=lambda p: p.name,
         )
         if not candidates:
@@ -506,7 +525,7 @@ def _format_size(num_bytes: int) -> str:
 
 
 def upload_to_cloud(folder: Path) -> bool:
-    """rclone move папки записи в облако. True — успех, локальная копия снесена."""
+    """Copy, verify and only then retire the local recording."""
     remote = _effective_rclone_remote()
     if not remote:
         return False
@@ -516,8 +535,8 @@ def upload_to_cloud(folder: Path) -> bool:
         return False
     dest = _rclone_dest(remote, folder.name)
     cmd = [
-        rclone_exe, "move", str(folder), dest,
-        "--delete-empty-src-dirs", "--transfers", "4", "--checkers", "8", "--stats-one-line", "-v",
+        rclone_exe, "copy", str(folder), dest,
+        "--transfers", "4", "--checkers", "8", "--stats-one-line", "-v",
         *_rclone_extra_flags(remote),
     ]
     try:
@@ -529,10 +548,17 @@ def upload_to_cloud(folder: Path) -> bool:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=None,
+            timeout=24 * 3600,
             creationflags=_WIN_NO_WINDOW,
         )
         if res.returncode == 0:
+            verify = subprocess.run(
+                [rclone_exe, "check", str(folder), dest, "--one-way", *_rclone_extra_flags(remote)],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=3600, creationflags=_WIN_NO_WINDOW,
+            )
+            if verify.returncode:
+                log(f"cloud: проверка не прошла, сохраняю {folder.name}")
+                return False
             vod_title = folder.name
             meta_p = folder / "meta.json"
             if meta_p.is_file():
@@ -541,7 +567,7 @@ def upload_to_cloud(folder: Path) -> bool:
                 except Exception:
                     pass
             if folder.exists():
-                shutil.rmtree(folder, ignore_errors=True)
+                shutil.rmtree(folder)
             log(f"cloud: {folder.name} загружена в Google Drive, локальная копия удалена")
             notify_vps_vod_ready(folder.name, vod_title)
             return True
@@ -552,18 +578,69 @@ def upload_to_cloud(folder: Path) -> bool:
     return False
 
 
-def sync_pending_uploads() -> None:
-    """Дозагружает завершённые локальные записи (с meta.json), если прошлая выгрузка прервалась."""
-    if not _effective_rclone_remote() or not RECORD_DIR.exists():
+_jobs_ready = threading.Event()
+
+
+def _write_job(path: Path, meta: dict) -> None:
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(path)
+
+
+def _finish_job(folder: Path) -> None:
+    pending = folder / ".processing.json"
+    ready = folder / "meta.json"
+    video = folder / "video.mp4"
+    if pending.exists():
+        meta = json.loads(pending.read_text(encoding="utf-8"))
+        remux_mpegts_to_mp4(video)
+        meta["size_bytes"] = video.stat().st_size
+        meta["size_label"] = _format_size(meta["size_bytes"])
+        if extract_vod_thumbnail(video, folder / "thumb.jpg", meta["duration_s"]):
+            meta["thumb_file"] = "thumb.jpg"
+        if generate_whisper_transcript(video, folder / "transcript.vtt"):
+            meta["transcript_file"] = "transcript.vtt"
+        meta["telegram_pending"] = tg_configured()
+        meta["cloud_pending"] = bool(_effective_rclone_remote())
+        _write_job(ready, meta)
+        pending.unlink()
+    if not ready.is_file() or _stop_event.is_set():
         return
-    pending = sorted(
-        (p for p in RECORD_DIR.iterdir() if p.is_dir() and (p / "meta.json").is_file()),
-        key=lambda p: p.name,
-    )
-    for folder in pending:
+    meta = json.loads(ready.read_text(encoding="utf-8"))
+    if meta.get("telegram_pending"):
+        if not tg_configured() or not upload_to_telegram(folder, meta):
+            return
+        meta["telegram_pending"] = False
+        _write_job(ready, meta)
+    if _effective_rclone_remote() and not _stop_event.is_set():
+        upload_to_cloud(folder)
+
+
+def sync_pending_uploads() -> None:
+    if not RECORD_DIR.is_dir():
+        return
+    for folder in sorted(RECORD_DIR.iterdir()):
         if _stop_event.is_set():
             break
-        upload_to_cloud(folder)
+        if not folder.is_dir() or folder.is_symlink():
+            continue
+        try:
+            if (folder / ".processing.json").exists() or (
+                (folder / "meta.json").exists() and (tg_configured() or _effective_rclone_remote())
+            ):
+                _finish_job(folder)
+        except Exception as exc:
+            log(f"Постобработка {folder.name}: {exc}")
+
+
+def _job_worker() -> None:
+    while not _stop_event.is_set():
+        _jobs_ready.clear()
+        try:
+            sync_pending_uploads()
+        except OSError as exc:
+            log(f"Очередь записей: {exc}")
+        _jobs_ready.wait(120)
 
 
 def test_cloud_connection() -> int:
@@ -790,7 +867,7 @@ def remux_mpegts_to_mp4(video: Path) -> bool:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=None,
+                timeout=24 * 3600,
                 check=False,
                 creationflags=_WIN_NO_WINDOW,
             )
@@ -976,7 +1053,7 @@ def record_session(stream: dict) -> None:
     base_name = f"{stamp}_{slugify(stream.get('title') or 'stream')}"
     folder = RECORD_DIR / base_name
     suffix = 2
-    while folder.exists() and (folder / "meta.json").exists():
+    while folder.exists():
         folder = RECORD_DIR / f"{base_name}_{suffix}"
         suffix += 1
     folder.mkdir(parents=True, exist_ok=True)
@@ -1034,7 +1111,7 @@ def record_session(stream: dict) -> None:
             tail = ""
             if sl_log.is_file():
                 try:
-                    tail = sl_log.read_text(encoding="utf-8", errors="replace").strip()[-400:]
+                    tail = _log_tail(sl_log).strip()[-400:]
                 except OSError:
                     tail = ""
             log(f"streamlink завершился без видео (код {proc.returncode})" + (f": {tail}" if tail else ""))
@@ -1045,28 +1122,8 @@ def record_session(stream: dict) -> None:
             sl_log.unlink(missing_ok=True)
             meta["ended_at"] = datetime.now(timezone.utc).isoformat()
             meta["duration_s"] = duration_s
-            remux_mpegts_to_mp4(video)
-            _set_rec_state("processing", "Постобработка и обложка VOD", folder.name)
-            v_bytes = video.stat().st_size
-            meta["size_bytes"] = v_bytes
-            meta["size_label"] = _format_size(v_bytes)
-            if extract_vod_thumbnail(video, folder / "thumb.jpg", meta["duration_s"]):
-                meta["thumb_file"] = "thumb.jpg"
-            if generate_whisper_transcript(video, folder / "transcript.vtt"):
-                meta["transcript_file"] = "transcript.vtt"
-            (folder / "meta.json").write_text(
-                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            log(f"запись завершена: {meta['duration_s']}с, чат: "
-                f"{chat_file.stat().st_size if chat_file.exists() else 0} байт")
-
-            # 1) Telegram (нужен локальный файл) → 2) Drive (rclone move) → 3) ротация
-            if tg_configured():
-                upload_to_telegram(folder, meta)
-            if _effective_rclone_remote():
-                _set_rec_state("uploading", "Выгрузка VOD в Google Drive", folder.name)
-                upload_to_cloud(folder)
-            rotate_old_recordings()
+            _write_job(folder / ".processing.json", meta)
+            _jobs_ready.set()
         _set_rec_state("idle", "Ожидание эфира", "")
 
 
@@ -1200,7 +1257,7 @@ def _manage_recorder_autostart_cli(action: str) -> int:
         print(f"Автозапуск Windows: {'ВКЛЮЧЁН (' + str(reg_val) + ')' if reg_val else 'выключен'}")
         print(f"Рекордер (@{CHANNEL}): {'РАБОТАЕТ (PID ' + str(pid) + ')' if alive else 'не запущен'}")
         if RECORDER_LOG_PATH.is_file():
-            tail = RECORDER_LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-10:]
+            tail = _log_tail(RECORDER_LOG_PATH).splitlines()[-10:]
             if tail:
                 print(f"\nПоследние строки {RECORDER_LOG_PATH}:")
                 for ln in tail:
@@ -1270,6 +1327,11 @@ def _manage_recorder_autostart_cli(action: str) -> int:
 
 
 def main() -> None:
+    if os.environ.get("VOD_ENABLED", "0").strip() != "1" and not any(
+        flag in sys.argv[1:] for flag in ("--stop", "--uninstall-autostart", "--status")
+    ):
+        print("VOD_ENABLED=0: recorder disabled")
+        return
     if "--test-cloud" in sys.argv[1:]:
         sys.exit(test_cloud_connection())
     for flag, act in (
@@ -1306,23 +1368,25 @@ def main() -> None:
         rc_path = _resolve_bin(RCLONE_BIN, "rclone")
         log(f"облако: {eff_remote} "
             f"({'rclone: ' + rc_path if rc_path else 'ВНИМАНИЕ: rclone не найден!'})")
-        sync_pending_uploads()
 
     log(f"слежу за twitch.tv/{CHANNEL}...")
     _set_rec_state("idle", "Ожидание эфира", "")
     _start_vps_heartbeat_thread()
+    threading.Thread(target=_job_worker, name="vod-jobs", daemon=True).start()
     try:
         while _running and not _stop_event.is_set():
             stream = get_live_stream()
             if stream:
                 rotate_old_recordings()
+                if disk_free_gb() < MIN_FREE_GB:
+                    _stop_event.wait(POLL_INTERVAL)
+                    continue
                 try:
                     record_session(stream)
                 except Exception as exc:  # noqa: BLE001
                     log(f"ошибка сессии: {exc}")
                     _stop_event.wait(30)
             else:
-                sync_pending_uploads()
                 _stop_event.wait(POLL_INTERVAL)
     finally:
         try:

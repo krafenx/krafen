@@ -14,7 +14,7 @@ from krafen_app.config import DEFAULT_PROFILE, MSK_TZ, PROFILES, profile_spec
 from krafen_app.security.sessions import constant_time_equal
 from krafen_app.security.url_safety import text
 from krafen_app.services.admin_service import AdminService, AuthTokensPort
-from krafen_app.services.backup_service import BackupService
+from krafen_app.services.backup_service import BackupBuildError, BackupService
 from krafen_app.services.list_import_service import ListImportService
 from krafen_app.services.suggestions_service import SuggestionsService
 
@@ -216,7 +216,11 @@ def create_admin_router(
     def admin_download_backup_zip(request: Request) -> Response:
         require_admin(request, DEFAULT_PROFILE)
         rate_limit(request, "admin_backup_zip", 10, 60)
-        zip_bytes = backup_service.build_full_server_backup_zip()
+        try:
+            zip_bytes = backup_service.build_full_server_backup_zip()
+        except BackupBuildError as exc:
+            log_admin_event(request, "backup_export_zip", "error", str(exc))
+            return json_response({"ok": False, "error": str(exc)}, 500)
         stamp = datetime.now(MSK_TZ).strftime("%Y-%m-%d_%H-%M")
         fname = f"krafen-server-backup-{stamp}-msk.zip"
         log_admin_event(request, "backup_export_zip", "ok", f"ZIP {fname} ({len(zip_bytes)} байт)")

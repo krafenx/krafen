@@ -212,6 +212,7 @@ class CollectionsService:
     ) -> None:
         self._repo = repository
         self._specs = list_specs
+        self._generation = 0
         self._cache = cache if cache is not None else {}
         self._cache_lock = cache_lock if cache_lock is not None else threading.Lock()
 
@@ -220,6 +221,13 @@ class CollectionsService:
         normalizer = NORMALIZERS[spec["normalizer"]]
         normalized = [normalizer(item) for item in raw_items]
         return [item for item in normalized if item][: spec["max_items"]]
+
+    def _publish(self, key: str, state: CollectionState, generation: int) -> None:
+        with self._cache_lock:
+            current = self._cache.get(key)
+            if generation != self._generation or (current and current["revision"] > state["revision"]):
+                return
+            self._cache[key] = {"ts": time.time(), "revision": state["revision"], "items": list(state["items"])}
 
     def read_list(self, name: str, *, use_cache: bool = True, owner: str = DEFAULT_PROFILE) -> CollectionState:
         cache_key = collection_key(owner, name)
@@ -230,13 +238,10 @@ class CollectionsService:
                 if cached and cached["ts"] > time.time() - ttl:
                     return {"revision": cached["revision"], "items": list(cached["items"])}
 
-        state = self._repo.get_state(name, owner=owner)
         with self._cache_lock:
-            self._cache[cache_key] = {
-                "ts": time.time(),
-                "revision": state["revision"],
-                "items": list(state["items"]),
-            }
+            generation = self._generation
+        state = self._repo.get_state(name, owner=owner)
+        self._publish(cache_key, state, generation)
         return state
 
     def update_list_atomic(
@@ -246,14 +251,11 @@ class CollectionsService:
         items: list[dict[str, Any]],
         owner: str = DEFAULT_PROFILE,
     ) -> tuple[bool, CollectionState]:
+        with self._cache_lock:
+            generation = self._generation
         ok, state = self._repo.update_atomic(name, expected_revision, items, owner=owner)
         cache_key = collection_key(owner, name)
-        with self._cache_lock:
-            self._cache[cache_key] = {
-                "ts": time.time(),
-                "revision": state["revision"],
-                "items": list(state["items"]),
-            }
+        self._publish(cache_key, state, generation)
         return ok, state
 
     def save_raw_list(
@@ -302,6 +304,7 @@ class CollectionsService:
         now = time.time()
         counts: dict[str, int] = {}
         with self._cache_lock:
+            self._generation += 1
             for name, (next_rev, stored) in restored.items():
                 self._cache[collection_key(owner, name)] = {
                     "ts": now,
@@ -318,6 +321,7 @@ class CollectionsService:
     def invalidate_cache(self, owner: str | None = None) -> int:
         """Сбрасывает кэш коллекций целиком или для конкретного профиля."""
         with self._cache_lock:
+            self._generation += 1
             if owner is None:
                 count = len(self._cache)
                 self._cache.clear()

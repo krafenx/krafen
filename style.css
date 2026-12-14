@@ -8,7 +8,7 @@
     --void: #050505;
     --abyss: #0a0a0c;
     --silver: #a0a0a0;
-    --silver-dim: #666666;
+    --silver-dim: #aaa;
     --silver-bright: #e0e0e0;
     --crimson: #7c0a0a;
     --crimson-bright: #a31313;
@@ -207,6 +207,10 @@ body.calm .fog { opacity: 0; }
     opacity: 0; pointer-events: none;
     transition: opacity .35s var(--ease);
 }
+
+.mobile-nav:not(.open), .modal:not(.open) { visibility: hidden; }
+html:not(.motion-ready) .reveal { opacity: 1; transform: none; filter: none; }
+:focus-visible { outline: 2px solid #ffc68b; outline-offset: 3px; }
 .mobile-nav.open { opacity: 1; pointer-events: auto; }
 .mobile-nav a {
     font-family: var(--font-heading); font-size: clamp(23px, 5.6vw, 30px);
@@ -535,7 +539,10 @@ main { position: relative; z-index: 10; }
 
 /* ---------- сетки и утилиты ---------- */
 .grid-2 { display: grid; grid-template-columns: 1.25fr 1fr; gap: 20px; }
-.grid-2-eq { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+.grid-2-eq > * { min-width: 0; }
+#game-list:empty, #wish-list:empty, .setup-grid:empty { min-height: min(36vh, 300px); }
+.game-name button { font: inherit; color: inherit; text-align: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+.grid-2-eq { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
 .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
 .pad-card { padding: 28px; }
 .row { display: flex; align-items: center; gap: 14px; }
@@ -805,7 +812,7 @@ footer.site .foot-name {
     .rail, .rail-line, .rail-progress { display: none; }
 }
 @media (max-width: 980px) {
-    .grid-2, .grid-2-eq { grid-template-columns: 1fr; }
+    .grid-2, .grid-2-eq { grid-template-columns: minmax(0, 1fr); }
     .social-grid, .grid-3 { grid-template-columns: 1fr 1fr; }
     .section { padding: 92px 24px; }
     .section:first-child { padding-top: 126px; }
@@ -861,4 +868,15 @@ footer.site .foot-name {
 @media (prefers-reduced-motion: reduce) {
     .reveal { transition: none; opacity: 1; filter: none; transform: none; }
     .fog, .scroll-cue .wheel::after { animation: none; }
+}
+
+.version-choice {
+    color: #eee; background: #18181c; border: 1px solid #555;
+    border-radius: 16px; max-width: min(90vw, 36rem); padding: 1.4rem;
+}
+.version-choice::backdrop { background: #000a; }
+.version-choice pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.version-choice button, .save-indicator + button {
+    background: #33343a; color: white; border-radius: 8px; padding: .6rem .9rem;
+    cursor: pointer; margin: .25rem;
 }

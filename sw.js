@@ -2,12 +2,31 @@
    Krafen — Service Worker (PWA Shell Caching, Offline Fallback & Web Push)
    ========================================================================== */
 
-const CACHE_VERSION = 'krafen-v6';
+const CACHE_VERSION = 'krafen-v11';
+const LAZY_ASSETS = [
+    '/fonts/alice-cyrillic-400-normal.woff2',
+    '/fonts/alice-latin-400-normal.woff2',
+    '/fonts/cormorant-infant-cyrillic-400-italic.woff2',
+    '/fonts/cormorant-infant-cyrillic-400-normal.woff2',
+    '/fonts/cormorant-infant-cyrillic-500-normal.woff2',
+    '/fonts/cormorant-infant-latin-400-italic.woff2',
+    '/fonts/cormorant-infant-latin-400-normal.woff2',
+    '/fonts/cormorant-infant-latin-500-normal.woff2',
+    '/fonts/jetbrains-mono-cyrillic-wght-normal.woff2',
+    '/fonts/jetbrains-mono-latin-wght-normal.woff2',
+    '/fonts/manrope-cyrillic-wght-normal.woff2',
+    '/fonts/manrope-latin-wght-normal.woff2',
+    '/watchlist.js?v=11',
+    '/gamelist.js?v=11',
+    '/wishlist.js?v=11',
+    '/setup.js?v=11',
+];
 const PRECACHE_ASSETS = [
     '/',
-    '/style.css',
-    '/app.js',
-    '/cmdk.js',
+    '/fonts.css?v=11',
+    '/style.css?v=11',
+    '/app.js?v=11',
+    '/cmdk.js?v=11',
     '/favicon.png',
     '/icon-192.png',
     '/icon-512.png',
@@ -34,61 +53,42 @@ self.addEventListener('activate', (event) => {
     event.waitUntil(
         caches.keys().then((keys) => {
             return Promise.all(
-                keys.filter((key) => key !== CACHE_VERSION).map((key) => caches.delete(key))
+                keys.filter((key) => /^krafen-v\d+$/.test(key) && key !== CACHE_VERSION).map((key) => caches.delete(key))
             );
         }).then(() => self.clients.claim())
     );
 });
 
-self.addEventListener('fetch', (event) => {
-    const request = event.request;
-    if (request.method !== 'GET') return;
+const offline = () => new Response('Нет соединения', {
+    status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+});
 
+self.addEventListener('fetch', event => {
+    const { request } = event;
     const url = new URL(request.url);
+    if (request.method !== 'GET' || url.origin !== self.location.origin) return;
+    const navigation = request.mode === 'navigate';
+    const key = url.pathname + url.search;
+    const page = /^\/(?:danonsha\/)?(?:index|gamelist|wishlist|watchlist|setup|wrapped|danonsha)?(?:\.html)?$/;
+    const wrapped = /^\/wrapped(?:\.html)?$/.test(url.pathname)
+        && [...url.searchParams].every(([name, value]) =>
+            (name === 'year' && /^(all|\d{4})$/.test(value)) ||
+            (name === 'profile' && ['krafen', 'danonsha'].includes(value)));
+    if (navigation) {
+        if (!page.test(url.pathname) || (url.search && !wrapped)) return;
+    } else if (!PRECACHE_ASSETS.includes(key) && !LAZY_ASSETS.includes(key)) return;
 
-    // Внешние запросы, API и потоковое видео VOD не перехватываем через Service Worker кэш
-    if (url.origin !== self.location.origin || url.pathname.startsWith('/api/') || url.pathname.startsWith('/vods/')) {
-        return;
-    }
-
-    // 1. Навигация по страницам (HTML): Network-first с офлайн-резервом
-    if (request.mode === 'navigate') {
-        event.respondWith(
-            fetch(request)
-                .then((networkResponse) => {
-                    if (networkResponse && networkResponse.status === 200) {
-                        const copy = networkResponse.clone();
-                        caches.open(CACHE_VERSION).then((cache) => cache.put(request, copy));
-                    }
-                    return networkResponse;
-                })
-                .catch(async () => {
-                    const cached = await caches.match(request);
-                    if (cached) return cached;
-                    const home = await caches.match('/');
-                    return home || new Response('Офлайн режим', {
-                        status: 503,
-                        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-                    });
-                })
-        );
-        return;
-    }
-
-    // 2. Статические ассеты (CSS, JS, картинки, манифест): Stale-While-Revalidate
-    event.respondWith(
-        caches.match(request).then((cachedResponse) => {
-            const fetchPromise = fetch(request).then((networkResponse) => {
-                if (networkResponse && networkResponse.status === 200) {
-                    const copy = networkResponse.clone();
-                    caches.open(CACHE_VERSION).then((cache) => cache.put(request, copy));
-                }
-                return networkResponse;
-            }).catch(() => cachedResponse);
-
-            return cachedResponse || fetchPromise;
-        })
-    );
+    const cacheKey = navigation && wrapped ? '/wrapped' : request;
+    const cache = caches.open(CACHE_VERSION);
+    const cached = cache.then(c => c.match(cacheKey)).catch(() => undefined);
+    const network = navigation ? fetch(request) : cached.then(hit => hit ? null : fetch(request));
+    event.waitUntil(network.then(response => {
+        if (!response || response.status !== 200 || response.redirected) return;
+        const copy = response.clone();
+        return cache.then(c => c.put(cacheKey, copy));
+    }).catch(() => {}));
+    event.respondWith(network.then(async response => response || await cached || offline())
+        .catch(async () => (await cached) || offline()));
 });
 
 self.addEventListener('push', (event) => {
