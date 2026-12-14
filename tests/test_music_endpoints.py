@@ -120,6 +120,16 @@ class MusicEndpointsTests(unittest.TestCase):
                 self.assertEqual(server._catalog_art(dict(track, album=album)), expected)
                 self.assertEqual(get.call_args.kwargs["params"]["term"], "Artist " + album)
 
+    def test_deezer_cover_without_album(self):
+        track = {"artist": "Baby Cute", "name": "След", "album": ""}
+        art = "https://cdn-images.dzcdn.net/images/cover/3fb62a64a0b93edbc38e1d4df61bc042/250x250-000000-80-0-0.jpg"
+        for artist, expected in (("Baby Cute", art), ("Other", None)):
+            row = {"artist": {"name": artist}, "title": "След", "album": {"cover_medium": art}}
+            with self.subTest(artist=artist), mock.patch.object(server.requests, "get", side_effect=[
+                _FakeResponse(200, {"results": []}), _FakeResponse(200, {"data": [row]})
+            ]):
+                self.assertEqual(server._catalog_art(track), expected)
+
     def test_lastfm_missing_key_returns_503(self) -> None:
         with mock.patch.object(server, "LASTFM_API_KEY", ""), mock.patch.object(server, "LASTFM_USER", "krafen"):
             resp = server.lastfm(_fake_request())

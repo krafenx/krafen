@@ -2640,6 +2640,24 @@ def _catalog_art(track: dict[str, Any]) -> str | None:
                 matches.append((same_album, art))
         if matches:
             return max(matches, key=lambda match: match[0])[1]
+    if not norm(track.get("album")):
+        response = requests.get(
+            "https://api.deezer.com/search",
+            params={"q": f"{track['artist']} {track['name']}"},
+            timeout=(2, 4),
+        )
+        payload = response.json() if response.status_code == 200 else {}
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict) or norm(row.get("title")) != title:
+                continue
+            performer = row.get("artist")
+            if not isinstance(performer, dict) or norm(performer.get("name")) != artist:
+                continue
+            album = row.get("album")
+            art = album.get("cover_medium") if isinstance(album, dict) else None
+            if isinstance(art, str) and re.fullmatch(r"https://cdn-images\.dzcdn\.net/images/cover/[a-f0-9]{32}/[\d-]+x[\d-]+\.jpg", art):
+                return art
     return None
 
 
