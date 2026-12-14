@@ -4,7 +4,8 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="referrer" content="no-referrer">
-    <title>Из Кинопоиска в KinoKino — krafen</title>
+    <title>Поиск фильмов, сериалов и аниме — KinoKino · krafen</title>
+    <meta name="description" content="Поиск фильмов, сериалов и аниме по названию или ссылке Кинопоиска с переходом на KinoKino.">
     <meta name="robots" content="noindex, nofollow">
     <link rel="icon" type="image/png" href="/favicon.png">
     <link rel="apple-touch-icon" href="/icon-192.png">
@@ -77,6 +78,7 @@
                 <div>
                     <div class="sec-eyebrow">Кинопоиск → KinoKino</div>
                     <h1 class="page-display">kino<span class="grad">kino</span></h1>
+                    <p class="page-tagline">Поиск <em>фильмов, сериалов и аниме</em></p>
                 </div>
                 <div class="page-header-actions">
                     <a class="btn-action" href="/watchlist">Мой Watchlist ↗</a>
@@ -84,7 +86,7 @@
             </div>
 
             <form id="kino" class="glass no-lift kino-panel reveal">
-                <label class="field-label" for="link">Название фильма, сериала или ссылка Кинопоиска</label>
+                <label class="field-label" for="link">Название или ссылка Кинопоиска</label>
                 <div class="kino-row">
                     <input id="link" class="kf-input" maxlength="2048" autocomplete="off" spellcheck="false"
                            placeholder="Например, Интерстеллар" aria-describedby="error" required>
@@ -98,7 +100,7 @@
     </main>
     <footer class="site">
         <div class="foot-name">krafen</div>
-        <a href="/">На главную</a>
+        <a class="btn-action" href="/">← На главную</a>
     </footer>
     <script nonce="__CSP_NONCE__">
         const input = document.getElementById('link');
@@ -158,7 +160,7 @@
             }
             pending = new AbortController();
             const { signal } = pending;
-            feedback.textContent = 'Ищу фильмы и сериалы…';
+            feedback.textContent = 'Ищу фильмы, сериалы и аниме…';
             try {
                 const response = await fetch('/api/kino/search?q=' + encodeURIComponent(query), { signal });
                 if (!response.ok) throw new Error();
