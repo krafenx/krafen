@@ -69,6 +69,27 @@ class SeoTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.client.close()
 
+    def test_spotify_playback_switch(self):
+        headers = {"Origin": "https://krafen.me", "Sec-Fetch-Site": "same-origin"}
+        def toggle(value, client=None):
+            return (client or self.client).post("/api/admin/spotify/playback", headers=headers, json={"enabled": value})
+        self.assertEqual(toggle(False).status_code, 401)
+        original = server._admin_service.spotify_playback_enabled()
+        try:
+            with unittest.mock.patch.dict(server.PROFILE_PASSWORDS, {"krafen": "fixture"}):
+                admin = TestClient(server.app, base_url="https://krafen.me", cookies={server.profile_spec("krafen")["cookie"]: server.create_session("krafen")})
+                self.addCleanup(admin.close)
+                for value in (False, True):
+                    self.assertEqual(toggle(value, admin).json()["enabled"], value)
+                    mode = "on" if value else "off"
+                    self.assertIn(f'data-spotify-playback="{mode}"', self.client.get("/").text)
+                    if not value:
+                        with unittest.mock.patch.object(server, "get_spotify_access_token", side_effect=AssertionError):
+                            self.assertTrue(self.client.get("/api/spotify").json()["disabled"])
+                            server._og_fetch_live_track()
+        finally:
+            server._admin_service.set_spotify_playback(original)
+
     def test_local_fonts(self):
         import re
         sheet = self.client.get("/fonts.css")

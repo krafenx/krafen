@@ -44,6 +44,7 @@ class AuthTokensPort(Protocol):
 
 
 class KVStorePort(Protocol):
+    def set(self, key: str, value: Any) -> None: ...
     def get(self, key: str, default: Any = None) -> Any: ...
 
 
@@ -463,6 +464,7 @@ class AdminService:
             },
             {
                 "id": "spotify",
+                "playback_enabled": self.spotify_playback_enabled(),
                 "name": "Spotify Web API",
                 "status": (
                     "ok"
@@ -762,6 +764,13 @@ class AdminService:
             "broken_count": len(broken),
             "broken": broken,
         }
+
+    def spotify_playback_enabled(self) -> bool:
+        return self._kv.get("spotify_playback_enabled", True) is not False
+
+    def set_spotify_playback(self, enabled: bool) -> None:
+        self._kv.set("spotify_playback_enabled", enabled)
+        self._api_cache.invalidate("spotify", "spotify_recent", "spotify_stale")
 
     def disconnect_spotify(self) -> dict[str, Any]:
         tokens = self._auth.read_tokens()

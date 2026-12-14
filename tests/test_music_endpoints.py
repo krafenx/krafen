@@ -61,6 +61,7 @@ class _FakeResponse:
 
 class MusicEndpointsTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(mock.patch.object(server._admin_service, "spotify_playback_enabled", return_value=True))
         server._api_cache.clear()
         server._rate_limiter.clear()
 

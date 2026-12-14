@@ -1499,8 +1499,10 @@
                     let actionHtml = '';
                     if (it.id === 'spotify') {
                         actionHtml = it.connected
-                            ? `<button type="button" class="btn-action" data-integ-action="spotify-disconnect">Отключить</button>`
+                            ? `<button type="button" class="btn-action" data-integ-action="spotify-disconnect">Отвязать аккаунт</button>`
                             : `<a href="/api/spotify/auth" class="btn-action">Подключить ↗</a>`;
+                        const enabled = it.playback_enabled !== false;
+                        actionHtml += ' <button type="button" class="btn-action" role="switch" aria-label="Получать музыку через Spotify Web API" aria-checked="' + enabled + '" data-integ-action="spotify-playback">Spotify Web API · ' + (enabled ? 'вкл' : 'выкл') + '</button>';
                     } else if (it.id === 'github_update') {
                         actionHtml = `<button type="button" class="btn-action" data-integ-action="github-update">Проверить</button>`;
                     }
@@ -1740,6 +1742,23 @@
                 const act = btn.dataset.integAction;
                 if (act === 'github-update') {
                     triggerGithubUpdate();
+                } else if (act === 'spotify-playback') {
+                    const enabled = btn.getAttribute('aria-checked') !== 'true';
+                    btn.disabled = true;
+                    try {
+                        const res = await profileFetch('/api/admin/spotify/playback', {
+                            method: 'POST', credentials: 'same-origin',
+                            headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled})
+                        });
+                        if (!res.ok) throw new Error();
+                        btn.setAttribute('aria-checked', String(enabled));
+                        btn.textContent = 'Spotify Web API · ' + (enabled ? 'вкл' : 'выкл');
+                        toast(enabled ? 'Spotify Web API включён' : 'Плеер переключён на ListenBrainz');
+                    } catch {
+                        toast('Не удалось сохранить настройку Spotify');
+                    } finally {
+                        btn.disabled = false;
+                    }
                 } else if (act === 'spotify-disconnect') {
                     if (!confirm('Отвязать текущий аккаунт Spotify?')) return;
                     const res = await profileFetch('/api/admin/spotify/disconnect', {

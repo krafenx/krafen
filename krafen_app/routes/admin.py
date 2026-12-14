@@ -9,6 +9,7 @@ from typing import Any
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, StrictBool
 
 from krafen_app.config import DEFAULT_PROFILE, MSK_TZ, PROFILES, profile_spec
 from krafen_app.security.sessions import constant_time_equal
@@ -17,6 +18,10 @@ from krafen_app.services.admin_service import AdminService, AuthTokensPort
 from krafen_app.services.backup_service import BackupBuildError, BackupService
 from krafen_app.services.list_import_service import ListImportService
 from krafen_app.services.suggestions_service import SuggestionsService
+
+
+class SpotifyPlaybackSetting(BaseModel):
+    enabled: StrictBool
 
 
 def create_admin_router(
@@ -263,6 +268,15 @@ def create_admin_router(
         if status == 200:
             log_admin_event(request, "list_import", "ok", detail)
         return json_response(resp_body, status)
+
+    @router.post("/api/admin/spotify/playback")
+    def admin_spotify_playback(setting: SpotifyPlaybackSetting, request: Request) -> JSONResponse:
+        require_same_origin(request)
+        require_admin(request, DEFAULT_PROFILE)
+        rate_limit(request, "admin_spotify_setting", 20, 60)
+        admin_service.set_spotify_playback(setting.enabled)
+        log_admin_event(request, "spotify_playback", "ok", "Включён" if setting.enabled else "Выключен")
+        return json_response({"ok": True, "enabled": setting.enabled}, 200)
 
     @router.post("/api/admin/spotify/disconnect")
     def admin_spotify_disconnect(request: Request) -> JSONResponse:

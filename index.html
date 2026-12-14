@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="ru" data-spotify-playback="__SPOTIFY_PLAYBACK__">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -711,8 +711,9 @@
                 try {
                     const signal = AbortSignal.timeout(12000);
                     let source = 'Spotify';
-                    let res = await timedFetch('/api/spotify', { headers: { Accept: 'application/json' }, cache: 'no-store', signal });
-                    let data = res.ok ? await res.json() : null;
+                    let res = document.documentElement.dataset.spotifyPlayback === 'off' ? null : await timedFetch('/api/spotify', { headers: { Accept: 'application/json' }, cache: 'no-store', signal });
+                    let data = res?.ok ? await res.json() : null;
+                    if (data?.disabled) document.documentElement.dataset.spotifyPlayback = "off";
                     if (!data?.track) {
                         if (document.hidden) return;
                         res = await timedFetch('/api/listenbrainz', { headers: { Accept: 'application/json' }, cache: 'no-store', signal });

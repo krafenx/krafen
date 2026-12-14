@@ -3027,6 +3027,8 @@ def spotify(request: Request) -> JSONResponse:
     rate_limit(request, "spotify", 60, 60)
 
     with _music_locks["spotify"]:
+        if not _admin_service.spotify_playback_enabled():
+            return j({"track": None, "recent": [], "disabled": True})
         return _load_spotify()
 
 
@@ -3586,10 +3588,11 @@ def _og_load_img(url: str | None, fallback_path: Path | None) -> Any:
 
 
 def _og_fetch_live_track() -> dict[str, Any] | None:
-    hit = cached_api_get("spotify")
+    enabled = _admin_service.spotify_playback_enabled()
+    hit = cached_api_get("spotify") if enabled else None
     if hit and hit[0] == 200 and isinstance(hit[1], dict) and hit[1].get("track"):
         return hit[1]["track"]
-    if os.environ.get("OG_FETCH_REMOTE", "1").strip() != "0" and SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET:
+    if enabled and os.environ.get("OG_FETCH_REMOTE", "1").strip() != "0" and SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET:
         try:
             token = get_spotify_access_token()
             if token:
@@ -4344,6 +4347,8 @@ def static_file(full_path: str, request: Request) -> Response:
         status = 404 if path.name.lower() == "404.html" else 200
         nonce = b64url(secrets.token_bytes(16))
         body = path.read_text(encoding="utf-8", errors="replace").replace("__CSP_NONCE__", nonce)
+        if path == ROOT / "index.html":
+            body = body.replace("__SPOTIFY_PLAYBACK__", "on" if _admin_service.spotify_playback_enabled() else "off")
         if not _SETTINGS.vod_enabled and path.name in {"danonsha.html", "admin.html", "wrapped.html"}:
             body = without_archive(body)
         encoded = body.encode("utf-8")

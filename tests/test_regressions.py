@@ -18,7 +18,7 @@ class RegressionTests(unittest.TestCase):
             time.sleep(0.025)
             return mock.Mock(status_code=204)
 
-        with mock.patch.object(server, "_api_cache", ApiCache()), \
+        with mock.patch.object(server._admin_service, "spotify_playback_enabled", return_value=True), mock.patch.object(server, "_api_cache", ApiCache()), \
                 mock.patch.object(server, "rate_limit"), \
                 mock.patch.object(server, "get_spotify_access_token", return_value="fixture"), \
                 mock.patch.object(server, "_get_spotify_recent_tracks", return_value=[{"name": "Last"}]), \
