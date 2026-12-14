@@ -30,13 +30,23 @@
             .kino-row input { flex: auto; }
         }
         #status:not(:empty) { margin-top: 20px; color: var(--silver); }
-        #results { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr)); gap: 12px; }
-        #results:not(:empty) { margin-top: 18px; }
-        .hit { display: flex; align-items: center; gap: 14px; padding: 12px; border: 1px solid var(--glass-border); border-radius: 14px; color: white; text-decoration: none; overflow-wrap: anywhere; }
-        .hit:hover, .hit:focus-visible { background: rgba(124, 10, 10, .18); border-color: #b44545; }
-        .hit img { width: 58px; height: 87px; object-fit: cover; border-radius: 6px; }
+        .shelf { display: grid; grid-template-columns: repeat(auto-fill, minmax(164px, 1fr)); gap: 26px 18px; }
+        .shelf:not(:empty), #recent { margin-top: 32px; }
+        .recent-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+        .recent-head h2 { font: 500 clamp(22px, 4vw, 36px) var(--font-display); }
+        .tile { display: flex; flex-direction: column; min-width: 0; gap: 12px; }
+        .hit { flex: 1; color: var(--silver-bright); text-decoration: none; overflow-wrap: anywhere; }
+        .cover { display: grid; place-items: center; position: relative; aspect-ratio: 2 / 3; overflow: hidden;
+            border: 1px solid var(--glass-border); border-radius: 14px; background: linear-gradient(145deg,#321519,#101014);
+            margin-bottom: 12px; color: var(--silver); }
+        .hit:hover .cover, .hit:focus-visible .cover { border-color: #b44545; }
+        .cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+        .score { position: absolute; top: 9px; left: 9px; padding: 5px 8px; border-radius: 8px;
+            color: #ffe2a6; background: #08080be6; font: 12px var(--font-mono); }
         .hit small { display: block; margin-top: 6px; color: var(--silver); }
-        .hit::after { content: "↗"; margin-left: auto; }
+        .tile .btn-action { white-space: normal; padding-inline: 5px; letter-spacing: .08em; }
+        .tile button:disabled { cursor: default; }
+        @media (max-width: 540px) { .shelf { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 12px; } }
     </style>
     <script data-cfasync="false" nonce="__CSP_NONCE__" data-krafen-app src="/app.js?v=11" defer></script>
 </head>
@@ -88,14 +98,21 @@
             <form id="kino" class="glass no-lift kino-panel reveal">
                 <label class="field-label" for="link">Название или ссылка Кинопоиска</label>
                 <div class="kino-row">
-                    <input id="link" class="kf-input" maxlength="2048" autocomplete="off" spellcheck="false"
+                    <input id="link" type="search" class="kf-input" maxlength="2048" autocomplete="off" spellcheck="false"
                            placeholder="Например, Интерстеллар" aria-describedby="error" required>
                     <button type="submit" class="btn-primary">Найти</button>
                 </div>
                 <p id="error" role="alert"></p>
                 <p id="status" role="status"></p>
-                <div id="results"></div>
             </form>
+            <div class="shelf" id="results"></div>
+            <section id="recent" hidden>
+                <div class="recent-head">
+                    <h2>Недавно открытые</h2>
+                    <button class="btn-action" type="button" id="clear-history">Очистить</button>
+                </div>
+                <div class="shelf" id="history"></div>
+            </section>
         </section>
     </main>
     <footer class="site">
@@ -103,15 +120,103 @@
         <a class="btn-action" href="/">← На главную</a>
     </footer>
     <script nonce="__CSP_NONCE__">
+    document.addEventListener('DOMContentLoaded', () => {
         const input = document.getElementById('link');
         const error = document.getElementById('error');
         const results = document.getElementById('results');
         const feedback = document.getElementById('status');
         const submit = document.querySelector('#kino button');
         const linkPattern = /^(?:https?:\/\/)?(?:www\.)?kinopoisk\.ru\/(film|series)\/([0-9]+)\/?(?:[?#].*)?$/i;
+        const historyKey = 'kino.recent.v1';
+        const recent = document.getElementById('recent');
+        const { profileFetch, toast } = window.KrafenUI;
+        const statuses = { planned: 'Планирую', watching: 'Смотрю', watched: 'Просмотрено', dropped: 'Брошено' };
+        const saving = new Set();
+        let saved = new Map();
         let pending;
+        let timer;
+
+        function readHistory() {
+            try {
+                const rows = JSON.parse(localStorage.getItem(historyKey) || '[]');
+                return rows.filter(row => row && /^[0-9]+$/.test(row.kp) && typeof row.title === 'string').slice(0, 12);
+            } catch { return []; }
+        }
+
+        function remember(item) {
+            const rows = readHistory();
+            const previous = rows.find(row => row.kp === item.kp);
+            const next = [item.id ? item : previous || item, ...rows.filter(row => row.kp !== item.kp)];
+            try { localStorage.setItem(historyKey, JSON.stringify(next.slice(0, 12))); } catch {}
+        }
+
+        function showHistory() {
+            const rows = readHistory();
+            recent.hidden = !rows.length;
+            document.getElementById('history').replaceChildren(...rows.map(card));
+        }
+
+        document.getElementById('clear-history').onclick = () => {
+            try { localStorage.removeItem(historyKey); }
+            catch { toast('Не удалось очистить историю'); }
+            showHistory();
+        };
+
+        function syncButton(button) {
+            const id = button.dataset.titleId;
+            button.disabled = saving.has(id) || saved.has(id);
+            button.textContent = saving.has(id) ? 'Сохраняю…' : saved.has(id)
+                ? '✓ ' + (statuses[saved.get(id)] || 'В Watchlist') : '+ В Watchlist';
+        }
+
+        function updateButtons() {
+            document.querySelectorAll('[data-title-id]').forEach(syncButton);
+        }
+
+        async function readList() {
+            const response = await profileFetch('/api/watchlist');
+            if (!response.ok) throw new Error();
+            const state = await response.json();
+            if (!Number.isInteger(state.revision) || !Array.isArray(state.items)) throw new Error();
+            saved = new Map(state.items.map(row => [row.id, row.status]));
+            updateButtons();
+            return state;
+        }
+
+        async function addToList(item) {
+            if (saving.has(item.id)) return;
+            saving.add(item.id);
+            updateButtons();
+            try {
+                const { id, title, titleRu, year, type, poster } = item;
+                const entry = { id, title, titleRu, year, type, poster, status: 'planned' };
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    const state = await readList();
+                    if (saved.has(id)) return;
+                    if (state.items.length >= 500) return toast('Watchlist заполнен');
+                    const response = await profileFetch('/api/watchlist', {
+                        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ revision: state.revision, items: [entry, ...state.items] })
+                    });
+                    if (response.status === 409) continue;
+                    if ([401, 403].includes(response.status)) return toast('Войди в Watchlist и повтори добавление');
+                    if (!response.ok) throw new Error();
+                    const data = await response.json();
+                    if (!data.items.some(row => row.id === id)) throw new Error();
+                    saved.set(id, 'planned');
+                    toast('Добавлено в «Планирую»');
+                    return;
+                }
+                toast('Список изменился. Повтори добавление');
+            } catch { toast('Не удалось сохранить в Watchlist'); }
+            finally {
+                saving.delete(item.id);
+                updateButtons();
+            }
+        }
 
         function resetSearch() {
+            clearTimeout(timer);
             pending?.abort();
             results.replaceChildren();
             error.textContent = '';
@@ -123,13 +228,27 @@
             const link = document.createElement('a');
             link.className = 'hit';
             link.href = 'https://www.kinokino.vip/' + (item.type === 'series' ? 'series' : 'film') + '/' + item.kp + '/';
+            link.addEventListener('click', () => remember(item));
+            link.addEventListener('auxclick', event => {
+                if (event.button === 1) remember(item);
+            });
+            const cover = document.createElement('span');
+            cover.className = 'cover';
+            cover.textContent = item.type === 'series' ? 'Сериал' : 'Фильм';
+            link.append(cover);
             if (item.poster) {
                 const poster = document.createElement('img');
                 poster.alt = '';
                 poster.loading = 'lazy';
                 poster.src = '/api/img?u=' + encodeURIComponent(item.poster);
                 poster.onerror = () => poster.remove();
-                link.append(poster);
+                cover.append(poster);
+            }
+            if (Number.isFinite(item.tmdbRating)) {
+                const score = document.createElement('span');
+                score.className = 'score';
+                score.textContent = '★ ' + item.tmdbRating.toFixed(1) + ' TMDB';
+                cover.append(score);
             }
             const title = document.createElement('span');
             title.textContent = item.titleRu || item.title;
@@ -137,16 +256,44 @@
             details.textContent = [item.type === 'series' ? 'Сериал' : 'Фильм', item.year, item.titleRu && item.title].filter(Boolean).join(' · ');
             title.append(details);
             link.append(title);
-            return link;
+            const tile = document.createElement('article');
+            tile.className = 'tile';
+            tile.append(link);
+            if (item.id) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'btn-action';
+                button.dataset.titleId = item.id;
+                button.onclick = () => addToList(item);
+                syncButton(button);
+                tile.append(button);
+            }
+            return tile;
         }
 
-        input.addEventListener('input', resetSearch);
-        document.getElementById('kino').addEventListener('submit', async event => {
+        function scheduleSearch() {
+            resetSearch();
+            const query = input.value.trim();
+            if (query.length >= 2 && query.length <= 100 && !/^(?:https?:|www\.|kinopoisk\.ru)/i.test(query)) {
+                timer = setTimeout(search, 550);
+            }
+        }
+
+        input.addEventListener('input', event => {
+            if (!event.isComposing) scheduleSearch();
+        });
+        document.getElementById('kino').addEventListener('submit', event => {
             event.preventDefault();
+            search();
+        });
+
+        async function search() {
             resetSearch();
             const query = input.value.trim();
             const match = query.match(linkPattern);
             if (match) {
+                const type = match[1].toLowerCase() === 'series' ? 'series' : 'movie';
+                remember({ type, kp: match[2], title: 'Кинопоиск №' + match[2] });
                 location.assign('https://www.kinokino.vip/' + match[1].toLowerCase() + '/' + match[2] + '/');
                 return;
             }
@@ -163,6 +310,10 @@
             feedback.textContent = 'Ищу фильмы, сериалы и аниме…';
             try {
                 const response = await fetch('/api/kino/search?q=' + encodeURIComponent(query), { signal });
+                if (response.status === 429) {
+                    feedback.textContent = 'Слишком много запросов. Повтори поиск через минуту.';
+                    return;
+                }
                 if (!response.ok) throw new Error();
                 const data = await response.json();
                 if (signal.aborted) return;
@@ -173,7 +324,13 @@
                 feedback.textContent = '';
                 error.textContent = 'Поиск временно недоступен. Попробуй позже или вставь ссылку Кинопоиска.';
             }
+        }
+
+        window.addEventListener('pageshow', () => {
+            showHistory();
+            readList().catch(() => {});
         });
+    });
     </script>
 </body>
 </html>

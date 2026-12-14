@@ -2139,6 +2139,8 @@ def search_tmdb(query: str, item_type: str) -> JSONResponse:
                     "poster": clean_url(tmdb_poster(item.get("poster_path"))),
                 }
             )
+            if item_type == "multi" and item.get("vote_count"):
+                results[-1]["tmdbRating"] = item.get("vote_average")
         return j({"results": results})
     except Exception:
         return j({"error": "tmdb_unavailable"}, 502)
