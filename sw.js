@@ -16,7 +16,7 @@ const LAZY_ASSETS = [
     '/fonts/jetbrains-mono-latin-wght-normal.woff2',
     '/fonts/manrope-cyrillic-wght-normal.woff2',
     '/fonts/manrope-latin-wght-normal.woff2',
-    '/watchlist.js?v=11',
+    '/watchlist.js?v=12',
     '/gamelist.js?v=11',
     '/wishlist.js?v=11',
     '/setup.js?v=11',

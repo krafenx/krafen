@@ -284,7 +284,7 @@
                 return;
             }
             if (query.length >= 2 && query.length <= 100 && !/^(?:https?:|www\.|kinopoisk\.ru)/i.test(query)) {
-                timer = setTimeout(search, query.length === 2 ? 450 : 280);
+                timer = setTimeout(search, query.length === 2 ? 400 : 220);
             }
         }
 
@@ -297,8 +297,7 @@
         });
 
         function displayResults(data) {
-            feedback.textContent = data.partial ? 'Показаны доступные результаты. Повтори поиск для полного списка.'
-                : data.results.length ? 'Выбери, что открыть на kinokino.vip'
+            feedback.textContent = data.results.length ? 'Выбери, что открыть на kinokino.vip'
                 : 'Ссылок не найдено. Попробуй другое название или вставь ссылку Кинопоиска.';
             results.replaceChildren(...data.results.map(card));
         }
@@ -344,10 +343,8 @@
                 if (!response.ok) throw new Error();
                 const data = await response.json();
                 if (signal.aborted) return;
-                if (!data.partial) {
-                    if (searches.size >= 24) searches.delete(searches.keys().next().value);
-                    searches.set(key, { data, expires: Date.now() + 300000 });
-                }
+                if (searches.size >= 24) searches.delete(searches.keys().next().value);
+                searches.set(key, { data, expires: Date.now() + 300000 });
                 displayResults(data);
             } catch {
                 if (controller !== pending || (signal.aborted && signal.reason !== 'timeout')) return;

@@ -28,6 +28,9 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import struct
+from bisect import bisect_left
+from functools import lru_cache
 import time
 import urllib.error
 import urllib.request
@@ -2147,7 +2150,33 @@ def search_tmdb(query: str, item_type: str) -> JSONResponse:
         return j({"error": "tmdb_unavailable"}, 502)
 
 
-_kino_ids = ApiCache(max_entries=4096)
+# Local snapshot of Wikidata P4947 (film) / P4983 (TV) -> P2603.
+# Sorted big-endian uint32 pairs: TMDB ID * 2 + TV flag, Kinopoisk ID.
+_KINO_RECORD = struct.Struct(">II")
+
+
+@lru_cache(maxsize=1)
+def _kino_index() -> bytes:
+    data = (ROOT / "data" / "kino_ids.bin").read_bytes()
+    if not data or len(data) % _KINO_RECORD.size:
+        raise ValueError("invalid kino index")
+    return data
+
+
+def _kino_id(index: bytes, item_id: str) -> str | None:
+    match = re.fullmatch(r"tmdb_(movie|tv)_([0-9]+)", item_id)
+    if not match:
+        return None
+    target = int(match[2]) * 2 + int(match[1] == "tv")
+    positions = range(0, len(index), _KINO_RECORD.size)
+    pos = bisect_left(positions, target, key=lambda offset: _KINO_RECORD.unpack_from(index, offset)[0])
+    if pos == len(positions):
+        return None
+    key, kp = _KINO_RECORD.unpack_from(index, positions[pos])
+    return str(kp) if key == target else None
+
+
+
 _kino_locks = [threading.Lock() for _ in range(128)]
 
 
@@ -2173,61 +2202,18 @@ def _kino_lookup(query: str, key: str) -> JSONResponse:
     if response.status_code != 200:
         return response
     items = json.loads(response.body)["results"]
-    matches = {}
-    missing = []
+    try:
+        index = _kino_index()
+    except (OSError, ValueError):
+        return j({"error": "catalog_unavailable"}, 503)
+    results = []
     for item in items:
-        hit = _kino_ids.get(item["id"])
-        if hit is None:
-            missing.append(item)
-        elif hit[1].get("kp"):
-            matches[item["id"]] = hit[1]["kp"]
-    partial = False
-    if missing:
-        try:
-            resolved = _resolve_kino_ids(missing)
-        except (requests.RequestException, ValueError, KeyError, TypeError):
-            if not matches:
-                return j({"error": "catalog_unavailable"}, 502)
-            partial = True
-        else:
-            matches.update(resolved)
-            for item in missing:
-                kp = resolved.get(item["id"])
-                _kino_ids.set(item["id"], 86400 if kp else 600, 200, {"kp": kp})
-    payload = {"results": [dict(item, kp=matches[item["id"]]) for item in items if item["id"] in matches]}
-    if partial:
-        payload["partial"] = True
-    else:
-        cached_api_set(key, 1800 if payload["results"] else 300, 200, payload)
+        kp = _kino_id(index, item["id"])
+        if kp:
+            results.append(dict(item, kp=kp))
+    payload = {"results": results}
+    cached_api_set(key, 1800 if results else 300, 200, payload)
     return j(payload)
-
-
-def _resolve_kino_ids(items: list[dict[str, Any]]) -> dict[str, str]:
-    # Only numeric catalogue IDs enter the Wikidata query.
-    groups = []
-    for kind, prop in (("movie", "P4947"), ("tv", "P4983")):
-        ids = [row["id"].split("_")[-1] for row in items if row["id"].startswith(f"tmdb_{kind}_")]
-        values = " ".join(f'"{value}"' for value in ids if re.fullmatch("[0-9]+", value))
-        if values and len(ids) == 1:
-            groups.append(f'{{ ?work wdt:{prop} {values} ; wdt:P2603 ?kp . BIND({values} AS ?id) BIND("{kind}" AS ?kind) }}')
-        elif values:
-            groups.append(f'{{ VALUES ?id {{ {values} }} ?work wdt:{prop} ?id ; wdt:P2603 ?kp . BIND("{kind}" AS ?kind) }}')
-    if not groups:
-        return {}
-    sparql = "SELECT DISTINCT ?kind ?id ?kp WHERE { " + " UNION ".join(groups) + " }"
-    result = requests.get(
-        "https://query.wikidata.org/sparql",
-        params={"format": "json", "query": sparql},
-        headers={"User-Agent": "Krafen/1.0 (https://krafen.me/kino)"},
-        timeout=(2, 5),
-    )
-    result.raise_for_status()
-    matches = {}
-    for row in result.json()["results"]["bindings"]:
-        kp = row["kp"]["value"]
-        if re.fullmatch("[0-9]+", kp):
-            matches[f"tmdb_{row['kind']['value']}_{row['id']['value']}"] = kp
-    return matches
 
 
 def search_shikimori(query: str) -> JSONResponse:
