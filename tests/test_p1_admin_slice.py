@@ -200,6 +200,8 @@ class P1AdminSliceTests(unittest.TestCase):
             db_path = data_dir / "krafen.db"
             auth_db = data_dir / "auth.db"
             analytics_db = data_dir / "analytics.db"
+            with contextlib.closing(sqlite3.connect(analytics_db)) as analytics:
+                analytics.execute("CREATE TABLE sample (n INTEGER)")
 
             # Создаём тестовые файлы проекта, секрет .env и кэши
             (root_dir / "index.html").write_text("<html>orig</html>", encoding="utf-8")
@@ -263,7 +265,7 @@ class P1AdminSliceTests(unittest.TestCase):
                 zf.writestr("index.html", "<html>corrupted-should-not-apply</html>")
                 zf.writestr("data/krafen.db", "not-a-sqlite-file")
             with self.assertRaises(BackupValidationError):
-                backup_svc.restore_from_zip(bad_db_buf.getvalue(), target_root=root_dir)
+                backup_svc.restore_from_zip(bad_db_buf.getvalue(), target_root=root_dir, allowed_prefixes=("index.html", "data/"))
             self.assertEqual((root_dir / "index.html").read_text(encoding="utf-8"), "<html>orig</html>")
             self.assertEqual(col_svc.read_list("watchlist", use_cache=False)["items"][0]["title"], "Original Title")
 
@@ -294,6 +296,7 @@ class P1AdminSliceTests(unittest.TestCase):
     def test_admin_http_routes_roles_csrf_ratelimit_cache_and_backup_via_app(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env = os.environ.copy()
+            env["VOD_ENABLED"] = "1"
             env["DATA_DIR"] = str(Path(tmp) / "data")
             env["RECORD_DIR"] = str(Path(tmp) / "vods")
             env["ENV_SYNC"] = "0"

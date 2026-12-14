@@ -91,6 +91,7 @@ class P1VodStabilizationTests(unittest.TestCase):
         return type(base)(
             **{
                 **base.__dict__,
+                "vod_enabled": True,
                 "data_dir": data_dir,
                 "db_path": data_dir / "krafen.db",
                 "auth_db_path": data_dir / "auth.db",
@@ -622,6 +623,7 @@ class P1VodStabilizationTests(unittest.TestCase):
             (local_vod / "meta.json").write_text(json.dumps({"title": "HTTP Stab"}), encoding="utf-8")
 
             env = os.environ.copy()
+            env["VOD_ENABLED"] = "1"
             env["DATA_DIR"] = str(data_dir)
             env["RECORD_DIR"] = str(record_dir)
             env["ENV_SYNC"] = "0"

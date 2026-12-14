@@ -7,6 +7,8 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
+from dataclasses import replace
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from pathlib import Path
@@ -66,6 +68,46 @@ class SeoTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.client.close()
+
+    def test_local_fonts(self):
+        import re
+        sheet = self.client.get("/fonts.css")
+        self.assertEqual(sheet.status_code, 200)
+        files = re.findall(r'url\("(/fonts/[^"]+\.woff2)"\)', sheet.text)
+        self.assertTrue(files)
+        self.assertIn("data:font/woff2;base64,", sheet.text)
+        for file in files:
+            response = self.client.get(file)
+            self.assertEqual(response.status_code, 200, file)
+            self.assertEqual(response.headers["content-type"], "font/woff2")
+            self.assertEqual(response.content[:4], b"wOF2")
+
+    def test_archive_shortcut(self):
+        for enabled in (False, True):
+            with unittest.mock.patch.object(server, "_SETTINGS", replace(server._SETTINGS, vod_enabled=enabled)):
+                for path in ("/danonshavods", "/danonshavods/"):
+                    response = self.client.get(path, follow_redirects=False)
+                    self.assertEqual(response.status_code, 302 if enabled else 404)
+                    self.assertEqual("location" in response.headers, enabled)
+
+    def test_archive_disabled(self):
+        with unittest.mock.patch.object(server, "_SETTINGS", replace(server._SETTINGS, vod_enabled=False)):
+            page = self.client.get("/danonsha").text
+            for needle in ('href="#archive"', 'id="archive"', 'id="vod-watch"', 'loadVods()', '/api/vods', 'FALLBACK_VODS'):
+                self.assertNotIn(needle, page)
+            self.assertIn('id="collections"', page)
+            self.assertIn("fetchTwitch()", page)
+            for selector in (".avatar", ".row", ".stack", ".btn-action", ".twitch-meta", ".kf-toast"):
+                with self.subTest(selector=selector):
+                    self.assertIn(selector + " {", page)
+            self.assertNotIn("kpi-vods", self.client.get("/wrapped").text)
+            for path in ("/api/vods", "/api/vods/a/stream", "/mpegts.min.js"):
+                self.assertEqual(self.client.get(path).status_code, 404)
+            for path in ("/api/recorder/heartbeat", "/api/recorder/vod-ready", "/api/admin/vods/sync"):
+                self.assertEqual(self.client.post(path, json={}).status_code, 404)
+            self.assertIsNone(server.start_recorder())
+            self.assertEqual(set(self.client.get("/api/collection-counts").json()),
+                             {"watchlist", "gamelist", "setup", "wishlist"})
 
     def test_public_page_redirects_preserve_query_for_get_and_head(self):
         redirects = {"/index.html": "/", "/recap": "/wrapped", "/recap/": "/wrapped", "/recap.html": "/wrapped"}
@@ -160,7 +202,8 @@ class SeoTests(unittest.TestCase):
         same_orig = {"Origin": "https://krafen.me", "Sec-Fetch-Site": "same-origin"}
 
         # Новые UI-секции (кинотеатр /danonsha, /suggest, рулетка, PNG-карточки)
-        dan_html = self.client.get("/danonsha").text
+        with unittest.mock.patch.object(server, "_SETTINGS", replace(server._SETTINGS, vod_enabled=True)):
+            dan_html = self.client.get("/danonsha").text
         for needle in (
             "watch-heatmap", "watch-resume-banner", "watch-chat-top",
             "watch-speed", "watch-share-ts", "watch-chat-search", "/suggest",
@@ -201,7 +244,8 @@ class SeoTests(unittest.TestCase):
         self.assertIn("btn-download-backup-zip", admin_html)
         self.assertEqual(self.client.post("/api/admin/suggestions/resolve", headers=same_orig, json={"id": 1, "action": "reject"}).status_code, 401)
         self.assertEqual(self.client.post("/api/admin/import-list", headers=same_orig, json={"target": "watchlist", "raw": "Test"}).status_code, 401)
-        self.assertIn(self.client.post("/api/recorder/heartbeat", json={"channel": "danonsha"}).status_code, (401, 503))
+        with unittest.mock.patch.object(server, "_SETTINGS", replace(server._SETTINGS, vod_enabled=True)):
+            self.assertIn(self.client.post("/api/recorder/heartbeat", json={"channel": "danonsha"}).status_code, (401, 503))
         self.assertEqual(self.client.post("/api/suggestions", headers=same_orig, json={"kind": "invalid", "title": "Test"}).status_code, 400)
         self.assertEqual(self.client.post("/api/suggestions", headers=same_orig, json={"kind": "movie", "media_type": "movie", "title": "Interstellar", "year": "2014"}).status_code, 200)
         self.assertEqual(self.client.post("/api/suggestions", headers=same_orig, json={"kind": "other", "media_type": "челлендж", "title": "Пройти игру с закрытыми глазами", "link": "https://youtube.com/watch?v=123"}).status_code, 200)

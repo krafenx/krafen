@@ -22,11 +22,10 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="krafen">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Medula+One&family=Alice&family=Cormorant+Infant:ital,wght@0,400;0,500;1,400&family=Manrope:wght@300;400;500;600&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet" media="print" data-async-css>
-    <noscript><link href="https://fonts.googleapis.com/css2?family=Medula+One&family=Alice&family=Cormorant+Infant:ital,wght@0,400;0,500;1,400&family=Manrope:wght@300;400;500;600&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet"></noscript>
-    <link rel="stylesheet" href="/style.css">
+    <link rel="preload" href="/fonts/manrope-cyrillic-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/fonts/manrope-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="/fonts.css?v=11">
+    <link rel="stylesheet" href="/style.css?v=11">
     <style nonce="__CSP_NONCE__">
         .wrapped-controls {
             padding: 18px 22px;
@@ -284,6 +283,12 @@
             font-size: 13px;
         }
 
+        @media (min-width: 1021px) {
+            .kpi-grid:not(:has(> :nth-child(4))) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+        }
+        @media (min-width: 561px) and (max-width: 1020px) {
+            .kpi-grid:not(:has(> :nth-child(4))) > :last-child { grid-column: 1 / -1; }
+        }
         @media (max-width: 1020px) {
             .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
             .top-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -296,7 +301,7 @@
             .top-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
         }
     </style>
-    <script data-cfasync="false" nonce="__CSP_NONCE__" src="/app.js" defer></script>
+    <script data-cfasync="false" nonce="__CSP_NONCE__" data-krafen-app src="/app.js?v=11" defer></script>
 </head>
 <body>
     <div id="glow"></div>
@@ -370,11 +375,11 @@
                         <div class="kpi-value" id="kpi-games">—</div>
                         <div class="kpi-sub"><span>Пройдено игр</span><strong id="kpi-games-sub">—</strong></div>
                     </div>
-                    <div class="glass kpi-card">
+<!--VOD-->                    <div class="glass kpi-card">
                         <div class="kpi-label">Архив стримов</div>
                         <div class="kpi-value" id="kpi-vods">—</div>
                         <div class="kpi-sub"><span>Общая длительность</span><strong id="kpi-vods-sub">—</strong></div>
-                    </div>
+                    </div><!--/VOD-->
                     <div class="glass kpi-card">
                         <div class="kpi-label">Средняя оценка</div>
                         <div class="kpi-value accent" id="kpi-rating">—</div>
@@ -426,7 +431,7 @@
 
     <script data-cfasync="false" nonce="__CSP_NONCE__">
         ((fn) => {
-            const start = () => (window.KrafenUI ? fn() : document.querySelector('script[src="/app.js"]')?.addEventListener('load', fn, { once: true }));
+            const start = () => (window.KrafenUI ? fn() : document.querySelector('script[data-krafen-app]')?.addEventListener('load', fn, { once: true }));
             if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
             else start();
         })(() => {
@@ -471,8 +476,8 @@
                 document.getElementById('kpi-games').textContent = String(s.games_total ?? 0);
                 document.getElementById('kpi-games-sub').textContent = `${s.games_completed ?? 0} шт.`;
 
-                document.getElementById('kpi-vods').textContent = String(s.vods_count ?? 0);
-                document.getElementById('kpi-vods-sub').textContent = `${s.total_vod_hours ?? 0} ч.`;
+/*VOD*/                document.getElementById('kpi-vods').textContent = String(s.vods_count ?? 0);
+                document.getElementById('kpi-vods-sub').textContent = `${s.total_vod_hours ?? 0} ч.`;/*/VOD*/
 
                 const avgW = Number(s.avg_w_rating || 0);
                 const avgG = Number(s.avg_g_rating || 0);
@@ -553,10 +558,24 @@
                 }
             }
 
+            let pending, committed;
+            const retry = document.createElement('button');
+            retry.type = 'button';
+            retry.hidden = true;
+            retry.className = 'btn';
+            retry.onclick = () => loadWrapped();
+            contentWrap.before(retry);
+            window.addEventListener('online', () => { if (!retry.hidden) retry.click(); });
+
             async function loadWrapped() {
+                pending?.abort();
+                pending = new AbortController();
+                const { signal } = pending;
+                retry.hidden = true;
+                contentWrap.setAttribute('aria-busy', 'true');
                 try {
                     const q = currentYear ? `?year=${encodeURIComponent(currentYear)}` : '';
-                    const res = await fetch(`/api/wrapped${q}`, {
+                    const res = await fetch(`/api/wrapped${q}`, { signal,
                         headers: {
                             Accept: 'application/json',
                             'X-Krafen-Profile': currentProfile,
@@ -564,16 +583,29 @@
                     });
                     if (!res.ok) throw new Error('fetch_failed');
                     const data = await res.json();
+                    if (signal.aborted) return;
                     currentYear = data.selected_year || 'all';
                     renderYearTabs(data.available_years || ['all'], currentYear);
                     renderProfileTabs();
+                    committed = [currentProfile, currentYear];
                     syncUrl();
                     smoothSwap(contentWrap, () => {
-                        renderData(data);
+                        if (!signal.aborted) renderData(data);
                         observeReveals(contentWrap);
                     });
                 } catch {
-                    toast('Не удалось загрузить статистику', '#fca5a5');
+                    if (signal.aborted) return;
+                    const attempt = [currentProfile, currentYear];
+                    if (committed) [currentProfile, currentYear] = committed;
+                    renderProfileTabs();
+                    retry.textContent = 'Статистика недоступна. Повторить загрузку';
+                    retry.hidden = false;
+                    retry.onclick = () => {
+                        [currentProfile, currentYear] = attempt;
+                        loadWrapped();
+                    };
+                } finally {
+                    if (!signal.aborted) contentWrap.setAttribute('aria-busy', 'false');
                 }
             }
 

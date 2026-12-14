@@ -12,11 +12,10 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="krafen">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Medula+One&family=Alice&family=Cormorant+Infant:ital,wght@0,400;0,500;1,400&family=Manrope:wght@300;400;500;600&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet" media="print" data-async-css>
-    <noscript><link href="https://fonts.googleapis.com/css2?family=Medula+One&family=Alice&family=Cormorant+Infant:ital,wght@0,400;0,500;1,400&family=Manrope:wght@300;400;500;600&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet"></noscript>
-    <link rel="stylesheet" href="/style.css">
+    <link rel="preload" href="/fonts/manrope-cyrillic-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/fonts/manrope-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="/fonts.css?v=11">
+    <link rel="stylesheet" href="/style.css?v=11">
     <style nonce="__CSP_NONCE__">
         .bp-dashboard {
             display: grid;
@@ -151,6 +150,7 @@
             gap: 12px;
         }
         .task-card {
+            width:100%; text-align:left; color:inherit; font:inherit;
             display: flex; align-items: center; justify-content: space-between; gap: 14px;
             padding: 15px 18px;
             background: var(--glass);
@@ -218,7 +218,7 @@
             .timers-grid { grid-template-columns: 1fr; }
         }
     </style>
-    <script data-cfasync="false" nonce="__CSP_NONCE__" src="/app.js" defer></script>
+    <script data-cfasync="false" nonce="__CSP_NONCE__" data-krafen-app src="/app.js?v=11" defer></script>
 </head>
 <body>
     <div id="glow"></div>
@@ -363,7 +363,7 @@
 
     <script data-cfasync="false" nonce="__CSP_NONCE__">
         ((fn) => {
-            const start = () => (window.KrafenUI ? fn() : document.querySelector('script[src="/app.js"]')?.addEventListener('load', fn, { once: true }));
+            const start = () => (window.KrafenUI ? fn() : document.querySelector('script[data-krafen-app]')?.addEventListener('load', fn, { once: true }));
             if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
             else start();
         })(() => {
@@ -511,6 +511,10 @@
                 } catch {}
             }
 
+            const warning = document.createElement('p');
+            warning.setAttribute('role', 'status');
+            warning.hidden = true;
+            categoriesContainer.before(warning);
             function saveState() {
                 try {
                     localStorage.setItem(STORAGE_KEY, JSON.stringify({
@@ -520,7 +524,11 @@
                         completedTasks: Array.from(state.completedTasks),
                         timers: state.timers
                     }));
-                } catch {}
+                    warning.hidden = true;
+                } catch {
+                    warning.textContent = 'Прогресс не сохранён. Проверьте разрешение на хранение данных в браузере.';
+                    warning.hidden = false;
+                }
             }
 
             function loadState() {
@@ -648,13 +656,13 @@
                                 ${visible.map((t) => {
                                     const checked = state.completedTasks.has(t.id);
                                     return `
-                                        <div class="task-card ${checked ? 'active' : ''}" data-task-id="${t.id}">
-                                            <div class="task-left">
+                                        <button type="button" aria-pressed="${checked}" class="task-card ${checked ? 'active' : ''}" data-task-id="${t.id}">
+                                            <span class="task-left">
                                                 <span class="task-check">✓</span>
                                                 <span class="task-name">${escapeHTML(t.name)}</span>
-                                            </div>
+                                            </span>
                                             <span class="bp-badge" id="bp-badge-${t.id}">${calculateTaskBp(t.baseBp)} BP</span>
-                                        </div>`;
+                                        </button>`;
                                 }).join('')}
                             </div>
                         </div>`;
@@ -728,6 +736,7 @@
                 saveState();
                 updateStatistics();
                 renderTasks();
+                categoriesContainer.querySelector('[data-task-id="' + id + '"]')?.focus({preventScroll:true});
             });
 
             btnVip.addEventListener('click', () => {

@@ -163,6 +163,7 @@ class AdminService:
         self._recorder_alive_fn = recorder_alive_fn
         self._send_tg_message_fn = send_tg_message_fn
         self._now_fn = now_fn
+        self._disk_cache = None
 
     def get_traffic_statistics(self, *, span_days: int, server_started_at: float) -> dict[str, Any]:
         return self._analytics.get_analytics_summary(
@@ -342,11 +343,18 @@ class AdminService:
 
     def get_storage_statistics(self) -> dict[str, Any]:
         settings = self._settings_provider()
+        now = self._now_fn()
+        enabled = getattr(settings, "vod_enabled", True)
+        cached = self._disk_cache
+        if not cached or now >= cached[0]:
+            sizes = {"img_proxy": dir_usage_stats(settings.img_cache_dir, "img_*.*")}
+            if enabled:
+                sizes["vod_thumbs"] = dir_usage_stats(settings.thumb_cache_dir, "*.jpg")
+                sizes["vod_chats"] = dir_usage_stats(settings.chat_cache_dir, ("*.jsonl", "*.vtt"))
+            cached = self._disk_cache = (now + 120, sizes)
         return {
             "caches": {
-                "vod_thumbs": dir_usage_stats(settings.thumb_cache_dir, "*.jpg"),
-                "vod_chats": dir_usage_stats(settings.chat_cache_dir, ("*.jsonl", "*.vtt")),
-                "img_proxy": dir_usage_stats(settings.img_cache_dir, "img_*.*"),
+                **cached[1],
                 "api_mem_entries": self._api_cache.count_active(),
                 "rate_buckets": self._rate_buckets_count_fn(),
             },
@@ -405,7 +413,7 @@ class AdminService:
         tokens = self._auth.read_tokens()
 
         rec_enabled = settings.recorder_enabled
-        rec_alive = bool(self._recorder_alive_fn())
+        rec_alive = getattr(settings, "vod_enabled", True) and bool(self._recorder_alive_fn())
         rec_hb = self._kv.get("recorder_heartbeat")
         rec_hb_age = (now - float(rec_hb.get("ts") or 0)) if isinstance(rec_hb, dict) else None
         rec_hb_fresh = isinstance(rec_hb_age, (int, float)) and rec_hb_age < 900.0
@@ -467,6 +475,16 @@ class AdminService:
                     else ("Ключи есть, требуется привязка OAuth" if settings.spotify_client_id else "Не настроено (работает Last.fm)")
                 ),
                 "connected": bool(tokens.get("spotify_refresh_token")),
+            },
+            {
+                "id": "listenbrainz",
+                "name": "ListenBrainz (без API-ключа)",
+                "status": "ok" if settings.listenbrainz_user else "muted",
+                "detail": (
+                    f"Профиль @{settings.listenbrainz_user}"
+                    if settings.listenbrainz_user
+                    else "LISTENBRAINZ_USER не указан"
+                ),
             },
             {
                 "id": "lastfm",
@@ -561,10 +579,13 @@ class AdminService:
         span = max(7, min(90, int(span_days or 14)))
         analytics_data = self.get_traffic_statistics(span_days=span, server_started_at=server_started_at)
         collections_summary = self.get_collections_summary(owner)
-        vods_summary = self.get_vod_summary(analytics_data["vod_stat_map"])
+        enabled = getattr(self._settings_provider(), "vod_enabled", True)
+        vods_summary = self.get_vod_summary(analytics_data["vod_stat_map"]) if enabled else {}
         storage_stats = self.get_storage_statistics()
         system_health = self.get_system_health(db_sizes=storage_stats["db_sizes"])
         integrations, backup_info = self.get_integration_health()
+        if not enabled:
+            integrations = [row for row in integrations if row["id"] not in ("recorder", "gdrive")]
         sug_rows = self.get_suggestions_summary(limit=60)
         audit_rows = self.get_audit_summary(analytics_data)
 
@@ -617,6 +638,7 @@ class AdminService:
 
     def clear_cache(self, raw_target: Any) -> dict[str, Any]:
         settings = self._settings_provider()
+        self._disk_cache = None
         target = text(raw_target, 40) or "api"
         freed_bytes = 0
         removed_files = 0
@@ -653,10 +675,10 @@ class AdminService:
             self._collections.invalidate_cache()
         if target in ("img", "all_caches"):
             _purge_dir(settings.img_cache_dir, "img_*.*")
-        if target in ("thumbs", "all_caches"):
+        if getattr(settings, "vod_enabled", True) and target in ("thumbs", "all_caches"):
             _purge_dir(settings.thumb_cache_dir, "*.jpg")
             self._api_cache.invalidate("vods")
-        if target in ("chats", "all_caches"):
+        if getattr(settings, "vod_enabled", True) and target in ("chats", "all_caches"):
             _purge_dir(settings.chat_cache_dir, ("*.jsonl", "*.vtt"))
             self._api_cache.invalidate("vods")
         if target == "analytics":
@@ -745,7 +767,7 @@ class AdminService:
         tokens = self._auth.read_tokens()
         tokens.pop("spotify_refresh_token", None)
         self._auth.write_tokens(tokens)
-        self._api_cache.invalidate("spotify", "spotify_now", "spotify_recent", "lastfm")
+        self._api_cache.invalidate("spotify", "spotify_now", "spotify_recent", "spotify_stale", "lastfm")
         return {"ok": True}
 
     def read_logs(self, lines: int = 150) -> dict[str, Any]:

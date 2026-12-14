@@ -22,11 +22,10 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="krafen">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Medula+One&family=Alice&family=Cormorant+Infant:ital,wght@0,400;0,500;1,400&family=Manrope:wght@300;400;500;600&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet" media="print" data-async-css>
-    <noscript><link href="https://fonts.googleapis.com/css2?family=Medula+One&family=Alice&family=Cormorant+Infant:ital,wght@0,400;0,500;1,400&family=Manrope:wght@300;400;500;600&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet"></noscript>
-    <link rel="stylesheet" href="/style.css">
+    <link rel="preload" href="/fonts/manrope-cyrillic-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/fonts/manrope-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="/fonts.css?v=11">
+    <link rel="stylesheet" href="/style.css?v=11">
     <style nonce="__CSP_NONCE__">
         /* Музыкальный виджет с размытием обложки */
         .music-card {
@@ -186,7 +185,9 @@
             .music-head { gap: 8px; flex-wrap: wrap; }
             .music-art { width: 58px; height: 58px; }
             .track-title { font-size: 19px; }
-            .crypto-row { gap: 8px; padding: 10px 12px; }
+            .crypto-row { gap: 8px; padding: 10px 12px; flex-wrap: wrap; }
+            .crypto-row .crypto-addr { order: 1; flex: 1 0 100%; white-space: normal; overflow-wrap: anywhere; }
+            .crypto-row .copy-btn { margin-left: auto; }
             .copy-btn { padding: 6px 10px; letter-spacing: .12em; }
         }
         @media (max-width: 400px) {
@@ -194,7 +195,7 @@
             .stat-pair { grid-template-columns: 1fr; }
         }
     </style>
-    <script data-cfasync="false" nonce="__CSP_NONCE__" src="/app.js" defer></script>
+    <script data-cfasync="false" nonce="__CSP_NONCE__" data-krafen-app src="/app.js?v=11" defer></script>
 </head>
 <body>
     <div id="glow"></div>
@@ -369,7 +370,7 @@
                     <span class="num">05</span>
                     <svg class="ico-stroke" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
                     <div class="name">danonsha</div>
-                    <div class="desc">Моя подруга — прямые эфиры, записи стримов и ссылки</div>
+                    <div class="desc">Моя подруга — прямые эфиры, коллекции и ссылки</div>
                     <span class="chev">›</span>
                 </a>
                 <a href="/wrapped" class="social-card">
@@ -469,6 +470,12 @@
     <footer class="site">
         <div class="foot-name">krafen</div>
         <div>личный сайт и коллекции</div>
+        <details style="max-width:640px;margin:16px auto;text-align:left;line-height:1.6">
+            <summary style="cursor:pointer;text-align:center">Как сайт использует данные</summary>
+            <p>Для статистики посещений сервер вычисляет из IP и сведений о браузере идентификатор, который меняется каждый день. Дневные идентификаторы хранятся около 90 дней, почасовые — около 72 часов. Один человек в разные дни учитывается повторно.</p>
+            <p>Браузер хранит настройки и прогресс задач на устройстве. Очистка данных сайта удалит их. Для входа администратора используется cookie. При включении уведомлений браузер передаёт серверу подписку для доставки сообщений. Разрешение можно отозвать в настройках браузера.</p>
+            <p>Шрифты загружаются с этого сайта.</p>
+        </details>
     </footer>
 
     <div class="dock">
@@ -481,7 +488,7 @@
 
     <script data-cfasync="false" nonce="__CSP_NONCE__">
         ((fn) => {
-            const start = () => (window.KrafenUI ? fn() : document.querySelector('script[src="/app.js"]')?.addEventListener('load', fn, { once: true }));
+            const start = () => (window.KrafenUI ? fn() : document.querySelector('script[data-krafen-app]')?.addEventListener('load', fn, { once: true }));
             if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
             else start();
         })(() => {
@@ -663,17 +670,20 @@
                 musicFetchInProgress = true;
 
                 try {
+                    const signal = AbortSignal.timeout(12000);
                     let source = 'Spotify';
-                    let res = await fetch('/api/spotify', { headers: { Accept: 'application/json' }, cache: 'no-store' });
+                    let res = await timedFetch('/api/spotify', { headers: { Accept: 'application/json' }, cache: 'no-store', signal });
                     let data = res.ok ? await res.json() : null;
                     if (!data?.track) {
-                        res = await fetch('/api/listenbrainz', { headers: { Accept: 'application/json' }, cache: 'no-store' });
+                        if (document.hidden) return;
+                        res = await timedFetch('/api/listenbrainz', { headers: { Accept: 'application/json' }, cache: 'no-store', signal });
                         const lbData = res.ok ? await res.json() : null;
                         if (lbData?.track) {
                             source = 'ListenBrainz';
                             data = lbData;
                         } else {
-                            res = await fetch('/api/lastfm', { headers: { Accept: 'application/json' }, cache: 'no-store' });
+                            if (document.hidden) return;
+                            res = await timedFetch('/api/lastfm', { headers: { Accept: 'application/json' }, cache: 'no-store', signal });
                             if (res.ok) {
                                 source = 'Last.fm';
                                 data = await res.json();
@@ -765,6 +775,7 @@
                     artContainer.dataset.imgSrc = '';
                     artContainer.textContent = '♪';
                     renderMusicHistory([]);
+                    return false;
                 } finally {
                     musicFetchInProgress = false;
                 }
@@ -887,14 +898,14 @@
                 const card = document.getElementById('twitch-card');
                 if (!card) return;
                 try {
-                    const res = await fetch(`/api/twitch?login=${encodeURIComponent(CONFIG.twitch_user)}`, {
+                    const res = await timedFetch(`/api/twitch?login=${encodeURIComponent(CONFIG.twitch_user)}`, {
                         headers: { Accept: 'application/json' }
                     });
                     const data = await res.json().catch(() => ({}));
                     if (!res.ok) {
-                        setHeroStatus(false, 'krafen · online');
+                        setHeroStatus(false, 'Статус недоступен');
                         renderTwitchFallback(data.error === 'twitch_key_missing' ? 'Прямая ссылка на канал' : 'Канал Twitch');
-                        return;
+                        return false;
                     }
                     const live = Boolean(data.live);
                     setHeroStatus(live, live ? 'в эфире на twitch' : 'офлайн · на связи');
@@ -940,8 +951,9 @@
                         }, { once: true });
                     }
                 } catch {
-                    setHeroStatus(false, 'krafen · online');
+                    setHeroStatus(false, 'Статус недоступен');
                     renderTwitchFallback('Канал Twitch');
+                    return false;
                 }
             }
 
@@ -950,7 +962,7 @@
                 if (!card) return;
                 const code = CONFIG.discord_invite_code;
                 try {
-                    const apiRes = await fetch(`/api/discord?code=${encodeURIComponent(code)}`, { headers: { Accept: 'application/json' } });
+                    const apiRes = await timedFetch(`/api/discord?code=${encodeURIComponent(code)}`, { headers: { Accept: 'application/json' } });
                     if (!apiRes.ok) throw new Error('discord_unavailable');
                     const info = await apiRes.json();
 
@@ -992,6 +1004,7 @@
                                 Вступить на сервер ↗
                             </a>
                         </div>`;
+                    return false;
                 }
             }
 
@@ -1002,16 +1015,16 @@
                     ['count-setup', '/api/setup', '03'],
                     ['count-wishlist', '/api/wishlist', '04'],
                 ];
-                await Promise.all(endpoints.map(async ([elId, url, prefix]) => {
-                    try {
-                        const res = await fetch(url, { headers: { Accept: 'application/json' } });
-                        if (!res.ok) return;
-                        const data = await res.json();
-                        const count = Array.isArray(data.items) ? data.items.length : 0;
-                        const el = document.getElementById(elId);
-                        if (el && count > 0) el.textContent = `${prefix} · ${count}`;
-                    } catch {}
-                }));
+                try {
+                    const response = await timedFetch('/api/collection-counts', {});
+                    if (!response.ok) return;
+                    const counts = await response.json();
+                    for (const [id, url, prefix] of endpoints) {
+                        const count = counts[url.split('/').pop()];
+                        const el = document.getElementById(id);
+                        if (el && count > 0) el.textContent = prefix + ' · ' + count;
+                    }
+                } catch { /* Optional counters */ }
             }
 
             async function copyText(value) {
@@ -1063,17 +1076,34 @@
 
             renderSocialLinks();
             initDonationCopy();
-            updateBirthdayWidget();
-            fetchMusic();
-            fetchTwitch();
-            fetchDiscordServer();
             fetchCollectionCounts();
 
-            setInterval(fetchMusic, 5000);
-            setInterval(updateSpotifyTimeline, 1000);
-            setInterval(fetchTwitch, 60000);
-            setInterval(fetchDiscordServer, 5 * 60 * 1000);
-            setInterval(updateBirthdayWidget, 1000);
+            function timedFetch(url, options) {
+                return fetch(url, { ...options, signal: options.signal || AbortSignal.timeout(12000) });
+            }
+
+            function poll(task, period) {
+                let timer, running = false, delay = period;
+                async function tick() {
+                    clearTimeout(timer);
+                    if (document.hidden || running) return;
+                    running = true;
+                    try {
+                        const ok = await task();
+                        delay = ok === false ? Math.min(delay * 2, Math.max(period, 60000)) : period;
+                    } finally {
+                        running = false;
+                        if (!document.hidden) timer = setTimeout(tick, delay);
+                    }
+                }
+                document.addEventListener('visibilitychange', tick);
+                tick();
+            }
+
+            poll(fetchMusic, 5000);
+            poll(fetchTwitch, 60000);
+            poll(fetchDiscordServer, 300000);
+            poll(() => { updateSpotifyTimeline(); updateBirthdayWidget(); }, 1000);
         });
     </script>
 </body>

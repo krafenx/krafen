@@ -13,11 +13,10 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="krafen">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Medula+One&family=Alice&family=Cormorant+Infant:ital,wght@0,400;0,500;1,400&family=Manrope:wght@300;400;500;600&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet" media="print" data-async-css>
-    <noscript><link href="https://fonts.googleapis.com/css2?family=Medula+One&family=Alice&family=Cormorant+Infant:ital,wght@0,400;0,500;1,400&family=Manrope:wght@300;400;500;600&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet"></noscript>
-    <link rel="stylesheet" href="/style.css">
+    <link rel="preload" href="/fonts/manrope-cyrillic-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/fonts/manrope-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="/fonts.css?v=11">
+    <link rel="stylesheet" href="/style.css?v=11">
     <style nonce="__CSP_NONCE__">
         /* ---------- Вход в защищённый контур ---------- */
         .auth-gate {
@@ -360,7 +359,7 @@
             .vod-mgr-thumb { width: 92px; }
         }
     </style>
-    <script data-cfasync="false" nonce="__CSP_NONCE__" src="/app.js" defer></script>
+    <script data-cfasync="false" nonce="__CSP_NONCE__" data-krafen-app src="/app.js?v=11" defer></script>
 </head>
 <body>
     <div id="glow"></div>
@@ -464,7 +463,7 @@
                 <!-- Навигация по вкладкам админ-панели -->
                 <div class="nav-tabs-bar" id="admin-tabs">
                     <button class="filter-pill active" type="button" data-tab="overview">Обзор и трафик</button>
-                    <button class="filter-pill" type="button" data-tab="content">Коллекции и VOD <strong id="tab-vod-count">0</strong></button>
+                    <button class="filter-pill" type="button" data-tab="content">Коллекции<!--VOD--> и VOD<!--/VOD--> <strong id="tab-vod-count">0</strong></button>
                     <button class="filter-pill" type="button" data-tab="system">Система, кэш и бэкап</button>
                     <button class="filter-pill" type="button" data-tab="security">Безопасность и логи</button>
                 </div>
@@ -499,7 +498,7 @@
                                 <div class="chart-legend">
                                     <span class="legend-item"><span class="legend-swatch" style="background:#a31313;"></span>просмотры</span>
                                     <span class="legend-item"><span class="legend-swatch" style="background:#e0e0e0;"></span>уникальные</span>
-                                    <span class="legend-item"><span class="legend-swatch" style="background:#ff7a7a;"></span>VOD</span>
+<!--VOD-->                                    <span class="legend-item"><span class="legend-swatch" style="background:#ff7a7a;"></span>VOD</span><!--/VOD-->
                                 </div>
                             </div>
                             <div class="chart-svg-wrap" id="chart-daily">
@@ -584,7 +583,7 @@
                         </div>
                     </div>
 
-                    <div class="glass no-lift vod-mgr-card">
+                    <div class="glass no-lift vod-mgr-card" data-archive>
                         <div class="vod-mgr-bar">
                             <div>
                                 <div class="chart-eyebrow">облачный и локальный видеоархив</div>
@@ -804,7 +803,7 @@
 
     <script data-cfasync="false" nonce="__CSP_NONCE__">
         ((fn) => {
-            const start = () => (window.KrafenUI ? fn() : document.querySelector('script[src="/app.js"]')?.addEventListener('load', fn, { once: true }));
+            const start = () => (window.KrafenUI ? fn() : document.querySelector('script[data-krafen-app]')?.addEventListener('load', fn, { once: true }));
             if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
             else start();
         })(() => {
@@ -1283,12 +1282,12 @@
                 document.getElementById('kpi-grid').innerHTML = `
                     <div class="glass no-lift kpi-card">
                         <div class="kpi-head">
-                            <span class="kpi-label">Уникальные посетители</span>
+                            <span class="kpi-label">Сумма дневных уникальных посетителей</span>
                             <span class="status-badge ok">+${fmtInt(td.uniques)} сегодня</span>
                         </div>
                         <div class="kpi-val crimson-glow">${fmtInt(pr.uniques)}</div>
                         <div class="kpi-sub">
-                            <span>За всё время: <strong>${fmtInt(al.uniques)}</strong></span>
+                            <span>За период хранения: <strong>${fmtInt(al.uniques)}</strong></span>
                             <span>за ${data.span_days} дн.</span>
                         </div>
                     </div>
@@ -1316,7 +1315,7 @@
                         </div>
                     </div>
 
-                    <div class="glass no-lift kpi-card">
+<!--VOD-->                    <div class="glass no-lift kpi-card">
                         <div class="kpi-head">
                             <span class="kpi-label">Запуски записей VOD</span>
                             <span class="status-badge sky">скачано ${fmtInt(vods.total_downloads)}</span>
@@ -1326,7 +1325,7 @@
                             <span>Всего запусков: <strong>${fmtInt(vods.total_plays)}</strong></span>
                             <span>архив: <strong>${fmtInt(vods.visible_count)}/${fmtInt(vods.total)}</strong></span>
                         </div>
-                    </div>
+                    </div><!--/VOD-->
 
                     <div class="glass no-lift kpi-card">
                         <div class="kpi-head">
@@ -1335,7 +1334,7 @@
                         </div>
                         <div class="kpi-val">${escapeHTML(fmtBytes(pr.bytes_sent))}</div>
                         <div class="kpi-sub">
-                            <span>Видео VOD: <strong>${escapeHTML(fmtBytes(vods.total_bytes_streamed))}</strong></span>
+<!--VOD-->                            <span>Видео VOD: <strong>${escapeHTML(fmtBytes(vods.total_bytes_streamed))}</strong></span><!--/VOD-->
                             <span>всего: <strong>${escapeHTML(fmtBytes(al.bytes_sent))}</strong></span>
                         </div>
                     </div>
@@ -1354,7 +1353,7 @@
                 `;
 
                 renderChart('chart-24h', 'tt-24h', data.charts?.hourly_24h || [], { showVod: false });
-                renderChart('chart-daily', 'tt-daily', data.charts?.daily || [], { showVod: true });
+                renderChart('chart-daily', 'tt-daily', data.charts?.daily || [], { showVod: /*VOD*/true || /*/VOD*/false });
 
                 const bd = data.breakdowns || {};
                 renderBreakdownList('bd-pages', bd.pages || [], { linkifyPath: true });
@@ -1561,7 +1560,7 @@
 
                 const cch = data.caches || {};
                 document.getElementById('cache-list').innerHTML = `
-                    <div class="cache-row">
+<!--VOD-->                    <div class="cache-row">
                         <div>
                             <div class="integ-name">Кэш кадров VOD (<code>data/vod_thumbs</code>)</div>
                             <div class="integ-det">${fmtInt(cch.vod_thumbs?.count)} файлов · ${escapeHTML(fmtBytes(cch.vod_thumbs?.bytes))}</div>
@@ -1574,7 +1573,7 @@
                             <div class="integ-det">${fmtInt(cch.vod_chats?.count)} файлов · ${escapeHTML(fmtBytes(cch.vod_chats?.bytes))}</div>
                         </div>
                         <button type="button" class="btn-action" data-clear-cache="chats">Очистить</button>
-                    </div>
+                    </div><!--/VOD-->
                     <div class="cache-row">
                         <div>
                             <div class="integ-name">Прокси внешних обложек для РФ (<code>/api/img</code>)</div>
@@ -1679,9 +1678,14 @@
             }, true);
 
             /* ---------- Загрузка данных и действия ---------- */
+            let overviewRequest;
             async function loadOverview(silent = false) {
+                if (silent && overviewRequest) return;
+                overviewRequest?.abort();
+                const current = overviewRequest = new AbortController();
                 try {
                     const res = await profileFetch(`/api/admin/overview?days=${currentDays}`, {
+                        signal: current.signal,
                         headers: { Accept: 'application/json' },
                         credentials: 'same-origin',
                     });
@@ -1694,14 +1698,16 @@
                         if (!silent) toast('Не удалось загрузить статистику', '#fca5a5');
                         return;
                     }
-                    renderOverview(data);
+                    if (overviewRequest === current) renderOverview(data);
                 } catch {
-                    if (!silent) toast('Ошибка связи с сервером', '#fca5a5');
+                    if (!silent && !current.signal.aborted) toast('Ошибка связи с сервером', '#fca5a5');
+                } finally {
+                    if (overviewRequest === current) overviewRequest = null;
                 }
             }
 
             async function triggerGithubUpdate() {
-                if (!confirm('Проверить и загрузить свежее обновление из GitHub main? Если обновится server.py, сервер перезапустится автоматически.')) return;
+                if (!confirm('Проверить и загрузить свежее обновление из GitHub main? Если изменится код сервера, сервер перезапустится автоматически.')) return;
                 toast('Проверяю обновления на GitHub…');
                 try {
                     const res = await profileFetch('/api/admin/update', {
@@ -2063,7 +2069,7 @@
                     } else if (data.error === 'telegram_not_configured') {
                         toast('Задайте TELEGRAM_BOT_TOKEN и TELEGRAM_ADMIN_CHAT_ID в .env на сервере', '#fde68a');
                     } else {
-                        toast(`Ошибка отправки бэкапа в Telegram (${data.error || res.status})`, '#fca5a5');
+                        toast(backupError(data.error) || `Ошибка отправки бэкапа в Telegram (${data.error || res.status})`, '#fca5a5');
                     }
                 } catch {
                     toast('Сетевая ошибка при создании бэкапа', '#fca5a5');
@@ -2073,11 +2079,22 @@
                 }
             }
 
+            function backupError(code) {
+                return ({
+                    backup_database_missing: 'Не найдена одна из баз. Полный ZIP не создан.',
+                    backup_database_invalid: 'Проверка базы не пройдена. ZIP не создан.',
+                    backup_validation_failed: 'Ошибка чтения или проверки резервной копии.',
+                    backup_incomplete: 'В архиве отсутствует обязательная база.',
+                    backup_too_large: 'Превышен лимит размера резервной копии.',
+                })[code];
+            }
+
             async function downloadWithProfile(url, fallbackName) {
                 try {
                     const res = await profileFetch(url, { credentials: 'same-origin' });
                     if (!res.ok) {
-                        toast(`Не удалось скачать (${res.status})`, '#fca5a5');
+                        const data = await res.json().catch(() => ({}));
+                        toast(backupError(data.error) || `Не удалось скачать (${res.status})`, '#fca5a5');
                         return;
                     }
                     const disp = res.headers.get('content-disposition') || '';

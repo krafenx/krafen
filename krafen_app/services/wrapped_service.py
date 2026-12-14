@@ -32,7 +32,7 @@ class CompositeWrappedSourceProvider:
     def __init__(
         self,
         collections_provider: WrappedCollectionsProvider,
-        vod_provider: WrappedVodProvider,
+        vod_provider: WrappedVodProvider | None,
     ) -> None:
         self._collections = collections_provider
         self._vods = vod_provider
@@ -42,7 +42,7 @@ class CompositeWrappedSourceProvider:
         return {
             "watchlist": list(col_rows.get("watchlist") or []),
             "gamelist": list(col_rows.get("gamelist") or []),
-            "vods": list(self._vods.list_wrapped_rows()),
+            "vods": list(self._vods.list_wrapped_rows()) if self._vods else [],
         }
 
 

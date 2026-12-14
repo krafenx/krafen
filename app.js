@@ -5,10 +5,6 @@
 (() => {
     const ATMO_KEY = 'krafen-atmo';
 
-    document.querySelectorAll('link[data-async-css]').forEach((el) => {
-        el.media = 'all';
-    });
-
     const PROXY_IMG_HOSTS = new Set([
         'cdn.discordapp.com',
         'media.discordapp.net',
@@ -223,6 +219,8 @@
             if (targetEl) targetEl.style.viewTransitionName = 'kf-swap-target';
             try {
                 const vt = document.startViewTransition(() => { fn(); });
+                // Resizing or superseding a transition can reject ready even when the DOM update succeeds.
+                vt.ready?.catch(() => {});
                 Promise.resolve(vt.finished).catch(() => {}).finally(() => {
                     root.classList.remove('kf-swapping');
                     if (targetEl) targetEl.style.viewTransitionName = '';
@@ -239,6 +237,7 @@
     /* ---------- атмосфера: дождь + молнии + туман ---------- */
     function setAtmo(on, save) {
         document.body.classList.toggle('calm', !on);
+        document.dispatchEvent(new Event('atmochange'));
         const btn = document.getElementById('atmo');
         if (btn) btn.style.opacity = on ? '1' : '.6';
         if (save) {
@@ -319,11 +318,18 @@
         }
 
         function startRain() {
+            if (document.hidden || document.body.classList.contains('calm')) {
+                cancelAnimationFrame(rainRaf);
+                rainRaf = null;
+                ctx.clearRect(0, 0, W, H);
+                return;
+            }
             if (!rainRaf && !document.hidden) {
                 lastTs = 0;
                 rainRaf = requestAnimationFrame(loop);
             }
         }
+        document.addEventListener('atmochange', startRain);
         document.addEventListener('visibilitychange', startRain);
         startRain();
 
@@ -372,11 +378,13 @@
 
         const close = () => {
             drawer.classList.remove('open');
+            toggle.focus({preventScroll:true});
             document.body.classList.remove('nav-open');
             toggle.setAttribute('aria-expanded', 'false');
         };
         const open = () => {
             drawer.classList.add('open');
+            closeBtn?.focus();
             document.body.classList.add('nav-open');
             toggle.setAttribute('aria-expanded', 'true');
         };
@@ -602,17 +610,45 @@
     }
 
     /* ---------- модальные окна ---------- */
+    function trapTab(event, root) {
+        if (event.key !== 'Tab' || !root) return;
+        const items = [...root.querySelectorAll('a[href], button, input, select, textarea, [tabindex]')]
+            .filter(el => el.tabIndex >= 0 && !el.disabled && el.getClientRects().length && getComputedStyle(el).visibility === 'visible');
+        const edge = event.shiftKey ? items[0] : items.at(-1);
+        if (!root.contains(document.activeElement) || document.activeElement === edge) {
+            event.preventDefault();
+            (event.shiftKey ? items.at(-1) : items[0])?.focus();
+        }
+    }
+
+    const previousFocus = new WeakMap();
+    document.addEventListener('keydown', event => {
+        trapTab(event, document.querySelector('.modal.open') || document.querySelector('.mobile-nav.open'));
+    });
+
     function openModal(id) {
         const el = document.getElementById(id);
         if (!el) return;
+        if (!el.classList.contains('open')) previousFocus.set(el, document.activeElement);
+        el.setAttribute('role', 'dialog');
+        el.setAttribute('aria-modal', 'true');
+        const title = el.querySelector('.modal-title');
+        if (title) {
+            title.id ||= id + '-title';
+            el.setAttribute('aria-labelledby', title.id);
+        }
         el.classList.add('open');
+        el.querySelector('[data-close], button, input')?.focus({preventScroll:true});
         document.body.style.overflow = 'hidden';
     }
 
     function closeModal(id) {
         const el = document.getElementById(id);
         if (!el) return;
+        if (!el.classList.contains('open')) return;
         el.classList.remove('open');
+        previousFocus.get(el)?.focus({preventScroll:true});
+        previousFocus.delete(el);
         if (!document.querySelector('.modal.open')) {
             document.body.style.overflow = '';
         }
@@ -899,10 +935,10 @@
     }
 
     function initCommandPalette() {
-        if (window.__kfCmdkLoaded || document.querySelector('script[src="/cmdk.js"]')) return;
+        if (window.__kfCmdkLoaded || document.querySelector('script[src="/cmdk.js?v=11"]')) return;
         const s = document.createElement('script');
         s.setAttribute('data-cfasync', 'false');
-        s.src = '/cmdk.js';
+        s.src = '/cmdk.js?v=11';
         s.defer = true;
         const nonceEl = document.querySelector('script[nonce]');
         if (nonceEl && nonceEl.nonce) s.nonce = nonceEl.nonce;
@@ -1056,6 +1092,7 @@
     onReady(() => {
         initGrain();
         observeReveals();
+        document.documentElement.classList.add("motion-ready");
         initRain();
         initDock();
         initMobileNav();
@@ -1066,7 +1103,126 @@
         initSearchFromUrl();
     });
 
+    async function mergeCollection(base, local, remote, choose) {
+        const byId = rows => new Map(rows.map(row => [row.id, row]));
+        const original = byId(base), draft = byId(local), merged = byId(remote);
+        const equal = (a, b) => a === b || (a && b &&
+            Object.keys(a).length === Object.keys(b).length &&
+            Object.keys(a).every(k => JSON.stringify(a[k]) === JSON.stringify(b[k])));
+        for (const id of new Set([...original.keys(), ...draft.keys()])) {
+            const before = original.get(id), mine = draft.get(id), theirs = merged.get(id);
+            if (equal(mine, before) || equal(mine, theirs)) continue;
+            if (!equal(theirs, before)) {
+                const decision = await choose(mine, theirs, before);
+                if (!decision) return null;
+                if (decision === 'remote') continue;
+            }
+            if (mine) merged.set(id, mine);
+            else merged.delete(id);
+        }
+        // Preserve the editor’s insertion order while retaining remote additions.
+        const additions = local.filter(row => !original.has(row.id) && merged.get(row.id) === row);
+        for (const row of additions) merged.delete(row.id);
+        return [...additions, ...merged.values()];
+    }
+
+    function chooseVersion(mine, theirs, before) {
+        const dialog = document.createElement('dialog');
+        dialog.className = 'version-choice';
+        const title = document.createElement('h2');
+        const item = before || mine || theirs;
+        title.textContent = 'Две версии записи «' + (item.title || item.name || item.id) + '»';
+        dialog.append(title);
+        const keys = [...new Set([...Object.keys(mine || {}), ...Object.keys(theirs || {})])]
+            .filter(k => JSON.stringify(mine?.[k]) !== JSON.stringify(theirs?.[k]));
+        for (const [row, value, label] of [[mine, 'local', 'Моя версия'], [theirs, 'remote', 'Версия с сервера']]) {
+            const details = document.createElement('pre');
+            details.textContent = row ? keys.map(k => k + ': ' + (row[k] ?? '—')).join('\n') : 'Запись удалена';
+            const button = document.createElement('button');
+            button.textContent = label;
+            button.onclick = () => dialog.close(value);
+            dialog.append(details, button);
+        }
+        const cancel = document.createElement('button');
+        cancel.textContent = 'Отложить';
+        cancel.onclick = () => dialog.close('');
+        dialog.append(cancel);
+        document.body.append(dialog);
+        return new Promise(resolve => {
+            dialog.onclose = () => { dialog.remove(); resolve(dialog.returnValue); };
+            dialog.showModal();
+        });
+    }
+
+    function collectionSaver({ read, apply, send, admin, indicator, status }) {
+        let base = [], busy = false, pending = false, timer, dirty = false;
+        const retry = document.createElement('button');
+        retry.textContent = 'Повторить';
+        retry.hidden = true;
+        retry.onclick = save;
+        indicator.after(retry);
+        indicator.setAttribute('role', 'status');
+        window.addEventListener('beforeunload', event => {
+            if (dirty) { event.preventDefault(); event.returnValue = true; }
+        });
+        async function save() {
+            if (!admin.isAdmin()) return;
+            dirty = pending = true;
+            if (busy) return;
+            busy = true;
+            clearTimeout(timer);
+            retry.hidden = true;
+            let conflicts = 0;
+            try {
+                while (pending && admin.isAdmin()) {
+                    pending = false;
+                    const snapshot = structuredClone(read());
+                    status('saving', 'сохранение…');
+                    const res = await send(snapshot);
+                    if (res.status === 401) { admin.setAdmin(false); throw Error('login'); }
+                    const data = await res.json();
+                    if (!Number.isInteger(data.revision)) throw Error('revision');
+                    if (res.status === 409 && Array.isArray(data.items)) {
+                        if (++conflicts > 3) throw Error("conflict");
+                        const merged = await mergeCollection(base, read(), data.items, chooseVersion);
+                        if (!merged) throw Error('paused');
+                        base = structuredClone(data.items);
+                        apply(merged, data.revision);
+                        pending = true;
+                        continue;
+                    }
+                    if (!res.ok) throw Error('save');
+                    if (!Array.isArray(data.items)) throw Error('missing items');
+                    const stored = new Set(data.items.map(item => item.id));
+                    if (snapshot.some(item => !stored.has(item.id))) {
+                        throw Error('rejected');
+                    }
+                    const next = pending
+                        ? await mergeCollection(snapshot, read(), data.items, () => 'local')
+                        : data.items;
+                    base = structuredClone(data.items);
+                    apply(next, data.revision);
+                    window.dispatchEvent(new Event('collections-changed'));
+                    dirty = pending;
+                }
+                if (dirty) throw Error('login');
+                status('saved', 'сохранено');
+                toast('Сохранено');
+                timer = setTimeout(() => status('', ''), 1800);
+            } catch (error) {
+                const message = error.message === 'rejected' ? 'Часть записей не принята. Проверьте список' : 'Не сохранено';
+                status('error', error.message === 'login' ? 'Войдите снова и повторите' : message);
+                retry.hidden = false;
+            } finally {
+                busy = false;
+            }
+        }
+        save.loaded = rows => { base = structuredClone(rows); };
+        return save;
+    }
+
     window.KrafenUI = {
+        collectionSaver,
         onReady,
         getProfile,
         setProfile,

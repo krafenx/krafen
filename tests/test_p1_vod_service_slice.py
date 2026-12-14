@@ -276,6 +276,7 @@ class P1VodServiceSliceTests(unittest.TestCase):
             env = os.environ.copy()
             data_dir = Path(tmp) / "data"
             record_dir = Path(tmp) / "vods"
+            env["VOD_ENABLED"] = "1"
             env["DATA_DIR"] = str(data_dir)
             env["RECORD_DIR"] = str(record_dir)
             env["ENV_SYNC"] = "0"

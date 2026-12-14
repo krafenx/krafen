@@ -76,6 +76,7 @@ from krafen_app.security.csrf import SecurityContext, security_headers
 from krafen_app.security.rate_limit import RateLimiter
 from krafen_app.security.sessions import SessionManager, b64url, constant_time_equal
 from krafen_app.security.url_safety import clean_url, text
+from krafen_app.services.archive_view import without_archive
 from krafen_app.services import admin_service as _admin_svc_mod
 from krafen_app.services import analytics_service as _analytics_svc_mod
 from krafen_app.services import backup_service as _backup_svc_mod
@@ -420,7 +421,9 @@ def _is_allowed_github_download_host(hostname: str) -> bool:
     return h in _ALLOWED_GH_ZIP_HOSTS or h.endswith(".githubusercontent.com")
 
 
-def _download_github_zip() -> bytes:
+def _download_github_zip(sha=None) -> bytes:
+    ref = sha or AUTO_UPDATE_BRANCH
+    archive_ref = sha or f"refs/heads/{AUTO_UPDATE_BRANCH}"
     if not _SAFE_GH_REPO_RE.fullmatch(AUTO_UPDATE_REPO) or not _SAFE_GH_REF_RE.fullmatch(AUTO_UPDATE_BRANCH):
         raise ValueError("invalid_auto_update_config")
     gh_token = _resolve_github_token()
@@ -433,17 +436,17 @@ def _download_github_zip() -> bytes:
         api_headers["Authorization"] = f"Bearer {gh_token}"
     # Для приватных репозиториев GitHub отдаёт архив именно через REST API /zipball/{ref}
     candidates.append(
-        (f"https://api.github.com/repos/{AUTO_UPDATE_REPO}/zipball/{AUTO_UPDATE_BRANCH}", api_headers)
+        (f"https://api.github.com/repos/{AUTO_UPDATE_REPO}/zipball/{ref}", api_headers)
     )
 
     pub_headers = {"User-Agent": "krafen-auto-updater/1.0"}
     if gh_token:
         pub_headers["Authorization"] = f"Bearer {gh_token}"
     candidates.append(
-        (f"https://codeload.github.com/{AUTO_UPDATE_REPO}/zip/refs/heads/{AUTO_UPDATE_BRANCH}", pub_headers)
+        (f"https://codeload.github.com/{AUTO_UPDATE_REPO}/zip/{archive_ref}", pub_headers)
     )
     candidates.append(
-        (f"https://github.com/{AUTO_UPDATE_REPO}/archive/refs/heads/{AUTO_UPDATE_BRANCH}.zip", pub_headers)
+        (f"https://github.com/{AUTO_UPDATE_REPO}/archive/{archive_ref}.zip", pub_headers)
     )
 
     last_err: Exception | None = None
@@ -512,7 +515,9 @@ def perform_github_update(*, force: bool = False, allow_zip_fallback_on_api_erro
             return {"ok": False, "error": f"github_api_{api_err}", "updated": [], "server_changed": False}
 
         try:
-            raw_zip = _download_github_zip()
+            from krafen_app.services.release_service import install, needs_restart
+            changes = {}
+            raw_zip = _download_github_zip(remote_sha)
             updated_files: list[str] = []
             server_changed = False
             total_unpacked = 0
@@ -555,24 +560,11 @@ def perform_github_update(*, force: bool = False, allow_zip_fallback_on_api_erro
                         except OSError:
                             pass
 
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    tmp_path = target.with_name(f".{target.name}.upd.{os.getpid()}")
-                    try:
-                        tmp_path.write_bytes(new_bytes)
-                        os.replace(tmp_path, target)
-                    finally:
-                        if tmp_path.exists():
-                            with contextlib.suppress(OSError):
-                                tmp_path.unlink()
-
+                    changes[target] = new_bytes
                     updated_files.append(rel_posix)
-                    if rel_posix == "server.py":
-                        server_changed = True
 
-            if remote_sha:
-                with contextlib.suppress(OSError):
-                    DATA_DIR.mkdir(parents=True, exist_ok=True)
-                    UPDATE_SHA_PATH.write_text(remote_sha + "\n", encoding="utf-8")
+            install(changes, UPDATE_SHA_PATH, remote_sha)
+            server_changed = needs_restart(updated_files)
 
             sha_label = f" [{AUTO_UPDATE_BRANCH} @ {remote_sha[:7]}]" if remote_sha else f" [{AUTO_UPDATE_BRANCH}]"
             if updated_files:
@@ -588,7 +580,7 @@ def perform_github_update(*, force: bool = False, allow_zip_fallback_on_api_erro
             return {
                 "ok": True,
                 "up_to_date": len(updated_files) == 0,
-                "sha": remote_sha or saved_sha,
+                "sha": remote_sha,
                 "updated": updated_files,
                 "server_changed": server_changed,
             }
@@ -683,7 +675,7 @@ def _open_rotating_server_log() -> Any:
 def _reexec_current_process() -> None:
     os.environ["_KRAFEN_REEXEC"] = "1"
     script_path = str((ROOT / "server.py").resolve())
-    print("автообновление: server.py изменился — перезапускаю процесс...", flush=True)
+    print("автообновление: изменились серверные файлы — перезапускаю процесс...", flush=True)
     if _ACTIVE_REC_PROC is not None and _ACTIVE_REC_PROC.poll() is None:
         with contextlib.suppress(Exception):
             _ACTIVE_REC_PROC.terminate()
@@ -879,7 +871,9 @@ def _manage_autostart_cli(action: str) -> int:
         print(f"Статус сервера (порт {PORT}): {'РАБОТАЕТ' + (f' (PID {pid})' if pid else '') if running else 'не запущен'}")
         log_path = DATA_DIR / "server.log"
         if log_path.is_file():
-            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
+            with log_path.open("rb") as stream:
+                stream.seek(max(0, stream.seek(0, 2) - 65536))
+                lines = stream.read().decode("utf-8", errors="replace").splitlines()[-15:]
             if lines:
                 print(f"\nПоследние строки {log_path}:")
                 for ln in lines:
@@ -1111,7 +1105,8 @@ _env_sync_done = False
 def ensure_directories() -> None:
     """Создаёт рабочие каталоги хранения и записей."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    RECORD_DIR.mkdir(parents=True, exist_ok=True)
+    if _SETTINGS.vod_enabled:
+        RECORD_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def init_storage(*, force: bool = False) -> None:
@@ -1170,7 +1165,8 @@ async def _app_lifespan(_app: FastAPI):
     _start_analytics_flusher()
     _geo_startup_warnings()
     _start_ipinfo_updater()
-    _start_drive_vods_poller()
+    if _SETTINGS.vod_enabled:
+        _start_drive_vods_poller()
     _start_twitch_push_poller()
     _start_health_alert_poller()
     _start_daily_tg_backup_scheduler()
@@ -1344,7 +1340,7 @@ _list_import_service = ListImportService(
     media_search=_ServerMediaSearchAdapter(),
     list_specs=LIST_SPECS,
 )
-_wrapped_source = CompositeWrappedSourceProvider(_collections_service, _vod_repo)
+_wrapped_source = CompositeWrappedSourceProvider(_collections_service, _vod_repo if _SETTINGS.vod_enabled else None)
 _wrapped_service = WrappedService(
     _wrapped_source,
     analytics_repository=_analytics_repo,
@@ -1792,6 +1788,10 @@ async def add_security_headers(request: Request, call_next):
     # При запуске через main() или ASGI lifespan хранилище уже инициализировано явно.
     # Барьер ниже сохраняет совместимость с TestClient(app) без context-manager lifespan.
     ensure_storage_initialized()
+    if not _SETTINGS.vod_enabled and request.url.path.startswith(
+        ("/api/vods", "/api/recorder/", "/api/admin/vods/", "/vods/", "/mpegts.min.js")
+    ):
+        return Response(status_code=404, headers={"Cache-Control": "no-store"})
     is_https = is_https_request(request)
     allow_frame = _is_e2b_preview_request(request)
     hdrs = security_headers(is_https=is_https, allow_frame=allow_frame)
@@ -2424,12 +2424,21 @@ def _parse_lastfm_track_item(raw_track: Any) -> dict[str, Any] | None:
     }
 
 
+# Separate locks coalesce cold reads without blocking other providers.
+_music_locks = {name: threading.Lock() for name in ("lastfm", "listenbrainz", "spotify")}
+
+
 @app.get("/api/lastfm")
 def lastfm(request: Request) -> JSONResponse:
     rate_limit(request, "lastfm", 60, 60)
     if not LASTFM_API_KEY or not LASTFM_USER:
         return j({"error": "lastfm_key_missing"}, 503)
 
+    with _music_locks["lastfm"]:
+        return _load_lastfm()
+
+
+def _load_lastfm() -> JSONResponse:
     hit = cached_api_get("lastfm")
     if hit:
         return j(hit[1], hit[0])
@@ -2637,6 +2646,11 @@ def listenbrainz(request: Request) -> JSONResponse:
     if not username:
         return j({"error": "listenbrainz_user_missing"}, 503)
 
+    with _music_locks["listenbrainz"]:
+        return _load_listenbrainz(username)
+
+
+def _load_listenbrainz(username: str) -> JSONResponse:
     hit = cached_api_get("listenbrainz")
     if hit:
         return j(hit[1], hit[0])
@@ -2890,6 +2904,11 @@ def _get_spotify_recent_tracks(token: str) -> list[dict[str, Any]]:
 def spotify(request: Request) -> JSONResponse:
     rate_limit(request, "spotify", 60, 60)
 
+    with _music_locks["spotify"]:
+        return _load_spotify()
+
+
+def _load_spotify() -> JSONResponse:
     hit = cached_api_get("spotify")
     if hit:
         return j(hit[1], hit[0])
@@ -2931,6 +2950,11 @@ def spotify(request: Request) -> JSONResponse:
                 payload = {"track": track_top, "recent": history}
                 cached_api_set("spotify", 3.0, 200, payload)
                 cached_api_set("spotify_stale", _MUSIC_STALE_TTL_SEC, 200, payload)
+                return j(payload)
+            # A successfully fetched empty history is distinct from an upstream failure.
+            if cached_api_get("spotify_recent") is not None:
+                payload = {"track": None, "recent": []}
+                cached_api_set("spotify", 3.0, 200, payload)
                 return j(payload)
             recent_res = requests.get(
                 f"{SPOTIFY_API_BASE}/me/player/recently-played?limit=7",
@@ -3443,9 +3467,7 @@ def _og_fetch_live_track() -> dict[str, Any] | None:
     hit = cached_api_get("spotify")
     if hit and hit[0] == 200 and isinstance(hit[1], dict) and hit[1].get("track"):
         return hit[1]["track"]
-    if os.environ.get("OG_FETCH_REMOTE", "1").strip() == "0":
-        return None
-    if SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET:
+    if os.environ.get("OG_FETCH_REMOTE", "1").strip() != "0" and SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET:
         try:
             token = get_spotify_access_token()
             if token:
@@ -3572,7 +3594,7 @@ def generate_og_png(page: str = "index") -> bytes:
 
     titles = {
         "index": ("krafen", "Личный сайт · музыка · коллекции · эфиры"),
-        "danonsha": ("danonsha", "Прямые эфиры Twitch · архив VOD и коллекции"),
+        "danonsha": ("danonsha", "Прямые эфиры Twitch и коллекции"),
         "watchlist": ("Watchlist", "Аниме, фильмы и сериалы с оценками и рецензиями"),
         "gamelist": ("Gamelist", "Библиотека пройденных и активных игр"),
         "setup": ("Setup", "Конфигурация системного блока и периферия"),
@@ -3663,10 +3685,15 @@ def generate_og_png(page: str = "index") -> bytes:
             eye_lbl = "АРХИВ ЭФИРОВ · GOOGLE DRIVE"
             line1 = f"Записей в архиве: {wr_sum.get('vods_count', 0)} · {wr_sum.get('total_vod_hours', 0)} часов"
             line2 = text(tw.get("description"), 120) or "Трансляции, синхронизированный чат и личные коллекции"
+            if not _SETTINGS.vod_enabled:
+                eye_lbl = "DANONSHA"
+                line1, line2 = "Прямые эфиры Twitch", "Игры, кино и личные коллекции"
         elif clean_page == "wrapped":
             eye_lbl = "ИТОГИ И СТАТИСТИКА КОЛЛЕКЦИЙ"
             line1 = f"Тайтлов: {wr_sum.get('total_watched', 0)} · Игр: {wr_sum.get('games_total', 0)} · Стримов: {wr_sum.get('vods_count', 0)}"
             line2 = f"Средняя оценка кино: {wr_sum.get('avg_w_rating') or '—'} · Длительность VOD: {wr_sum.get('total_vod_hours', 0)} ч."
+            if not _SETTINGS.vod_enabled:
+                line1, line2 = line1.split(" · Стримов:")[0], line2.split(" · Длительность VOD:")[0]
         elif clean_page in {"watchlist", "gamelist", "setup", "wishlist"}:
             eye_lbl = f"КОЛЛЕКЦИЯ {clean_page.upper()}"
             line1 = f"Элементов в базе: {cnt.get(clean_page, 0)}"
@@ -4029,6 +4056,11 @@ def _get_drive_vod_row(vod_id: str) -> dict[str, Any] | None:
     return _vod_service.get_drive_vod(vod_id)
 
 
+@app.get("/api/collection-counts")
+def collection_counts(request: Request) -> JSONResponse:
+    return j(_collections_repo.get_counts(request_profile(request)), headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/vods")
 def api_vods(request: Request, refresh: str = "") -> JSONResponse:
     force = refresh in {"1", "true", "yes"}
@@ -4070,7 +4102,7 @@ def _resolve_drive_id(vod_id: str) -> str | None:
 STATIC_ALLOWED = {
     ".html", ".css", ".js", ".xml", ".png", ".jpg", ".jpeg",
     ".webp", ".svg", ".ico", ".mp4", ".webm", ".mkv", ".mov",
-    ".webmanifest",
+    ".webmanifest", ".woff2",
 }
 STATIC_EXACT_NAMES = {"CNAME", "robots.txt", "manifest.json"}
 STATIC_BLOCKED_ROOTS = {
@@ -4158,6 +4190,8 @@ def resolve_static(full_path: str) -> Path | None:
 
 @app.api_route("/{full_path:path}", methods=["GET", "HEAD"])
 def static_file(full_path: str, request: Request) -> Response:
+    if not _SETTINGS.vod_enabled and full_path.rstrip("/") == "danonshavods":
+        return Response("Not Found", status_code=404)
     target = _STATIC_PAGE_REDIRECTS.get("/" + full_path)
     if target is not None:
         query = request.url.query
@@ -4188,6 +4222,8 @@ def static_file(full_path: str, request: Request) -> Response:
         status = 404 if path.name.lower() == "404.html" else 200
         nonce = b64url(secrets.token_bytes(16))
         body = path.read_text(encoding="utf-8", errors="replace").replace("__CSP_NONCE__", nonce)
+        if not _SETTINGS.vod_enabled and path.name in {"danonsha.html", "admin.html", "wrapped.html"}:
+            body = without_archive(body)
         encoded = body.encode("utf-8")
         headers = {
             "Cache-Control": "private, no-cache, no-store, must-revalidate" if status == 404 else "private, no-cache, no-transform",
@@ -4217,7 +4253,7 @@ def static_file(full_path: str, request: Request) -> Response:
 
     if path.name == "sw.js":
         cache_ctrl = "no-cache, no-store, must-revalidate"
-    elif ext in {".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico", ".mp4", ".webm", ".mkv", ".mov"}:
+    elif ext in {".woff2", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico", ".mp4", ".webm", ".mkv", ".mov"}:
         cache_ctrl = "public, max-age=2592000, stale-while-revalidate=86400"
     elif ext in {".webmanifest"} or path.name == "manifest.json":
         cache_ctrl = "public, max-age=86400, stale-while-revalidate=604800"
@@ -4262,6 +4298,8 @@ def _start_auto_update_watcher() -> None:
 
 
 def start_recorder() -> subprocess.Popen | None:
+    if not _SETTINGS.vod_enabled:
+        return None
     script = ROOT / "recorder" / "recorder.py"
     if not script.is_file():
         print("recorder/recorder.py не найден — автозапись выключена", flush=True)

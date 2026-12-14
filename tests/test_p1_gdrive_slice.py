@@ -434,6 +434,7 @@ class P1GDriveSliceTests(unittest.TestCase):
     def test_gdrive_http_contracts_preserved_via_server_app(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env = os.environ.copy()
+            env["VOD_ENABLED"] = "1"
             env["DATA_DIR"] = str(Path(tmp) / "data")
             env["RECORD_DIR"] = str(Path(tmp) / "vods")
             env["ENV_SYNC"] = "0"

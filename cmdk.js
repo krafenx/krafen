@@ -196,8 +196,8 @@
         { group: 'Разделы', title: 'Gamelist', sub: 'Пройденные и активные игры с отзывами', url: `${prefix}/gamelist`, tag: 'коллекция' },
         { group: 'Разделы', title: 'Setup', sub: 'Комплектующие ПК и рабочая периферия', url: `${prefix}/setup`, tag: 'железо' },
         { group: 'Разделы', title: 'Wishlist', sub: 'Список желаемых покупок и бюджет', url: `${prefix}/wishlist`, tag: 'покупки' },
-        { group: 'Разделы', title: 'Wrapped / Итоги', sub: 'Статистика коллекций и стримов по годам', url: `/wrapped${isDanonsha ? '?profile=danonsha' : ''}`, tag: 'recap' },
-        { group: 'Разделы', title: 'danonsha', sub: 'Прямые эфиры и кинотеатр записей VOD', url: '/danonsha', tag: 'стримы' },
+        { group: 'Разделы', title: 'Wrapped / Итоги', sub: 'Статистика по годам', url: `/wrapped${isDanonsha ? '?profile=danonsha' : ''}`, tag: 'recap' },
+        { group: 'Разделы', title: 'danonsha', sub: 'Прямые эфиры и коллекции', url: '/danonsha', tag: 'стримы' },
         { group: 'Разделы', title: 'Предложка', sub: 'Предложить фильм, сериал, аниме или игру на стрим', url: '/suggest', tag: 'идеи' },
         { group: 'Разделы', title: 'Панель управления', sub: 'Аналитика, кэш, резервные копии и логи', url: '/admin', tag: 'admin' },
         { group: 'Разделы', title: 'Задачи BP', sub: 'Калькулятор заданий и таймеры', url: '/tasks', tag: 'утилита' },
@@ -229,6 +229,14 @@
     let results = [];
     let activeIdx = 0;
     let collectionItems = null;
+    const sections = new Map();
+    let generation = 0;
+    window.addEventListener('collections-changed', () => {
+        generation++;
+        sections.clear();
+        collectionItems = null;
+        if (isOpen()) loadCollectionsOnce();
+    });
     let loadingCollections = false;
 
     function injectStyle() {
@@ -247,6 +255,7 @@
         injectStyle();
         backdrop = document.createElement('div');
         backdrop.className = 'kf-cmd-backdrop';
+        backdrop.inert = true;
         backdrop.setAttribute('data-scroll', '');
         backdrop.setAttribute('role', 'dialog');
         backdrop.setAttribute('aria-modal', 'true');
@@ -308,7 +317,7 @@
     }
 
     async function loadCollectionsOnce() {
-        if (collectionItems !== null || loadingCollections) return;
+        if (sections.size === 4 || loadingCollections) return;
         loadingCollections = true;
         const specs = [
             { name: 'watchlist', label: 'Watchlist', path: `${prefix}/watchlist` },
@@ -316,8 +325,10 @@
             { name: 'setup', label: 'Setup', path: `${prefix}/setup` },
             { name: 'wishlist', label: 'Wishlist', path: `${prefix}/wishlist` },
         ];
-        const loaded = [];
+        const current = generation;
         await Promise.all(specs.map(async (sp) => {
+            if (sections.has(sp.name)) return;
+            const loaded = [];
             try {
                 const res = await fetch(`/api/${sp.name}`, {
                     headers: { Accept: 'application/json', 'X-Krafen-Profile': profile },
@@ -349,10 +360,12 @@
                         searchBlob,
                     });
                 }
+                if (current === generation) sections.set(sp.name, loaded);
             } catch {}
         }));
-        collectionItems = loaded;
+        collectionItems = specs.flatMap(sp => sections.get(sp.name) || []);
         loadingCollections = false;
+        if (current !== generation && isOpen()) return loadCollectionsOnce();
         if (backdrop && backdrop.classList.contains('open')) renderResults();
     }
 
@@ -426,19 +439,27 @@
         }
     }
 
+    let opener, focusFrame;
     function open() {
+        if (isOpen() || document.querySelector('dialog[open]')) return;
+        opener = document.activeElement;
         ensureDom();
         loadCollectionsOnce();
+        backdrop.inert = false;
         backdrop.classList.add('open');
         inputEl.value = '';
         activeIdx = 0;
         renderResults();
-        requestAnimationFrame(() => inputEl.focus());
+        focusFrame = requestAnimationFrame(() => inputEl.focus());
     }
 
     function close() {
         if (!backdrop) return;
+        cancelAnimationFrame(focusFrame);
         backdrop.classList.remove('open');
+        backdrop.inert = true;
+        if (opener?.isConnected) opener.focus({ preventScroll: true });
+        opener = null;
     }
 
     function isOpen() {
@@ -451,6 +472,15 @@
             e.stopPropagation();
             if (isOpen()) close();
             else open();
+            return;
+        }
+        if (e.key === 'Tab' && isOpen()) {
+            const controls = [...backdrop.querySelectorAll('input, button, a[href]')]
+                .filter(el => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length);
+            e.preventDefault();
+            const index = controls.indexOf(document.activeElement);
+            const next = index < 0 ? 0 : (index + (e.shiftKey ? -1 : 1) + controls.length) % controls.length;
+            (controls[next] || inputEl).focus();
             return;
         }
         if (e.key === 'Escape' && isOpen()) {

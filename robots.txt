@@ -11,6 +11,7 @@ Allow: /api/gamelist$
 Allow: /api/setup$
 Allow: /api/wishlist$
 Allow: /api/wrapped$
+Allow: /api/collection-counts$
 # /tasks доступна для сканирования, чтобы роботы увидели X-Robots-Tag: noindex.
 
 Sitemap: https://krafen.me/sitemap.xml
