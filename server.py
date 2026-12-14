@@ -2106,7 +2106,7 @@ def igdb_cover(image_id: Any) -> str | None:
 def search_tmdb(query: str, item_type: str) -> JSONResponse:
     if not TMDB_ACCESS_TOKEN and not TMDB_API_KEY:
         return j({"error": "tmdb_key_missing"}, 503)
-    endpoint = "/3/search/tv" if item_type == "series" else "/3/search/movie"
+    endpoint = "/3/search/" + {"series": "tv", "movie": "movie", "multi": "multi"}[item_type]
     params: dict[str, Any] = {"query": query, "language": "ru-RU", "include_adult": "false", "page": 1}
     headers = {"Accept": "application/json"}
     if TMDB_ACCESS_TOKEN:
@@ -2119,24 +2119,73 @@ def search_tmdb(query: str, item_type: str) -> JSONResponse:
         if not res.ok:
             return j({"error": "tmdb_unavailable"}, 502)
         results = []
-        for item in (data.get("results") or [])[:10]:
-            localized = text(item.get("name") if item_type == "series" else item.get("title"))
-            original = text(item.get("original_name") if item_type == "series" else item.get("original_title")) or localized
+        for item in (data.get("results") or [])[:20 if item_type == "multi" else 10]:
+            kind = item_type
+            if item_type == "multi":
+                kind = {"tv": "series", "movie": "movie"}.get(item.get("media_type"))
+                if not kind:
+                    continue
+            localized = text(item.get("name") if kind == "series" else item.get("title"))
+            original = text(item.get("original_name") if kind == "series" else item.get("original_title")) or localized
             if not original:
                 continue
             results.append(
                 {
-                    "id": f"tmdb_{'tv' if item_type == 'series' else 'movie'}_{text(item.get('id'), 40)}",
+                    "id": f"tmdb_{'tv' if kind == 'series' else 'movie'}_{text(item.get('id'), 40)}",
                     "title": original,
                     "titleRu": localized if localized and localized != original else None,
-                    "year": year_from(item.get("first_air_date") if item_type == "series" else item.get("release_date")),
-                    "type": item_type,
+                    "year": year_from(item.get("first_air_date") if kind == "series" else item.get("release_date")),
+                    "type": kind,
                     "poster": clean_url(tmdb_poster(item.get("poster_path"))),
                 }
             )
         return j({"results": results})
     except Exception:
         return j({"error": "tmdb_unavailable"}, 502)
+
+
+@app.get("/api/kino/search")
+def kino_search(request: Request, q: str = "") -> JSONResponse:
+    rate_limit(request, "kino_search", 20, 60)
+    query = text(q, 100)
+    if len(query) < 2:
+        return j({"results": []})
+    key = "kino:" + query.casefold()
+    cached = cached_api_get(key)
+    if cached:
+        return j(cached[1])
+    response = search_tmdb(query, "multi")
+    if response.status_code != 200:
+        return response
+    items = json.loads(response.body)["results"]
+    # Only numeric catalogue IDs enter the Wikidata query.
+    groups = []
+    for kind, prop in (("movie", "P4947"), ("tv", "P4983")):
+        ids = [row["id"].split("_")[-1] for row in items if row["id"].startswith(f"tmdb_{kind}_")]
+        values = " ".join(f'"{value}"' for value in ids if re.fullmatch("[0-9]+", value))
+        if values:
+            groups.append(f'{{ VALUES ?id {{ {values} }} ?work wdt:{prop} ?id ; wdt:P2603 ?kp . BIND("{kind}" AS ?kind) }}')
+    if not groups:
+        return j({"results": []})
+    sparql = "SELECT DISTINCT ?kind ?id ?kp WHERE { " + " UNION ".join(groups) + " }"
+    try:
+        result = requests.get(
+            "https://query.wikidata.org/sparql",
+            params={"format": "json", "query": sparql},
+            headers={"User-Agent": "Krafen/1.0 (https://krafen.me/kino)"},
+            timeout=(3, 10),
+        )
+        result.raise_for_status()
+        matches = {}
+        for row in result.json()["results"]["bindings"]:
+            kp = row["kp"]["value"]
+            if re.fullmatch("[0-9]+", kp):
+                matches[f"tmdb_{row['kind']['value']}_{row['id']['value']}"] = kp
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        return j({"error": "catalog_unavailable"}, 502)
+    payload = {"results": [dict(item, kp=matches[item["id"]]) for item in items if item["id"] in matches]}
+    cached_api_set(key, 1800, 200, payload)
+    return j(payload)
 
 
 def search_shikimori(query: str) -> JSONResponse:

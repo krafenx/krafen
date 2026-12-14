@@ -28,6 +28,14 @@
             .kino-row { flex-direction: column; align-items: stretch; }
             .kino-row input { flex: auto; }
         }
+        #status:not(:empty) { margin-top: 20px; color: var(--silver); }
+        #results { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr)); gap: 12px; }
+        #results:not(:empty) { margin-top: 18px; }
+        .hit { display: flex; align-items: center; gap: 14px; padding: 12px; border: 1px solid var(--glass-border); border-radius: 14px; color: white; text-decoration: none; overflow-wrap: anywhere; }
+        .hit:hover, .hit:focus-visible { background: rgba(124, 10, 10, .18); border-color: #b44545; }
+        .hit img { width: 58px; height: 87px; object-fit: cover; border-radius: 6px; }
+        .hit small { display: block; margin-top: 6px; color: var(--silver); }
+        .hit::after { content: "↗"; margin-left: auto; }
     </style>
     <script data-cfasync="false" nonce="__CSP_NONCE__" data-krafen-app src="/app.js?v=11" defer></script>
 </head>
@@ -76,13 +84,15 @@
             </div>
 
             <form id="kino" class="glass no-lift kino-panel reveal">
-                <label class="field-label" for="link">Ссылка на фильм или сериал из Кинопоиска</label>
+                <label class="field-label" for="link">Название фильма, сериала или ссылка Кинопоиска</label>
                 <div class="kino-row">
-                    <input id="link" class="kf-input" inputmode="url" autocomplete="off" spellcheck="false"
-                           placeholder="https://www.kinopoisk.ru/series/95323/" aria-describedby="error" required>
-                    <button type="submit" class="btn-primary">Открыть на kinokino.vip ↗</button>
+                    <input id="link" class="kf-input" maxlength="2048" autocomplete="off" spellcheck="false"
+                           placeholder="Например, Интерстеллар" aria-describedby="error" required>
+                    <button type="submit" class="btn-primary">Найти</button>
                 </div>
                 <p id="error" role="alert"></p>
+                <p id="status" role="status"></p>
+                <div id="results"></div>
             </form>
         </section>
     </main>
@@ -93,20 +103,74 @@
     <script nonce="__CSP_NONCE__">
         const input = document.getElementById('link');
         const error = document.getElementById('error');
-        input.addEventListener('input', () => {
-            input.removeAttribute('aria-invalid');
+        const results = document.getElementById('results');
+        const feedback = document.getElementById('status');
+        const submit = document.querySelector('#kino button');
+        const linkPattern = /^(?:https?:\/\/)?(?:www\.)?kinopoisk\.ru\/(film|series)\/([0-9]+)\/?(?:[?#].*)?$/i;
+        let pending;
+
+        function resetSearch() {
+            pending?.abort();
+            results.replaceChildren();
             error.textContent = '';
-        });
-        document.getElementById('kino').addEventListener('submit', event => {
+            feedback.textContent = '';
+            submit.textContent = linkPattern.test(input.value.trim()) ? 'Открыть ↗' : 'Найти';
+        }
+
+        function card(item) {
+            const link = document.createElement('a');
+            link.className = 'hit';
+            link.href = 'https://www.kinokino.vip/' + (item.type === 'series' ? 'series' : 'film') + '/' + item.kp + '/';
+            if (item.poster) {
+                const poster = document.createElement('img');
+                poster.alt = '';
+                poster.loading = 'lazy';
+                poster.src = '/api/img?u=' + encodeURIComponent(item.poster);
+                poster.onerror = () => poster.remove();
+                link.append(poster);
+            }
+            const title = document.createElement('span');
+            title.textContent = item.titleRu || item.title;
+            const details = document.createElement('small');
+            details.textContent = [item.type === 'series' ? 'Сериал' : 'Фильм', item.year, item.titleRu && item.title].filter(Boolean).join(' · ');
+            title.append(details);
+            link.append(title);
+            return link;
+        }
+
+        input.addEventListener('input', resetSearch);
+        document.getElementById('kino').addEventListener('submit', async event => {
             event.preventDefault();
-            const match = input.value.trim().match(/^(?:https?:\/\/)?(?:www\.)?kinopoisk\.ru\/(film|series)\/([0-9]+)\/?(?:[?#].*)?$/i);
-            if (!match) {
-                input.setAttribute('aria-invalid', 'true');
-                error.textContent = 'Вставь ссылку вида kinopoisk.ru/film/123/ или kinopoisk.ru/series/95323/.';
-                input.focus();
+            resetSearch();
+            const query = input.value.trim();
+            const match = query.match(linkPattern);
+            if (match) {
+                location.assign('https://www.kinokino.vip/' + match[1].toLowerCase() + '/' + match[2] + '/');
                 return;
             }
-            location.assign('https://www.kinokino.vip/' + match[1].toLowerCase() + '/' + match[2] + '/');
+            if (/^(https?:\/\/|www\.|kinopoisk\.ru\/)/i.test(query)) {
+                error.textContent = 'Нужна ссылка Кинопоиска на фильм или сериал.';
+                return;
+            }
+            if (query.length < 2 || query.length > 100) {
+                error.textContent = 'Введи от 2 до 100 символов.';
+                return;
+            }
+            pending = new AbortController();
+            const { signal } = pending;
+            feedback.textContent = 'Ищу фильмы и сериалы…';
+            try {
+                const response = await fetch('/api/kino/search?q=' + encodeURIComponent(query), { signal });
+                if (!response.ok) throw new Error();
+                const data = await response.json();
+                if (signal.aborted) return;
+                feedback.textContent = data.results.length ? 'Выбери, что открыть на kinokino.vip' : 'Ссылок не найдено. Попробуй другое название или вставь ссылку Кинопоиска.';
+                results.replaceChildren(...data.results.map(card));
+            } catch {
+                if (signal.aborted) return;
+                feedback.textContent = '';
+                error.textContent = 'Поиск временно недоступен. Попробуй позже или вставь ссылку Кинопоиска.';
+            }
         });
     </script>
 </body>
