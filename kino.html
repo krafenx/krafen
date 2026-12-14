@@ -133,7 +133,9 @@
         const statuses = { planned: 'Планирую', watching: 'Смотрю', watched: 'Просмотрено', dropped: 'Брошено' };
         const saving = new Set();
         let saved = new Map();
+        const searches = new Map();
         let pending;
+        let activeKey = '';
         let timer;
 
         function readHistory() {
@@ -217,7 +219,9 @@
 
         function resetSearch() {
             clearTimeout(timer);
+            activeKey = "";
             pending?.abort();
+            pending = null;
             results.replaceChildren();
             error.textContent = '';
             feedback.textContent = '';
@@ -274,8 +278,13 @@
         function scheduleSearch() {
             resetSearch();
             const query = input.value.trim();
+            const cached = searches.get(query.toLowerCase());
+            if (cached && Date.now() < cached.expires) {
+                displayResults(cached.data);
+                return;
+            }
             if (query.length >= 2 && query.length <= 100 && !/^(?:https?:|www\.|kinopoisk\.ru)/i.test(query)) {
-                timer = setTimeout(search, 550);
+                timer = setTimeout(search, query.length === 2 ? 450 : 280);
             }
         }
 
@@ -287,9 +296,18 @@
             search();
         });
 
+        function displayResults(data) {
+            feedback.textContent = data.partial ? 'Показаны доступные результаты. Повтори поиск для полного списка.'
+                : data.results.length ? 'Выбери, что открыть на kinokino.vip'
+                : 'Ссылок не найдено. Попробуй другое название или вставь ссылку Кинопоиска.';
+            results.replaceChildren(...data.results.map(card));
+        }
+
         async function search() {
+            const query = input.value.trim().replace(/\s+/g, ' ');
+            const key = query.toLowerCase();
+            if (activeKey && activeKey === key) return;
             resetSearch();
-            const query = input.value.trim();
             const match = query.match(linkPattern);
             if (match) {
                 const type = match[1].toLowerCase() === 'series' ? 'series' : 'movie';
@@ -305,11 +323,20 @@
                 error.textContent = 'Введи от 2 до 100 символов.';
                 return;
             }
+            const cached = searches.get(key);
+            if (cached && Date.now() < cached.expires) {
+                displayResults(cached.data);
+                return;
+            }
+            activeKey = key;
             pending = new AbortController();
-            const { signal } = pending;
+            const controller = pending;
+            const { signal } = controller;
+            const deadline = setTimeout(() => controller.abort('timeout'), 14000);
             feedback.textContent = 'Ищу фильмы, сериалы и аниме…';
             try {
                 const response = await fetch('/api/kino/search?q=' + encodeURIComponent(query), { signal });
+                if (signal.aborted) return;
                 if (response.status === 429) {
                     feedback.textContent = 'Слишком много запросов. Повтори поиск через минуту.';
                     return;
@@ -317,12 +344,19 @@
                 if (!response.ok) throw new Error();
                 const data = await response.json();
                 if (signal.aborted) return;
-                feedback.textContent = data.results.length ? 'Выбери, что открыть на kinokino.vip' : 'Ссылок не найдено. Попробуй другое название или вставь ссылку Кинопоиска.';
-                results.replaceChildren(...data.results.map(card));
+                if (!data.partial) {
+                    if (searches.size >= 24) searches.delete(searches.keys().next().value);
+                    searches.set(key, { data, expires: Date.now() + 300000 });
+                }
+                displayResults(data);
             } catch {
-                if (signal.aborted) return;
+                if (controller !== pending || (signal.aborted && signal.reason !== 'timeout')) return;
                 feedback.textContent = '';
-                error.textContent = 'Поиск временно недоступен. Попробуй позже или вставь ссылку Кинопоиска.';
+                error.textContent = signal.aborted ? 'Поиск занял слишком много времени. Нажми «Найти» ещё раз.'
+                    : 'Поиск временно недоступен. Попробуй позже или вставь ссылку Кинопоиска.';
+            } finally {
+                clearTimeout(deadline);
+                if (controller === pending) activeKey = '';
             }
         }
 

@@ -2114,7 +2114,8 @@ def search_tmdb(query: str, item_type: str) -> JSONResponse:
     else:
         params["api_key"] = TMDB_API_KEY
     try:
-        res = requests.get(f"{TMDB_BASE}{endpoint}", params=params, headers=headers, timeout=15)
+        timeout = (2, 4) if item_type == "multi" else 15
+        res = requests.get(f"{TMDB_BASE}{endpoint}", params=params, headers=headers, timeout=timeout)
         data = res.json() if res.content else {}
         if not res.ok:
             return j({"error": "tmdb_unavailable"}, 502)
@@ -2146,20 +2147,62 @@ def search_tmdb(query: str, item_type: str) -> JSONResponse:
         return j({"error": "tmdb_unavailable"}, 502)
 
 
+_kino_ids = ApiCache(max_entries=4096)
+_kino_locks = [threading.Lock() for _ in range(128)]
+
+
 @app.get("/api/kino/search")
 def kino_search(request: Request, q: str = "") -> JSONResponse:
     rate_limit(request, "kino_search", 20, 60)
-    query = text(q, 100)
+    query = " ".join(text(q, 100).split())
     if len(query) < 2:
         return j({"results": []})
     key = "kino:" + query.casefold()
     cached = cached_api_get(key)
     if cached:
         return j(cached[1])
+    with _kino_locks[hash(key) % len(_kino_locks)]:
+        cached = cached_api_get(key)
+        if cached:
+            return j(cached[1])
+        return _kino_lookup(query, key)
+
+
+def _kino_lookup(query: str, key: str) -> JSONResponse:
     response = search_tmdb(query, "multi")
     if response.status_code != 200:
         return response
     items = json.loads(response.body)["results"]
+    matches = {}
+    missing = []
+    for item in items:
+        hit = _kino_ids.get(item["id"])
+        if hit is None:
+            missing.append(item)
+        elif hit[1].get("kp"):
+            matches[item["id"]] = hit[1]["kp"]
+    partial = False
+    if missing:
+        try:
+            resolved = _resolve_kino_ids(missing)
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            if not matches:
+                return j({"error": "catalog_unavailable"}, 502)
+            partial = True
+        else:
+            matches.update(resolved)
+            for item in missing:
+                kp = resolved.get(item["id"])
+                _kino_ids.set(item["id"], 86400 if kp else 600, 200, {"kp": kp})
+    payload = {"results": [dict(item, kp=matches[item["id"]]) for item in items if item["id"] in matches]}
+    if partial:
+        payload["partial"] = True
+    else:
+        cached_api_set(key, 1800 if payload["results"] else 300, 200, payload)
+    return j(payload)
+
+
+def _resolve_kino_ids(items: list[dict[str, Any]]) -> dict[str, str]:
     # Only numeric catalogue IDs enter the Wikidata query.
     groups = []
     for kind, prop in (("movie", "P4947"), ("tv", "P4983")):
@@ -2168,26 +2211,21 @@ def kino_search(request: Request, q: str = "") -> JSONResponse:
         if values:
             groups.append(f'{{ VALUES ?id {{ {values} }} ?work wdt:{prop} ?id ; wdt:P2603 ?kp . BIND("{kind}" AS ?kind) }}')
     if not groups:
-        return j({"results": []})
+        return {}
     sparql = "SELECT DISTINCT ?kind ?id ?kp WHERE { " + " UNION ".join(groups) + " }"
-    try:
-        result = requests.get(
-            "https://query.wikidata.org/sparql",
-            params={"format": "json", "query": sparql},
-            headers={"User-Agent": "Krafen/1.0 (https://krafen.me/kino)"},
-            timeout=(3, 10),
-        )
-        result.raise_for_status()
-        matches = {}
-        for row in result.json()["results"]["bindings"]:
-            kp = row["kp"]["value"]
-            if re.fullmatch("[0-9]+", kp):
-                matches[f"tmdb_{row['kind']['value']}_{row['id']['value']}"] = kp
-    except (requests.RequestException, ValueError, KeyError, TypeError):
-        return j({"error": "catalog_unavailable"}, 502)
-    payload = {"results": [dict(item, kp=matches[item["id"]]) for item in items if item["id"] in matches]}
-    cached_api_set(key, 1800, 200, payload)
-    return j(payload)
+    result = requests.get(
+        "https://query.wikidata.org/sparql",
+        params={"format": "json", "query": sparql},
+        headers={"User-Agent": "Krafen/1.0 (https://krafen.me/kino)"},
+        timeout=(2, 5),
+    )
+    result.raise_for_status()
+    matches = {}
+    for row in result.json()["results"]["bindings"]:
+        kp = row["kp"]["value"]
+        if re.fullmatch("[0-9]+", kp):
+            matches[f"tmdb_{row['kind']['value']}_{row['id']['value']}"] = kp
+    return matches
 
 
 def search_shikimori(query: str) -> JSONResponse:
