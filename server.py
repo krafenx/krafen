@@ -1622,7 +1622,7 @@ def init_db() -> None:
 
 # ----------------------------- Телеметрия и статистика (делегировано в krafen_app) -----------------------------
 
-_NOINDEX_PAGES = {"admin.html", "tasks.html", "404.html"}
+_NOINDEX_PAGES = {"admin.html", "tasks.html", "kino.html", "404.html"}
 _fmt_short_day_ru = _analytics_svc_mod.fmt_short_day_ru
 IPINFO_URL_TEMPLATE = config.IPINFO_URL_TEMPLATE
 IPINFO_MAX_AGE_SEC = config.IPINFO_MAX_AGE_SEC
@@ -4262,7 +4262,7 @@ STATIC_BLOCKED_ROOTS = {
 
 # Явный список не затрагивает API, файлы и несуществующие адреса.
 _STATIC_PAGE_REDIRECTS = {"/index.html": "/", "/favicon.ico": "/favicon.png"}
-for _page in ("watchlist", "gamelist", "setup", "wishlist", "danonsha", "wrapped", "suggest"):
+for _page in ("watchlist", "gamelist", "setup", "wishlist", "danonsha", "wrapped", "suggest", "kino"):
     _STATIC_PAGE_REDIRECTS[f"/{_page}.html"] = f"/{_page}"
     _STATIC_PAGE_REDIRECTS[f"/{_page}/"] = f"/{_page}"
 _STATIC_PAGE_REDIRECTS["/404.html"] = "/404"

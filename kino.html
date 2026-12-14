@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>Из Кинопоиска в KinoKino — krafen</title>
+    <meta name="robots" content="noindex, nofollow">
+    <link rel="icon" type="image/png" href="/favicon.png">
+    <link rel="apple-touch-icon" href="/icon-192.png">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <meta name="theme-color" content="#050505">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="krafen">
+    <link rel="preload" href="/fonts/manrope-cyrillic-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/fonts/manrope-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="/fonts.css?v=11">
+    <link rel="stylesheet" href="/style.css?v=11">
+    <style nonce="__CSP_NONCE__">
+        .kino-panel { padding: clamp(18px, 3vw, 32px); }
+        .kino-row { display: flex; align-items: center; gap: 14px; }
+        .kino-row input { flex: 1; min-width: 0; }
+        .kino-row button { flex: none; }
+        #error { color: #fca5a5; font-size: 14px; }
+        #error:not(:empty) { margin-top: 12px; }
+        @media (max-width: 720px) {
+            .kino-row { flex-direction: column; align-items: stretch; }
+            .kino-row input { flex: auto; }
+        }
+    </style>
+    <script data-cfasync="false" nonce="__CSP_NONCE__" data-krafen-app src="/app.js?v=11" defer></script>
+</head>
+<body>
+    <div id="glow"></div>
+    <canvas id="rain"></canvas>
+    <div class="fog"></div>
+    <div class="fog f2"></div>
+    <div id="flash"></div>
+    <div class="vignette"></div>
+    <div class="grain"></div>
+
+    <nav class="topnav" aria-label="Навигация по сайту">
+        <a class="brand" href="/">kra<em>fen</em></a>
+        <div class="links">
+            <a href="/">Главная</a>
+            <a href="/watchlist">Watchlist</a>
+            <a href="/gamelist">Gamelist</a>
+            <a href="/setup">Setup</a>
+            <a href="/wishlist">Wishlist</a>
+            <a href="/danonsha">danonsha</a>
+        </div>
+        <button class="menu-toggle" id="menu-toggle" type="button" aria-expanded="false">Меню</button>
+    </nav>
+
+    <div class="mobile-nav" id="mobile-nav" aria-label="Мобильное меню">
+        <button class="mobile-nav-close" type="button" aria-label="Закрыть меню">✕</button>
+        <a href="/">Главная</a>
+        <a href="/watchlist">Watchlist</a>
+        <a href="/gamelist">Gamelist</a>
+        <a href="/setup">Setup</a>
+        <a href="/wishlist">Wishlist</a>
+        <a href="/danonsha">danonsha</a>
+    </div>
+
+    <main id="top">
+        <section class="page-section">
+            <div class="page-header-row reveal">
+                <div>
+                    <div class="sec-eyebrow">Кинопоиск → KinoKino</div>
+                    <h1 class="page-display">kino<span class="grad">kino</span></h1>
+                </div>
+                <div class="page-header-actions">
+                    <a class="btn-action" href="/watchlist">Мой Watchlist ↗</a>
+                </div>
+            </div>
+
+            <form id="kino" class="glass no-lift kino-panel reveal">
+                <label class="field-label" for="link">Ссылка на фильм или сериал из Кинопоиска</label>
+                <div class="kino-row">
+                    <input id="link" class="kf-input" inputmode="url" autocomplete="off" spellcheck="false"
+                           placeholder="https://www.kinopoisk.ru/series/95323/" aria-describedby="error" required>
+                    <button type="submit" class="btn-primary">Открыть на kinokino.vip ↗</button>
+                </div>
+                <p id="error" role="alert"></p>
+            </form>
+        </section>
+    </main>
+    <footer class="site">
+        <div class="foot-name">krafen</div>
+        <a href="/">На главную</a>
+    </footer>
+    <script nonce="__CSP_NONCE__">
+        const input = document.getElementById('link');
+        const error = document.getElementById('error');
+        input.addEventListener('input', () => {
+            input.removeAttribute('aria-invalid');
+            error.textContent = '';
+        });
+        document.getElementById('kino').addEventListener('submit', event => {
+            event.preventDefault();
+            const match = input.value.trim().match(/^(?:https?:\/\/)?(?:www\.)?kinopoisk\.ru\/(film|series)\/([0-9]+)\/?(?:[?#].*)?$/i);
+            if (!match) {
+                input.setAttribute('aria-invalid', 'true');
+                error.textContent = 'Вставь ссылку вида kinopoisk.ru/film/123/ или kinopoisk.ru/series/95323/.';
+                input.focus();
+                return;
+            }
+            location.assign('https://www.kinokino.vip/' + match[1].toLowerCase() + '/' + match[2] + '/');
+        });
+    </script>
+</body>
+</html>
