@@ -1,0 +1,16 @@
+{
+  "name": "krafen-site-tests",
+  "private": true,
+  "version": "1.0.0",
+  "engines": {
+    "node": ">=22 <23"
+  },
+  "scripts": {
+    "test:pages": "node tests/pages.test.js",
+    "test:browser": "node tests/ui-regression.cjs && node tests/pwa-regression.cjs"
+  },
+  "devDependencies": {
+    "jsdom": "31.3.0",
+    "playwright": "1.66.0"
+  }
+}

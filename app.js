@@ -709,7 +709,7 @@
                 link.href = home;
                 link.textContent = 'Профиль';
             } else if (link.pathname === '/danonsha') {
-                link.href = '/account';
+                link.href = '/dashboard';
                 link.textContent = 'Кабинет';
             }
         });
@@ -717,7 +717,7 @@
         const bar = document.getElementById('admin-bar');
         const account = document.createElement('a');
         account.className = 'btn-action';
-        account.href = '/account';
+        account.href = '/dashboard';
         account.textContent = 'Мой кабинет';
         bar?.replaceChildren('Редактирование коллекции', account);
         const heading = document.querySelector('.page-header-row .sec-eyebrow');
@@ -983,10 +983,10 @@
     }
 
     function initCommandPalette() {
-        if (window.__kfCmdkLoaded || document.querySelector('script[src="/cmdk.js?v=11"]')) return;
+        if (window.__kfCmdkLoaded || document.querySelector('script[src="/cmdk.js?v=18"]')) return;
         const s = document.createElement('script');
         s.setAttribute('data-cfasync', 'false');
-        s.src = '/cmdk.js?v=11';
+        s.src = '/cmdk.js?v=18';
         s.defer = true;
         const nonceEl = document.querySelector('script[nonce]');
         if (nonceEl && nonceEl.nonce) s.nonce = nonceEl.nonce;

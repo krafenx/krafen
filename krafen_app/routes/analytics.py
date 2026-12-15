@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from krafen_app.core.member_metrics import member_metrics
 from krafen_app.services.analytics_service import AnalyticsService
 
 
@@ -25,6 +26,28 @@ def extract_response_bytes(response: Any) -> int:
     return len(body)
 
 
+def external_provider_for_request(request: Request) -> str | None:
+    path = request.url.path
+    exact = {
+        "/api/spotify": "spotify",
+        "/api/lastfm": "lastfm",
+        "/api/listenbrainz": "listenbrainz",
+        "/api/twitch": "twitch",
+        "/api/discord": "discord",
+        "/api/game-search": "igdb",
+        "/api/kino/search": "tmdb",
+    }
+    if path in exact:
+        return exact[path]
+    if path == "/api/search":
+        return "shikimori" if request.query_params.get("type") == "anime" else "tmdb"
+    if path.startswith("/api/music-cover/"):
+        return "music_cover"
+    if path.startswith("/api/music-art/"):
+        return "music_art"
+    return None
+
+
 def handle_http_telemetry(
     request: Request,
     response: Any,
@@ -34,6 +57,9 @@ def handle_http_telemetry(
     """Передаёт HTTP-метрики ответа в сервис аналитики без падения запроса."""
     with contextlib.suppress(Exception):
         status_code = int(getattr(response, "status_code", 200) or 200)
+        provider = external_provider_for_request(request)
+        if provider:
+            member_metrics.record_provider(provider, latency_ms, status_code)
         resp_len = extract_response_bytes(response)
         analytics_service.record_request_telemetry(request, status_code, latency_ms, resp_len)
 

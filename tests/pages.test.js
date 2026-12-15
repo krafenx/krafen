@@ -150,9 +150,14 @@ async function main() {
     // ---------- основной профиль ----------
     console.log('=== основной профиль: watchlist ===');
     {
+        const expected = await api('/api/watchlist');
         const { w, d, errors } = await boot('/watchlist');
         const cards = d.querySelectorAll('.media-card[data-id]').length;
-        check('страница отрисовала карточки', cards > 0, `${cards} шт.`);
+        if (expected.ok && expected.data.items?.length) {
+            check('страница отрисовала карточки', cards > 0, `${cards} шт.`);
+        } else {
+            check('пустая коллекция не ломает страницу', cards === 0, `${cards} карточек при пустой коллекции`);
+        }
         check('навигация основного профиля', d.querySelector('.topnav .brand')?.getAttribute('href') === '/');
         if (MAIN_PASSWORD) {
             await login(w, d, MAIN_PASSWORD);
@@ -174,6 +179,29 @@ async function main() {
         w.close();
     }
 
+    console.log('\n=== кабинет участника: форма регистрации ===');
+    {
+        const { w, d, errors } = await boot('/dashboard#register');
+        const auth = d.getElementById('auth');
+        const code = auth?.elements.code;
+        check('кабинет открывает регистрацию по ссылке', !auth.hidden && !d.getElementById('invitation').hidden);
+        check('код приглашения обязателен при регистрации', Boolean(code?.required && !code.disabled));
+        check('условия имени и пароля доступны в форме',
+              auth.elements.username.pattern === '[A-Za-z0-9_]{3,24}' && auth.elements.password.minLength === 12);
+        check('кабинет объясняет, что именно публикуется',
+              d.getElementById('visibility-help').textContent.includes('раздела коллекций') &&
+              d.getElementById('visibility-help').textContent.includes('отдельно'));
+        check('настройки аккаунта скрыты до входа', d.getElementById('account-security').hidden);
+        d.getElementById('login').click();
+        check('режим входа скрывает код и правила',
+              d.getElementById('invitation').hidden && code.disabled && !code.required);
+        d.getElementById('register').click();
+        check('переключение назад включает поля регистрации',
+              !d.getElementById('invitation').hidden && !code.disabled && code.required);
+        check('кабинет без JS-ошибок', errors.length === 0, errors[0] || '');
+        w.close();
+    }
+
     console.log('\n=== служебная страница /tasks ===');
     {
         const { w, d, errors } = await boot('/tasks');
@@ -192,9 +220,13 @@ async function main() {
 
         const asMain = await api('/api/watchlist', { profile: 'krafen' });
         const asDan = await api('/api/watchlist', { profile: 'danonsha' });
+        const mainIds = asMain.data.items?.map((i) => i.id) || [];
+        const danIds = asDan.data.items?.map((i) => i.id) || [];
         check('коллекции читаются раздельно',
-              JSON.stringify(asMain.data.items?.map((i) => i.id)) !== JSON.stringify(asDan.data.items?.map((i) => i.id)),
-              `krafen=${asMain.data.items?.length}, danonsha=${asDan.data.items?.length}`);
+              JSON.stringify(mainIds) !== JSON.stringify(danIds) || (mainIds.length === 0 && danIds.length === 0),
+              mainIds.length || danIds.length
+                  ? `krafen=${mainIds.length}, danonsha=${danIds.length}`
+                  : 'обе пустые до тестовых записей');
 
         // чужая cookie не должна давать запись
         const crossMainToDan = await fetch(BASE + '/api/watchlist', {

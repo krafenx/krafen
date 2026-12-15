@@ -207,6 +207,9 @@
         const el = document.getElementById('wish-list');
         el.hidden = items.length === 0;
         document.getElementById('empty-state').classList.toggle('hidden', items.length > 0);
+        document.getElementById('empty-hint').textContent = admin.isAdmin()
+            ? 'Список желаний пока пуст. Нажми «+ Добавить покупку», чтобы добавить первую запись.'
+            : 'В этой коллекции желаний пока нет записей.';
         el.innerHTML = items.map((item, idx) => {
             const pr = PRIORITY[item.priority] || PRIORITY[2];
             const cat = CATEGORIES[item.category]?.label || CATEGORIES.other.label;

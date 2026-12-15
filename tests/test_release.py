@@ -15,8 +15,10 @@ class ReleaseTests(unittest.TestCase):
         version = re.search(r"krafen-v(\d+)", worker)[1]
         for path in [*root.glob("*.html"), *root.glob("danonsha/*.html"), root / "app.js", root / "sw.js"]:
             for asset, actual in re.findall(r"(/[\w-]+\.(?:js|css))\?v=(\d+)", path.read_text("utf8")):
-                self.assertEqual(actual, version, path)
-                self.assertIn(f"{asset}?v={actual}", worker, path)
+                # The private account script has its own cache-busting version, outside the PWA shell.
+                if asset != "/account.js":
+                    self.assertEqual(actual, version, path)
+                    self.assertIn(f"{asset}?v={actual}", worker, path)
 
     def test_module(self):
         self.assertTrue(needs_restart(["krafen_app/routes/admin.py"]))

@@ -27,17 +27,17 @@ const { once } = require('node:events');
             await navigator.serviceWorker.register('/sw.js');
         });
         await page.waitForFunction(() => !!navigator.serviceWorker.controller);
-        assert.deepEqual(await page.evaluate(() => caches.keys()), ['other','krafen-v11']);
-        assert.equal(await page.evaluate(async () => !!await caches.match('/setup.js?v=11')), false);
+        assert.deepEqual(await page.evaluate(() => caches.keys()), ['other','krafen-v18']);
+        assert.equal(await page.evaluate(async () => !!await caches.match('/setup.js?v=18')), false);
         await page.goto(new URL('/wrapped?year=all', page.url()).href);
         await page.waitForFunction(async () => !!await caches.match('/wrapped'));
         await page.context().setOffline(true);
         await page.goto(new URL('/wrapped?profile=danonsha&year=2025', page.url()).href);
         assert.match(await page.textContent('body'), /version 11 .*wrapped/);
         await page.reload();
-        assert.equal(await page.evaluate(async () => (await fetch('/app.js?v=11')).text()), 'version 11 /app.js?v=11');
+        assert.equal(await page.evaluate(async () => (await fetch('/app.js?v=18')).text()), 'version 11 /app.js?v=18');
         assert.equal(await page.evaluate(async () => {
-            await (await caches.open('krafen-v11')).delete('/favicon.png');
+            await (await caches.open('krafen-v18')).delete('/favicon.png');
             return (await fetch('/favicon.png')).status;
         }),503);
         for (const path of ['/api/watchlist','/vods/movie']) {

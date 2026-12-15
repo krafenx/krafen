@@ -54,6 +54,26 @@ function mode(register) {
     notice('');
 }
 
+let dashboardAdminEnabled = false;
+function activateDashboard(target) {
+    const selected = document.getElementById(target);
+    if (!selected || !selected.hasAttribute('data-dashboard-panel')) return;
+    if (selected.id === 'invites' && !dashboardAdminEnabled) return;
+    for (const panel of document.querySelectorAll('[data-dashboard-panel]')) {
+        panel.hidden = panel !== selected;
+    }
+    for (const link of document.querySelectorAll('[data-dashboard-target]')) {
+        link.classList.toggle('active', link.dataset.dashboardTarget === target);
+    }
+    history.replaceState(null, '', target === 'dashboard-overview-panel' ? '/dashboard' : '/dashboard#' + target);
+}
+for (const link of document.querySelectorAll('[data-dashboard-target]')) {
+    link.addEventListener('click', event => {
+        event.preventDefault();
+        activateDashboard(link.dataset.dashboardTarget);
+    });
+}
+
 byId('login').onclick = () => mode(false);
 byId('register').onclick = () => mode(true);
 byId('auth').onsubmit = event => {
@@ -61,7 +81,7 @@ byId('auth').onsubmit = event => {
     const body = Object.fromEntries(new FormData(event.currentTarget));
     perform(byId('enter'), async () => {
         await api('code' in body ? 'register' : 'login', 'POST', body);
-        location.replace('/account');
+        location.replace('/dashboard');
     });
 };
 
@@ -70,40 +90,329 @@ byId('edit').onsubmit = event => {
     const form = event.currentTarget;
     const body = Object.fromEntries(new FormData(form));
     body.public = form.elements.public.checked;
-    perform(form.querySelector('button'), async () => {
+    body.spotify_public = form.elements.spotify_public.checked;
+    body.statsfm_public = form.elements.statsfm_public.checked;
+    body.statsfm_user_id = form.elements.statsfm_user_id.value.trim();
+    body.public_sections = ['watchlist', 'gamelist', 'wishlist', 'setup'].filter(name => form.elements['section_' + name].checked);
+    body.section_order = [...byId('section-order-list').children].map(item => item.dataset.section);
+    body.social_links = [...byId('social-link-rows').querySelectorAll('.social-link-row')].map(row => ({
+        service: row.querySelector('select').value, url: row.querySelector('input').value.trim()
+    })).filter(link => link.url);
+    perform(form.querySelector('button[type="submit"]'), async () => {
         await api('me', 'PUT', body);
         notice(body.public ? 'Профиль и коллекции доступны по ссылке.' : 'Профиль и коллекции видны только тебе.');
     });
 };
 
+byId('disconnect-spotify').onclick = () => perform(byId('disconnect-spotify'), async () => {
+    await api('me/connections/spotify', 'DELETE');
+    byId('connection-status').textContent = 'Spotify отключён.';
+});
+
 byId('logout').onclick = () => perform(byId('logout'), async () => {
     await api('logout', 'POST');
-    location.replace('/account');
+    location.replace('/dashboard');
 });
+byId('password-form').onsubmit = event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const body = Object.fromEntries(new FormData(form));
+    perform(form.querySelector('button'), async () => {
+        await api('me/password', 'POST', body);
+        form.reset();
+        notice('Пароль изменён. Другие сессии завершены.');
+    });
+};
+byId('revoke-sessions').onclick = () => perform(byId('revoke-sessions'), async () => {
+    const result = await api('me/sessions/revoke-others', 'POST', {});
+    notice(`Другие сессии завершены: ${result.revoked}.`);
+});
+byId('delete-account').onsubmit = event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const body = Object.fromEntries(new FormData(form));
+    const confirmUsername = body.confirm_username;
+    delete body.confirm_username;
+    if (confirmUsername !== form.dataset.username) {
+        notice('Имя аккаунта не совпадает.', true);
+        return;
+    }
+    if (!window.confirm('Удалить аккаунт и все четыре коллекции? Это действие нельзя отменить.')) return;
+    perform(form.querySelector('button'), async () => {
+        await api('me', 'DELETE', body);
+        location.replace('/dashboard');
+    });
+};
 byId('issue').onclick = () => perform(byId('issue'), async () => {
     const data = await api('invites', 'POST');
     byId('code').textContent = data.code;
+    await renderInvites();
 });
 
-function showCollections(username) {
+async function renderInvites() {
+    const { invites } = await api('invites');
+    const list = byId('invite-list');
+    list.replaceChildren();
+    if (!invites.length) {
+        const empty = document.createElement('li');
+        empty.textContent = 'Приглашений пока нет.';
+        list.append(empty);
+        return;
+    }
+    const statusLabels = { active: 'Действует', used: 'Использован', expired: 'Истёк', revoked: 'Отозван' };
+    for (const invite of invites) {
+        const row = document.createElement('li');
+        const details = document.createElement('span');
+        const expires = new Date(invite.expires * 1000).toLocaleString('ru-RU');
+        details.textContent = `${invite.id.slice(0, 10)}… · ${statusLabels[invite.status] || invite.status} · ${expires}`;
+        row.append(details);
+        if (invite.status === 'active') {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'btn-action';
+            button.textContent = 'Отозвать';
+            button.setAttribute('aria-label', `Отозвать приглашение ${invite.id.slice(0, 10)}`);
+            button.onclick = () => perform(button, async () => {
+                await api(`invites/${invite.id}/revoke`, 'POST', {});
+                await renderInvites();
+                notice('Приглашение отозвано.');
+            });
+            row.append(button);
+        }
+        list.append(row);
+    }
+}
+
+async function renderAlphaMetrics() {
+    const { metrics, members, databases_bytes: databases, disk_free_bytes: freeBytes } = await api('admin/metrics');
+    const panel = byId('alpha-metrics');
+    panel.replaceChildren();
+    const read = metrics.read || {};
+    const write = metrics.write || {};
+    const mb = bytes => `${(Number(bytes || 0) / 1024 / 1024).toFixed(1)} МиБ`;
+    const gb = bytes => bytes == null ? 'Недоступно' : `${(Number(bytes) / 1024 / 1024 / 1024).toFixed(1)} ГиБ`;
+    const providerRows = Object.entries(metrics)
+        .filter(([key]) => key.startsWith('provider:'))
+        .map(([key, value]) => [`Внешний API · ${key.slice('provider:'.length)}`,
+            `ошибки 5xx ${value.http_5xx || 0} · 429 ${value.rate_limited || 0} · p95 ${value.p95_ms || 0} мс`]);
+    const values = [
+        ['Аккаунты', `${members.active} активных из ${members.total} (${members.suspended} приостановлено)`],
+        ['Чтение коллекций · p95', `${read.p95_ms || 0} мс · выборка ${read.recent_samples || 0}`],
+        ['Сохранение · p95', `${write.p95_ms || 0} мс · выборка ${write.recent_samples || 0}`],
+        ['Сохранения: ошибки / конфликты / SQLite busy', `${write.error || 0} / ${write.conflict || 0} / ${write.sqlite_busy || 0}`],
+        ['Чтения с ошибкой / SQLite busy', `${read.error || 0} / ${read.sqlite_busy || 0}`],
+        ['auth.db + WAL/SHM', mb(databases['auth.db'])],
+        ['krafen.db + WAL/SHM', mb(databases['krafen.db'])],
+        ['Свободно на диске', gb(freeBytes)],
+        ...providerRows
+    ];
+    for (const [label, value] of values) {
+        const dt = document.createElement('dt');
+        const dd = document.createElement('dd');
+        dt.textContent = label;
+        dd.textContent = value;
+        panel.append(dt, dd);
+    }
+}
+
+async function renderMembers() {
+    const { members } = await api('admin/members');
+    const list = byId('member-list');
+    list.replaceChildren();
+    if (!members.length) {
+        const empty = document.createElement('li');
+        empty.textContent = 'Участников пока нет.';
+        list.append(empty);
+        return;
+    }
+    for (const member of members) {
+        const row = document.createElement('li');
+        const label = document.createElement('span');
+        label.textContent = `${member.display_name} (@${member.username}) · ${member.suspended ? 'приостановлен' : 'активен'}`;
+        row.append(label);
+        const reset = document.createElement('button');
+        reset.type = 'button';
+        reset.className = 'btn-action';
+        reset.textContent = 'Сбросить пароль';
+        reset.onclick = () => {
+            if (!window.confirm(`Выдать временный пароль участнику @${member.username}?`)) return;
+            perform(reset, async () => {
+                const result = await api(`admin/${member.username}/reset-password`, 'POST', {});
+                byId('temporary-password').textContent = `Временный пароль для @${member.username}: ${result.temporary_password}`;
+                notice('Пароль показан один раз. Передай его участнику безопасным способом.');
+                await renderMembers();
+            });
+        };
+        row.append(reset);
+        const status = document.createElement('button');
+        status.type = 'button';
+        status.className = 'btn-action';
+        status.textContent = member.suspended ? 'Возобновить' : 'Приостановить';
+        status.onclick = () => perform(status, async () => {
+            await api(`admin/${member.username}/${member.suspended ? 'resume' : 'suspend'}`, 'POST', {});
+            await renderMembers();
+            notice(member.suspended ? 'Аккаунт возобновлён.' : 'Аккаунт приостановлен; его сессии завершены.');
+        });
+        row.append(status);
+        list.append(row);
+    }
+}
+
+const SOCIAL_SERVICES = ['Discord', 'YouTube', 'GitHub', 'X', 'TikTok', 'Pinterest', 'Telegram', 'Bluesky', 'Kick', 'Spotify', 'Apple Music', 'SoundCloud', 'stats.fm', 'Last.fm'];
+function addSocialLink(link = {}) {
+    const row = document.createElement('div');
+    row.className = 'social-link-row actions';
+    const select = document.createElement('select');
+    select.className = 'kf-input';
+    for (const service of SOCIAL_SERVICES) {
+        const option = document.createElement('option'); option.value = service; option.textContent = service;
+        select.append(option);
+    }
+    if (SOCIAL_SERVICES.includes(link.service)) select.value = link.service;
+    const input = document.createElement('input'); input.className = 'kf-input'; input.type = 'url'; input.placeholder = 'https://…'; input.maxLength = 500; input.value = link.url || '';
+    const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'btn-action'; remove.textContent = 'Убрать';
+    remove.onclick = () => row.remove();
+    row.append(select, input, remove); byId('social-link-rows').append(row);
+}
+byId('add-social-link').onclick = () => {
+    if (byId('social-link-rows').children.length >= 9) return notice('Без Premium можно добавить не более 9 ссылок.', true);
+    addSocialLink();
+};
+async function loadStatsFmWidget(username) {
+    const box = byId('statsfm-widget');
+    try {
+        const response = await fetch(`/api/members/${encodeURIComponent(username)}/statsfm`, { cache: 'no-store' });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (!data.connected) return;
+        const heading = byId('statsfm-header'); heading.replaceChildren();
+        if (data.profile.avatar && /^https:\/\//i.test(data.profile.avatar)) {
+            const avatar = document.createElement('img'); avatar.src = data.profile.avatar; avatar.alt = ''; avatar.width = 48; avatar.height = 48; avatar.loading = 'lazy';
+            avatar.style.cssText = 'width:48px;height:48px;object-fit:cover;border-radius:50%'; heading.append(avatar);
+        }
+        const title = document.createElement('strong'); title.textContent = `${data.profile.display_name} · stats.fm`; heading.append(title);
+        if (/^[A-Za-z0-9_-]+$/.test(data.profile.custom_id || '')) {
+            const profileLink = document.createElement('a'); profileLink.href = `https://stats.fm/user/${encodeURIComponent(data.profile.custom_id)}`;
+            profileLink.target = '_blank'; profileLink.rel = 'noopener noreferrer'; profileLink.textContent = 'Открыть ↗'; heading.append(profileLink);
+        }
+        const summary = byId('statsfm-summary'); summary.replaceChildren();
+        for (const [value, label] of [[Number(data.minutes || 0).toLocaleString('ru-RU'), 'минут · 4 недели'], [Number(data.streams || 0).toLocaleString('ru-RU'), 'прослушиваний · 4 недели']]) {
+            const item = document.createElement('div'); item.className = 'glass no-lift';
+            const number = document.createElement('strong'); number.textContent = value;
+            const caption = document.createElement('small'); caption.textContent = label;
+            item.append(number, document.createElement('br'), caption); summary.append(item);
+        }
+        const list = byId('statsfm-top-tracks'); list.replaceChildren();
+        (data.top_tracks || []).slice(0, 5).forEach((track, index) => {
+            const row = document.createElement('li'); row.className = 'actions';
+            if (track.image && /^https:\/\//i.test(track.image)) {
+                const image = document.createElement('img'); image.src = track.image; image.alt = ''; image.width = 36; image.height = 36; image.loading = 'lazy';
+                image.style.cssText = 'width:36px;height:36px;object-fit:cover;border-radius:5px'; row.append(image);
+            }
+            const text = document.createElement('span'); text.textContent = `${index + 1}. ${track.name} — ${track.artist}`;
+            row.append(text); list.append(row);
+        });
+        box.hidden = false;
+    } catch { /* stats.fm widget is optional; keep the rest of the profile available */ }
+}
+
+async function loadSpotifyWidget(username) {
+    const box = byId('spotify-widget');
+    try {
+        const response = await fetch(`/api/members/${encodeURIComponent(username)}/spotify`, { cache: 'no-store' });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (!data.connected || !data.track) return;
+        const renderTrack = (item, compact = false) => {
+            const card = document.createElement('div'); card.className = 'actions';
+            if (item.image && /^https:\/\//i.test(item.image)) {
+                const image = document.createElement('img'); image.src = item.image; image.alt = ''; image.loading = 'lazy';
+                image.width = compact ? 40 : 64; image.height = compact ? 40 : 64; card.append(image);
+            }
+            const details = document.createElement('span');
+            details.textContent = `${item.is_playing ? 'Сейчас играет · ' : ''}${item.name} — ${item.artist}`;
+            card.append(details);
+            if (/^https:\/\/open\.spotify\.com\//i.test(item.url)) {
+                const link = document.createElement('a'); link.href = item.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; link.textContent = 'Spotify ↗'; card.append(link);
+            }
+            return card;
+        };
+        byId('spotify-now-playing').replaceChildren(renderTrack(data.track));
+        const recent = byId('spotify-recent'); recent.replaceChildren();
+        for (const item of data.recent || []) recent.append(renderTrack(item, true));
+        box.hidden = false;
+    } catch { /* profile is still usable if the music provider is unavailable */ }
+}
+
+function renderSocialLinks(links) {
+    const nav = byId('profile-social-links'); nav.replaceChildren();
+    for (const link of links || []) {
+        if (!SOCIAL_SERVICES.includes(link.service) || !/^https:\/\//i.test(link.url)) continue;
+        const anchor = document.createElement('a'); anchor.className = 'btn-action'; anchor.href = link.url;
+        anchor.target = '_blank'; anchor.rel = 'noopener noreferrer'; anchor.textContent = link.service;
+        nav.append(anchor);
+    }
+    nav.hidden = !nav.children.length;
+}
+
+const SECTION_LABELS = { watchlist: 'Watchlist', gamelist: 'Gamelist', wishlist: 'Wishlist', setup: 'Setup' };
+function renderSectionOrder(order) {
+    const list = byId('section-order-list'); list.replaceChildren();
+    for (const section of order) {
+        if (!SECTION_LABELS[section]) continue;
+        const item = document.createElement('li'); item.dataset.section = section;
+        const label = document.createElement('span'); label.textContent = SECTION_LABELS[section];
+        const controls = document.createElement('span'); controls.className = 'order-buttons';
+        for (const [direction, symbol, title] of [['up', '↑', 'Переместить выше'], ['down', '↓', 'Переместить ниже']]) {
+            const button = document.createElement('button'); button.type = 'button'; button.dataset.move = direction;
+            button.setAttribute('aria-label', title + ': ' + SECTION_LABELS[section]); button.title = button.getAttribute('aria-label'); button.textContent = symbol;
+            controls.append(button);
+        }
+        item.append(label, controls); list.append(item);
+    }
+    [...list.children].forEach((item, index, rows) => {
+        item.querySelector('[data-move="up"]').disabled = index === 0;
+        item.querySelector('[data-move="down"]').disabled = index === rows.length - 1;
+    });
+}
+byId('section-order-list').addEventListener('click', event => {
+    const button = event.target.closest('[data-move]');
+    if (!button) return;
+    const row = button.closest('li');
+    if (button.dataset.move === 'up' && row.previousElementSibling) row.parentNode.insertBefore(row, row.previousElementSibling);
+    if (button.dataset.move === 'down' && row.nextElementSibling) row.parentNode.insertBefore(row.nextElementSibling, row);
+    renderSectionOrder([...byId('section-order-list').children].map(item => item.dataset.section));
+});
+
+function showCollections(username, visibleSections = ['watchlist', 'gamelist', 'wishlist', 'setup'], sectionOrder = visibleSections) {
     const nav = byId('collections');
+    const links = new Map([...nav.querySelectorAll('[data-section]')].map(link => [link.dataset.section, link]));
+    const ordered = sectionOrder.filter(section => links.has(section));
+    for (const section of ['watchlist', 'gamelist', 'wishlist', 'setup']) if (!ordered.includes(section)) ordered.push(section);
+    for (const section of ordered) nav.append(links.get(section));
+    let visibleCount = 0;
     for (const link of nav.querySelectorAll('[data-section]')) {
         link.href = '/' + username + '/' + link.dataset.section;
+        link.hidden = !visibleSections.includes(link.dataset.section);
+        if (!link.hidden) visibleCount++;
     }
-    nav.hidden = false;
+    nav.hidden = visibleCount === 0;
 }
 
 async function load() {
     const slug = location.pathname.split('/')[1].toLowerCase();
-    if (!['account', 'account.html'].includes(slug)) {
+    if (!['account', 'account.html', 'dashboard'].includes(slug)) {
         const { member } = await api('profile/' + encodeURIComponent(slug));
-        showCollections(member.username);
+        showCollections(member.username, member.visible_sections || [], member.visible_sections || []);
         byId('heading').textContent = member.display_name;
         document.title = member.display_name + ' · krafen';
         byId('handle').textContent = '/' + member.username;
         byId('bio').textContent = member.bio;
         byId('bio').hidden = !member.bio;
-        byId('back').href = '/account';
+        renderSocialLinks(member.social_links);
+        if (member.spotify_public) loadSpotifyWidget(slug);
+        if (member.statsfm_public) loadStatsFmWidget(slug);
+        byId('back').href = '/dashboard';
         byId('back').textContent = 'Мой профиль';
         notice('');
         return;
@@ -111,14 +420,39 @@ async function load() {
 
     const { member } = await api('me');
     if (member) {
-        showCollections(member.username);
+        document.body.classList.add('dashboard-mode');
+        byId('dashboard-sidebar').hidden = false;
+        byId('dashboard-overview-cards').hidden = false;
+        byId('dashboard-nav').hidden = false;
+        byId('heading').textContent = 'Панель';
+        byId('dashboard-welcome').textContent = `С возвращением, ${member.display_name}. Настройки профиля и аккаунта собраны здесь.`;
+        byId('dashboard-sidebar-user').textContent = '@' + member.username;
+        document.title = 'Панель · ' + member.display_name;
+        showCollections(member.username, member.public_sections || ['watchlist', 'gamelist', 'wishlist', 'setup'], member.section_order || ['watchlist', 'gamelist', 'wishlist', 'setup']);
         const form = byId('edit');
         form.elements.display_name.value = member.display_name;
         form.elements.bio.value = member.bio;
         form.elements.public.checked = Boolean(member.public);
+        form.elements.spotify_public.checked = Boolean(member.spotify_public);
+        form.elements.statsfm_user_id.value = member.statsfm_user_id || '';
+        form.elements.statsfm_public.checked = Boolean(member.statsfm_public);
+        for (const section of ['watchlist', 'gamelist', 'wishlist', 'setup']) {
+            form.elements['section_' + section].checked = (member.public_sections || []).includes(section);
+        }
+        renderSectionOrder(member.section_order || ['watchlist', 'gamelist', 'wishlist', 'setup']);
+        byId('social-link-rows').replaceChildren();
+        for (const link of member.social_links || []) addSocialLink(link);
+        const connections = await api('me/connections');
+        const spotifyConnection = connections.connections.find(item => item.provider === 'spotify');
+        byId('connection-status').textContent = spotifyConnection ? `Spotify подключён: ${spotifyConnection.account_name}` : 'Spotify не подключён.';
+        byId('dashboard-public-status').textContent = member.public ? 'Открыта' : 'Закрыта';
+        byId('dashboard-sections-count').textContent = `${(member.public_sections || []).length} из 4`;
+        byId('dashboard-links-count').textContent = String((member.social_links || []).length);
+        byId('dashboard-connections-count').textContent = String(connections.connections.length);
+        byId('delete-account').dataset.username = member.username;
         byId('handle').textContent = '/' + member.username;
         byId('preview').href = '/' + member.username;
-        form.hidden = false;
+        activateDashboard('dashboard-overview-panel');
         notice('');
     } else {
         mode(location.hash === '#register');
@@ -126,9 +460,14 @@ async function load() {
     }
     const admin = await fetch('/api/admin', { cache: 'no-store' }).then(r => r.json()).catch(() => null);
     if (admin?.ok && admin.profile === 'krafen') {
-        byId('signup-link').textContent = location.host + '/account#register';
-        byId('invites').hidden = false;
-        if (location.hash === '#invites') byId('invites').scrollIntoView();
+        byId('signup-link').textContent = location.host + '/dashboard#register';
+        dashboardAdminEnabled = true;
+        byId('dashboard-admin-link').hidden = false;
+        byId('dashboard-sidebar-admin').hidden = false;
+        await renderInvites();
+        await renderMembers();
+        await renderAlphaMetrics();
+        if (location.hash === '#invites') activateDashboard('invites');
     } else if (location.hash === '#invites') {
         notice('Приглашения доступны владельцу сайта после входа в админку.');
     }

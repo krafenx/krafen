@@ -2,7 +2,7 @@
    Krafen — Service Worker (PWA Shell Caching, Offline Fallback & Web Push)
    ========================================================================== */
 
-const CACHE_VERSION = 'krafen-v11';
+const CACHE_VERSION = 'krafen-v18';
 const LAZY_ASSETS = [
     '/fonts/alice-cyrillic-400-normal.woff2',
     '/fonts/alice-latin-400-normal.woff2',
@@ -16,17 +16,17 @@ const LAZY_ASSETS = [
     '/fonts/jetbrains-mono-latin-wght-normal.woff2',
     '/fonts/manrope-cyrillic-wght-normal.woff2',
     '/fonts/manrope-latin-wght-normal.woff2',
-    '/watchlist.js?v=12',
-    '/gamelist.js?v=11',
-    '/wishlist.js?v=11',
-    '/setup.js?v=11',
+    '/watchlist.js?v=18',
+    '/gamelist.js?v=18',
+    '/wishlist.js?v=18',
+    '/setup.js?v=18',
 ];
 const PRECACHE_ASSETS = [
     '/',
-    '/fonts.css?v=11',
-    '/style.css?v=11',
-    '/app.js?v=11',
-    '/cmdk.js?v=11',
+    '/fonts.css?v=18',
+    '/style.css?v=18',
+    '/app.js?v=18',
+    '/cmdk.js?v=18',
     '/favicon.png',
     '/icon-192.png',
     '/icon-512.png',

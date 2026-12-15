@@ -1,47 +1,31 @@
 """Invite-only member accounts, independent of site administration."""
+import base64
 import hashlib
 import hmac
+import json
 import re
+from urllib.parse import urlparse
 import secrets
+import shutil
 import time
+from threading import Lock
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
+import requests
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from krafen_app.config import DEFAULT_PROFILE, LIST_SPECS
-from krafen_app.repositories.collections_repository import ensure_columns
+from krafen_app.core.member_metrics import member_metrics
+from krafen_app.repositories import member_repository
+from krafen_app.services import statsfm_service
 
 COOKIE = "kf_member"
 SESSION_TTL = 14 * 86400
 INVITE_TTL = 48 * 3600
 HANDLE = re.compile(r"[a-z0-9_]{3,24}")
-FIELDS = "id, username, display_name, bio, public"
-
-
-def init_schema(conn):
-    conn.executescript("""
-        CREATE TABLE IF NOT EXISTS members (
-            id INTEGER PRIMARY KEY,
-            username TEXT UNIQUE NOT NULL,
-            display_name TEXT NOT NULL,
-            bio TEXT NOT NULL DEFAULT '',
-            public INTEGER NOT NULL DEFAULT 0,
-            salt BLOB NOT NULL,
-            password_hash BLOB NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS member_invites (
-            digest BLOB PRIMARY KEY, expires INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS member_sessions (
-            digest BLOB PRIMARY KEY, member_id INTEGER NOT NULL REFERENCES members(id),
-            expires INTEGER NOT NULL
-        );
-    """)
-    ensure_columns(conn, "members", (("collection_key", "TEXT"),))
-    conn.execute("UPDATE members SET collection_key=lower(hex(randomblob(16))) WHERE collection_key IS NULL")
-    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS member_collection_key ON members(collection_key)")
-
-
+SECTION_ORDER_DEFAULT = ("watchlist", "gamelist", "wishlist", "setup")
 def digest(value):
     return hashlib.sha256(value.encode()).digest()
 
@@ -59,11 +43,7 @@ def session_id(request):
 
 
 def current(conn, request):
-    return conn.execute(
-        f"SELECT {FIELDS} FROM members WHERE id = "
-        "(SELECT member_id FROM member_sessions WHERE digest=? AND expires>?)",
-        (session_id(request), int(time.time())),
-    ).fetchone()
+    return member_repository.current_member(conn, session_id(request), int(time.time()))
 
 
 def field(body, name, limit):
@@ -73,18 +53,267 @@ def field(body, name, limit):
     return value
 
 
+def _normalize_statsfm_user(value):
+    if not isinstance(value, str) or len(value) > 300:
+        raise HTTPException(422, "invalid_fields")
+    value = value.strip()
+    if not value:
+        return ""
+    if value.startswith(("https://", "http://")):
+        parsed = urlparse(value)
+        if parsed.scheme != "https" or parsed.hostname not in {"stats.fm", "www.stats.fm"}:
+            raise HTTPException(422, "invalid_fields")
+        parts = [part for part in parsed.path.split("/") if part]
+        if len(parts) != 2 or parts[0] != "user":
+            raise HTTPException(422, "invalid_fields")
+        value = parts[1]
+    value = value.removeprefix("@").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", value):
+        raise HTTPException(422, "invalid_fields")
+    return value
+
+
+def _member_spotify_track(item, playing):
+    if not isinstance(item, dict):
+        return None
+    artists = item.get("artists") if isinstance(item.get("artists"), list) else []
+    album = item.get("album") if isinstance(item.get("album"), dict) else {}
+    images = album.get("images") if isinstance(album.get("images"), list) else []
+    external = item.get("external_urls") if isinstance(item.get("external_urls"), dict) else {}
+    return {
+        "name": str(item.get("name") or "")[:200],
+        "artist": ", ".join(str(a.get("name") or "") for a in artists if isinstance(a, dict))[:240],
+        "album": str(album.get("name") or "")[:200],
+        "image": str(images[0].get("url") or "")[:1000] if images and isinstance(images[0], dict) else "",
+        "url": str(external.get("spotify") or "")[:1000],
+        "is_playing": bool(playing),
+    }
+
+
 def visible_profile(conn, request, username):
     viewer = current(conn, request)
     viewer_id = viewer["id"] if viewer else None
-    return conn.execute(
-        "SELECT username, display_name, bio, collection_key, id IS ? AS editable "
-        "FROM members WHERE username=? AND (public=1 OR id=?)",
-        (viewer_id, username.lower(), viewer_id),
-    ).fetchone()
+    return member_repository.visible_profile(conn, viewer_id, username)
 
 
-def create_router(connect, same_origin, require_admin, rate_limit, cookie_header, reserved, collections):
+def _normalize_public_sections(value):
+    if not isinstance(value, list) or any(not isinstance(name, str) or name not in LIST_SPECS for name in value):
+        raise HTTPException(422, "invalid_fields")
+    if len(set(value)) != len(value):
+        raise HTTPException(422, "invalid_fields")
+    return [name for name in LIST_SPECS if name in value]
+
+
+def _normalize_section_order(value):
+    if not isinstance(value, list) or len(value) != len(SECTION_ORDER_DEFAULT):
+        raise HTTPException(422, "invalid_fields")
+    if any(not isinstance(name, str) or name not in SECTION_ORDER_DEFAULT for name in value) or set(value) != set(SECTION_ORDER_DEFAULT):
+        raise HTTPException(422, "invalid_fields")
+    return value
+
+
+def profile_section_order(profile):
+    try:
+        order = json.loads(profile["section_order"] or "[]")
+    except (TypeError, ValueError, KeyError):
+        order = []
+    if not isinstance(order, list) or len(order) != len(SECTION_ORDER_DEFAULT) or set(order) != set(SECTION_ORDER_DEFAULT):
+        return list(SECTION_ORDER_DEFAULT)
+    return order
+
+
+def profile_saved_sections(profile):
+    order = profile_section_order(profile)
+    try:
+        stored = json.loads(profile["public_sections"] or "[]")
+    except (TypeError, ValueError, KeyError):
+        stored = []
+    return [name for name in order if name in stored]
+
+
+def profile_visible_sections(profile):
+    return profile_section_order(profile) if profile["editable"] else profile_saved_sections(profile)
+
+
+def profile_can_view_section(profile, name):
+    return bool(profile and name in LIST_SPECS and name in profile_visible_sections(profile))
+
+
+def create_router(connect, same_origin, require_admin, rate_limit, cookie_header, reserved, collections, data_dir_provider=None, spotify_client_id="", spotify_client_secret="", spotify_auth_url="", spotify_token_url="", spotify_api_base="", public_origin="", member_token_key="", request_origin_provider=None):
     router = APIRouter(prefix="/api/members")
+    spotify_cache = {}
+    spotify_access_tokens = {}
+    spotify_lock = Lock()
+
+    def spotify_callback_url(request):
+        origin = public_origin or (request_origin_provider(request) if request_origin_provider else str(request.base_url).rstrip('/'))
+        return origin.rstrip('/') + "/api/members/oauth/spotify/callback"
+
+    def spotify_cipher():
+        if len(member_token_key) < 32:
+            raise HTTPException(503, "oauth_encryption_key_missing")
+        return AESGCM(hashlib.sha256(member_token_key.encode()).digest())
+
+    @router.get("/me/connections")
+    def member_connections(request: Request):
+        with connect() as conn:
+            member = current(conn, request)
+            if not member:
+                raise HTTPException(401, "signed_out")
+            rows = member_repository.list_member_connections(conn, member["id"])
+        return reply(connections=[dict(row) for row in rows])
+
+    @router.get("/oauth/spotify")
+    def spotify_connect(request: Request):
+        rate_limit(request, "member_spotify_oauth", 10, 60)
+        if not spotify_client_id or not spotify_client_secret:
+            raise HTTPException(503, "spotify_credentials_missing")
+        spotify_cipher()
+        with connect() as conn:
+            member = current(conn, request)
+            if not member:
+                raise HTTPException(401, "signed_out")
+            state = secrets.token_urlsafe(32)
+            verifier = secrets.token_urlsafe(64)
+            challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+            member_repository.save_oauth_state(conn, digest(state), member["id"], "spotify", verifier, int(time.time()) + 600, int(time.time()))
+        from urllib.parse import urlencode
+        query = urlencode({"response_type": "code", "client_id": spotify_client_id,
+                           "redirect_uri": spotify_callback_url(request),
+                           "scope": "user-read-playback-state user-read-recently-played",
+                           "state": state, "code_challenge_method": "S256", "code_challenge": challenge})
+        return RedirectResponse(spotify_auth_url + "?" + query, status_code=302)
+
+    @router.get("/oauth/spotify/callback")
+    def spotify_callback(request: Request, state: str = "", code: str = "", error: str = ""):
+        with connect() as conn:
+            member = current(conn, request)
+            row = member_repository.consume_oauth_state(conn, digest(state), "spotify", int(time.time())) if state else None
+            if not member or not row or row["member_id"] != member["id"]:
+                raise HTTPException(400, "oauth_state_invalid")
+        if error or not code:
+            return RedirectResponse("/dashboard?spotify=cancelled", status_code=303)
+        try:
+            token_res = requests.post(spotify_token_url, data={"grant_type": "authorization_code", "code": code,
+                "redirect_uri": spotify_callback_url(request), "client_id": spotify_client_id,
+                "code_verifier": row["verifier"]}, timeout=15)
+            token_data = token_res.json()
+            if not token_res.ok or not token_data.get("refresh_token"):
+                return RedirectResponse("/dashboard?spotify=error", status_code=303)
+            access_token = token_data["access_token"]
+            profile_res = requests.get(spotify_api_base + "/me", headers={"Authorization": "Bearer " + access_token}, timeout=15)
+            profile_data = profile_res.json() if profile_res.ok else {}
+            refresh_token = token_data["refresh_token"].encode()
+            nonce = secrets.token_bytes(12)
+            encrypted = nonce + spotify_cipher().encrypt(nonce, refresh_token, f"member:{member['id']}:spotify".encode())
+            granted = token_data.get("scope", "user-read-playback-state user-read-recently-played")
+            with connect() as conn:
+                member_repository.save_member_connection(conn, member["id"], "spotify",
+                    str(profile_data.get("display_name") or profile_data.get("id") or "Spotify")[:120], encrypted, granted, int(time.time()))
+            return RedirectResponse("/dashboard?spotify=connected", status_code=303)
+        except Exception:
+            return RedirectResponse("/dashboard?spotify=error", status_code=303)
+
+    @router.delete("/me/connections/{provider}")
+    def disconnect_member_provider(provider: str, request: Request):
+        same_origin(request)
+        if provider not in {"spotify"}:
+            raise HTTPException(404, "missing")
+        with connect() as conn:
+            member = current(conn, request)
+            if not member:
+                raise HTTPException(401, "signed_out")
+            member_repository.delete_member_connection(conn, member["id"], provider)
+        with spotify_lock:
+            spotify_access_tokens.pop(member["id"], None)
+            spotify_cache.pop(member["id"], None)
+        return reply(ok=True)
+
+    @router.get("/{username}/statsfm")
+    def member_statsfm_widget(username: str, request: Request):
+        rate_limit(request, "member_statsfm_widget", 30, 60)
+        with connect() as conn:
+            profile = visible_profile(conn, request, username)
+        if not profile or (not profile["editable"] and not profile["statsfm_public"]):
+            raise HTTPException(404, "missing")
+        if not profile["statsfm_user_id"]:
+            return reply(connected=False)
+        try:
+            data = statsfm_service.fetch_widget(profile["statsfm_user_id"])
+        except statsfm_service.StatsFmError as exc:
+            if str(exc) == "profile_private_or_missing":
+                raise HTTPException(404, "missing") from exc
+            raise HTTPException(502, "statsfm_unavailable") from exc
+        return reply(connected=True, **data)
+
+    @router.get("/{username}/spotify")
+    def member_spotify_widget(username: str, request: Request):
+        rate_limit(request, "member_spotify_widget", 30, 60)
+        with connect() as conn:
+            profile = visible_profile(conn, request, username)
+            if not profile or (not profile["editable"] and not profile["spotify_public"]):
+                raise HTTPException(404, "missing")
+            member_row = member_repository.get_member_id_by_username(conn, username)
+            if not member_row:
+                raise HTTPException(404, "missing")
+            member_id = member_row["id"]
+            connection = member_repository.get_member_connection(conn, member_id, "spotify")
+        if not connection or not spotify_client_id or not spotify_client_secret:
+            return reply(connected=False, track=None, recent=[])
+        now = time.time()
+        with spotify_lock:
+            cached = spotify_cache.get(member_id)
+            if cached and cached[0] > now:
+                return reply(connected=True, **cached[1])
+            token_info = spotify_access_tokens.get(member_id)
+        try:
+            if token_info and token_info[1] > now + 60:
+                access_token = token_info[0]
+            else:
+                encrypted = connection["encrypted_refresh_token"]
+                refresh = spotify_cipher().decrypt(encrypted[:12], encrypted[12:], f"member:{member_id}:spotify".encode()).decode()
+                token_res = requests.post(spotify_token_url, data={"grant_type": "refresh_token", "refresh_token": refresh},
+                    headers={"Authorization": "Basic " + base64.b64encode(f"{spotify_client_id}:{spotify_client_secret}".encode()).decode(),
+                             "Content-Type": "application/x-www-form-urlencoded"}, timeout=12)
+                token_data = token_res.json() if token_res.content else {}
+                if not token_res.ok or not token_data.get("access_token"):
+                    return reply(connected=True, track=None, recent=[], error="spotify_reauthorization_required")
+                access_token = token_data["access_token"]
+                with spotify_lock:
+                    spotify_access_tokens[member_id] = (access_token, now + int(token_data.get("expires_in") or 3600))
+                if token_data.get("refresh_token"):
+                    nonce = secrets.token_bytes(12)
+                    encrypted_new = nonce + spotify_cipher().encrypt(nonce, token_data["refresh_token"].encode(), f"member:{member_id}:spotify".encode())
+                    with connect() as conn:
+                        member_repository.update_member_connection_token(conn, member_id, "spotify", encrypted_new)
+            headers = {"Authorization": "Bearer " + access_token, "Accept": "application/json"}
+            playback = requests.get(spotify_api_base + "/me/player", headers=headers, timeout=12)
+            track = None
+            if playback.status_code == 200:
+                payload = playback.json()
+                item = payload.get("item") if isinstance(payload.get("item"), dict) else None
+                if item:
+                    track = _member_spotify_track(item, bool(payload.get("is_playing")))
+            recent_res = requests.get(spotify_api_base + "/me/player/recently-played?limit=6", headers=headers, timeout=12)
+            recent_payload = recent_res.json() if recent_res.ok else {}
+            recent = [_member_spotify_track(row.get("track"), False) for row in recent_payload.get("items", [])
+                      if isinstance(row, dict) and isinstance(row.get("track"), dict)]
+            if not track and recent:
+                track = recent.pop(0)
+            result = {"track": track, "recent": recent[:5]}
+            with spotify_lock:
+                spotify_cache[member_id] = (time.time() + 15, result)
+            return reply(connected=True, **result)
+        except Exception:
+            return reply(connected=True, track=None, recent=[], error="spotify_unavailable")
+
+    @router.get("/invites")
+    def list_invites_endpoint(request: Request):
+        require_admin(request, DEFAULT_PROFILE)
+        rate_limit(request, "member_invites_list", 60, 60)
+        with connect() as conn:
+            invites = member_repository.list_invites(conn, int(time.time()))
+        return reply(invites=invites)
 
     @router.post("/invites")
     def invite(request: Request):
@@ -94,9 +323,21 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
         code = secrets.token_urlsafe(24)
         now = int(time.time())
         with connect() as conn:
-            conn.execute("DELETE FROM member_invites WHERE expires<=?", (now,))
-            conn.execute("INSERT INTO member_invites VALUES (?,?)", (digest(code), now + INVITE_TTL))
+            member_repository.add_invite(conn, digest(code), now + INVITE_TTL, now)
         return reply(code=code)
+
+    @router.post("/invites/{invite_id}/revoke")
+    def revoke_invite(request: Request, invite_id: str):
+        same_origin(request)
+        require_admin(request, DEFAULT_PROFILE)
+        rate_limit(request, "member_invite_revoke", 30, 60)
+        if not re.fullmatch(r"[a-f0-9]{64}", invite_id):
+            raise HTTPException(404, "missing_invite")
+        with connect() as conn:
+            revoked = member_repository.revoke_invite(conn, bytes.fromhex(invite_id), int(time.time()))
+        if not revoked:
+            raise HTTPException(409, "invite_not_active")
+        return reply(ok=True)
 
     @router.post("/register")
     @router.post("/login")
@@ -116,33 +357,26 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
                 code = digest(field(body, "code", 128).strip())
                 salt = secrets.token_bytes(16)
                 hashed = password_hash(password, salt)
-                conn.execute("BEGIN IMMEDIATE")
-                consumed = conn.execute(
-                    "DELETE FROM member_invites WHERE digest=? AND expires>?", (code, now)
-                )
-                if not consumed.rowcount:
+                member_repository.begin_immediate(conn)
+                if not member_repository.consume_invite(conn, code, now):
                     raise HTTPException(400, "invalid_invite")
-                created = conn.execute(
-                    "INSERT INTO members(username, display_name, salt, password_hash, collection_key) "
-                    "VALUES (?,?,?,?,lower(hex(randomblob(16)))) ON CONFLICT(username) DO NOTHING",
-                    (username, username, salt, hashed),
-                )
+                created = member_repository.insert_member(conn, username, salt, hashed)
                 if not created.rowcount:
                     raise HTTPException(409, "name_taken")
                 member_id = created.lastrowid
             else:
-                row = conn.execute(
-                    "SELECT id, salt, password_hash FROM members WHERE username=?", (username,)
-                ).fetchone()
+                row = member_repository.get_credentials(conn, username)
                 hashed = password_hash(password, row["salt"] if row else bytes(16))
                 if not row or not hmac.compare_digest(hashed, row["password_hash"]):
                     raise HTTPException(401, "bad_login")
+                if row["suspended"]:
+                    raise HTTPException(403, "account_suspended")
                 member_id = row["id"]
-                conn.execute("BEGIN IMMEDIATE")
+                member_repository.begin_immediate(conn)
             token = secrets.token_urlsafe(32)
-            conn.execute("DELETE FROM member_sessions WHERE expires<=? OR digest=?", (now, session_id(request)))
-            conn.execute("INSERT INTO member_sessions VALUES (?,?,?)",
-                         (digest(token), member_id, now + SESSION_TTL))
+            member_repository.replace_session(
+                conn, now, session_id(request), digest(token), member_id, now + SESSION_TTL
+            )
             conn.commit()
         response = reply(username=username)
         response.headers["Set-Cookie"] = cookie_header(request, COOKIE, token, SESSION_TTL)
@@ -152,7 +386,7 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
     def logout(request: Request):
         same_origin(request)
         with connect() as conn:
-            conn.execute("DELETE FROM member_sessions WHERE digest=?", (session_id(request),))
+            member_repository.delete_session(conn, session_id(request))
         response = reply(ok=True)
         response.headers["Set-Cookie"] = cookie_header(request, COOKIE, "", 0)
         return response
@@ -161,7 +395,13 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
     def me(request: Request):
         with connect() as conn:
             row = current(conn, request)
-        return reply(member=dict(row) if row else None)
+        if not row:
+            return reply(member=None)
+        member = dict(row)
+        member["social_links"] = json.loads(member.get("social_links") or "[]")
+        member["public_sections"] = profile_saved_sections({"public_sections": member.get("public_sections"), "section_order": member.get("section_order")})
+        member["section_order"] = profile_section_order(member)
+        return reply(member=member)
 
     @router.put("/me")
     def edit(request: Request, body: dict):
@@ -169,15 +409,214 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
         rate_limit(request, "member_edit", 30, 60)
         name = field(body, "display_name", 60).strip()
         bio = field(body, "bio", 500).strip()
-        if not name or not isinstance(body.get("public"), bool):
+        raw_links = body.get("social_links", [])
+        spotify_public = body.get("spotify_public", False)
+        statsfm_public = body.get("statsfm_public", False)
+        raw_sections = body.get("public_sections", list(SECTION_ORDER_DEFAULT))
+        public_sections = _normalize_public_sections(raw_sections)
+        section_order = _normalize_section_order(body.get("section_order", list(SECTION_ORDER_DEFAULT)))
+        statsfm_user_id = _normalize_statsfm_user(body.get("statsfm_user_id", ""))
+        if not name or not isinstance(body.get("public"), bool) or not isinstance(spotify_public, bool) or not isinstance(statsfm_public, bool) or (statsfm_public and not statsfm_user_id) or not isinstance(raw_links, list) or len(raw_links) > 9:
             raise HTTPException(422, "invalid_fields")
+        links = []
+        for link in raw_links:
+            if not isinstance(link, dict) or set(link) - {"service", "url"}:
+                raise HTTPException(422, "invalid_fields")
+            service = link.get("service")
+            url = link.get("url")
+            if service not in {"Discord", "YouTube", "GitHub", "X", "TikTok", "Pinterest", "Telegram", "Bluesky", "Kick", "Spotify", "Apple Music", "SoundCloud", "stats.fm", "Last.fm"}:
+                raise HTTPException(422, "invalid_fields")
+            parsed = urlparse(url) if isinstance(url, str) and len(url) <= 500 else None
+            if not parsed or parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+                raise HTTPException(422, "invalid_fields")
+            links.append({"service": service, "url": url})
+        links_json = json.dumps(links, ensure_ascii=False, separators=(",", ":"))
         with connect() as conn:
             row = current(conn, request)
             if not row:
                 raise HTTPException(401, "signed_out")
-            conn.execute("UPDATE members SET display_name=?, bio=?, public=? WHERE id=?",
-                         (name, bio, body["public"], row["id"]))
+            member_repository.edit_member(conn, row["id"], name, bio, body["public"], links_json, spotify_public, statsfm_user_id, statsfm_public, json.dumps(public_sections, separators=(",", ":")), json.dumps(section_order, separators=(",", ":")))
         return reply(ok=True)
+
+    @router.post("/me/password")
+    def change_password(request: Request, body: dict):
+        same_origin(request)
+        rate_limit(request, "member_password_change", 5, 60)
+        current_password = field(body, "current_password", 256)
+        new_password = field(body, "new_password", 256)
+        if len(new_password) < 12:
+            raise HTTPException(422, "invalid_fields")
+        now = int(time.time())
+        with connect() as conn:
+            member = current(conn, request)
+            if not member:
+                raise HTTPException(401, "signed_out")
+            member_repository.begin_immediate(conn)
+            credentials = member_repository.get_credentials_by_id(conn, member["id"])
+            if not credentials or not hmac.compare_digest(
+                password_hash(current_password, credentials["salt"]), credentials["password_hash"]
+            ):
+                raise HTTPException(401, "bad_login")
+            salt = secrets.token_bytes(16)
+            hashed = password_hash(new_password, salt)
+            token = secrets.token_urlsafe(32)
+            member_repository.change_password(conn, member["id"], salt, hashed)
+            member_repository.replace_session(
+                conn, now, session_id(request), digest(token), member["id"], now + SESSION_TTL
+            )
+            conn.commit()
+        response = reply(ok=True)
+        response.headers["Set-Cookie"] = cookie_header(request, COOKIE, token, SESSION_TTL)
+        return response
+
+    @router.post("/me/sessions/revoke-others")
+    def revoke_other_sessions(request: Request):
+        same_origin(request)
+        rate_limit(request, "member_sessions_revoke", 10, 60)
+        with connect() as conn:
+            member = current(conn, request)
+            if not member:
+                raise HTTPException(401, "signed_out")
+            count = member_repository.revoke_other_sessions(conn, member["id"], session_id(request))
+        return reply(ok=True, revoked=count)
+
+    @router.get("/me/export")
+    def export_member_data(request: Request):
+        with connect() as conn:
+            member = current(conn, request)
+            if not member:
+                raise HTTPException(401, "signed_out")
+            collection_key = member_repository.collection_key_for_member(conn, member["id"])
+        if not collection_key:
+            raise HTTPException(404, "missing")
+        owner = "member:" + collection_key
+        export = {
+            "schema_version": 1,
+            "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "profile": {
+                "username": member["username"],
+                "display_name": member["display_name"],
+                "bio": member["bio"],
+                "public": bool(member["public"]),
+                "public_sections": profile_saved_sections({"public_sections": member["public_sections"], "section_order": member["section_order"]}),
+                "section_order": profile_section_order(member),
+                "social_links": json.loads(member["social_links"] or "[]"),
+                "spotify_public": bool(member["spotify_public"]),
+                "statsfm_user_id": member["statsfm_user_id"],
+                "statsfm_public": bool(member["statsfm_public"]),
+            },
+            "collections": {
+                name: collections.read_list(name, use_cache=False, owner=owner)
+                for name in LIST_SPECS
+            },
+        }
+        response = reply(export=export)
+        response.headers["Content-Disposition"] = f'attachment; filename="krafen-{member["username"]}-export.json"'
+        return response
+
+    @router.delete("/me")
+    def delete_member_account(request: Request, body: dict):
+        same_origin(request)
+        rate_limit(request, "member_delete", 3, 60)
+        password = field(body, "password", 256)
+        with connect() as conn:
+            member = current(conn, request)
+            if not member:
+                raise HTTPException(401, "signed_out")
+            member_repository.begin_immediate(conn)
+            credentials = member_repository.get_credentials_by_id(conn, member["id"])
+            if not credentials or not hmac.compare_digest(
+                password_hash(password, credentials["salt"]), credentials["password_hash"]
+            ):
+                raise HTTPException(401, "bad_login")
+            collection_key = member_repository.collection_key_for_member(conn, member["id"])
+            if not collection_key:
+                raise HTTPException(404, "missing")
+            member_repository.set_suspended(conn, member["username"], True)
+            conn.commit()
+        collections.delete_owner("member:" + collection_key)
+        with connect() as conn:
+            member_repository.begin_immediate(conn)
+            member_repository.delete_member(conn, member["id"])
+            conn.commit()
+        with spotify_lock:
+            spotify_access_tokens.pop(member["id"], None)
+            spotify_cache.pop(member["id"], None)
+        response = reply(ok=True, deleted=True)
+        response.headers["Set-Cookie"] = cookie_header(request, COOKIE, "", 0)
+        return response
+
+    @router.get("/admin/metrics")
+    def admin_metrics(request: Request):
+        require_admin(request, DEFAULT_PROFILE)
+        rate_limit(request, "member_admin_metrics", 30, 60)
+        with connect() as conn:
+            counts = member_repository.member_counts(conn)
+        data_dir = data_dir_provider() if callable(data_dir_provider) else data_dir_provider
+        databases = {}
+        disk_free = None
+        if data_dir is not None:
+            data_dir = Path(data_dir)
+            for name in ("auth.db", "krafen.db"):
+                databases[name] = sum(
+                    path.stat().st_size for path in (data_dir / name, data_dir / (name + "-wal"), data_dir / (name + "-shm"))
+                    if path.is_file()
+                )
+            try:
+                disk_free = shutil.disk_usage(data_dir).free
+            except OSError:
+                pass
+        return reply(metrics=member_metrics.snapshot(), members=counts,
+                     databases_bytes=databases, disk_free_bytes=disk_free)
+
+    @router.get("/admin/members")
+    def admin_members(request: Request):
+        require_admin(request, DEFAULT_PROFILE)
+        rate_limit(request, "member_admin_list", 30, 60)
+        with connect() as conn:
+            rows = member_repository.list_members(conn)
+        return reply(members=rows)
+
+    @router.post("/admin/{username}/reset-password")
+    def admin_reset_password(username: str, request: Request):
+        same_origin(request)
+        require_admin(request, DEFAULT_PROFILE)
+        rate_limit(request, "member_admin_reset", 10, 60)
+        if not HANDLE.fullmatch(username.lower()):
+            raise HTTPException(404, "missing")
+        temporary_password = secrets.token_urlsafe(18)
+        salt = secrets.token_bytes(16)
+        hashed = password_hash(temporary_password, salt)
+        with connect() as conn:
+            member_repository.begin_immediate(conn)
+            member_id = member_repository.reset_password(conn, username, salt, hashed)
+            if member_id is None:
+                raise HTTPException(404, "missing")
+            conn.commit()
+        return reply(ok=True, username=username.lower(), temporary_password=temporary_password)
+
+    @router.post("/admin/{username}/suspend")
+    def admin_suspend(username: str, request: Request):
+        return set_member_suspended(username, request, True)
+
+    @router.post("/admin/{username}/resume")
+    def admin_resume(username: str, request: Request):
+        return set_member_suspended(username, request, False)
+
+    def set_member_suspended(username: str, request: Request, suspended: bool):
+        same_origin(request)
+        require_admin(request, DEFAULT_PROFILE)
+        rate_limit(request, "member_admin_status", 30, 60)
+        if not HANDLE.fullmatch(username.lower()):
+            raise HTTPException(404, "missing")
+        with connect() as conn:
+            member_repository.begin_immediate(conn)
+            changed = member_repository.set_suspended(conn, username, suspended)
+            if changed:
+                conn.commit()
+        if not changed:
+            raise HTTPException(404, "missing")
+        return reply(ok=True, suspended=suspended)
 
     @router.get("/profile/{username}")
     def profile(username: str, request: Request):
@@ -185,7 +624,8 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
             row = visible_profile(conn, request, username)
         if not row:
             raise HTTPException(404, "missing")
-        return reply(member={key: row[key] for key in ("username", "display_name", "bio")})
+        return reply(member={"username": row["username"], "display_name": row["display_name"], "bio": row["bio"],
+                             "social_links": json.loads(row["social_links"] or "[]"), "spotify_public": bool(row["spotify_public"]), "statsfm_public": bool(row["statsfm_public"]), "visible_sections": profile_visible_sections(row)})
 
     @router.get("/{username}/collections/{name}")
     def read_collection(username: str, name: str, request: Request):
@@ -193,9 +633,15 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
             raise HTTPException(404, "missing")
         with connect() as conn:
             profile = visible_profile(conn, request, username)
-            if not profile:
+            if not profile or not profile_can_view_section(profile, name):
                 raise HTTPException(404, "missing")
-        state = collections.read_list(name, owner="member:" + profile["collection_key"])
+        started = time.perf_counter()
+        try:
+            state = collections.read_list(name, owner="member:" + profile["collection_key"])
+        except Exception as exc:
+            member_metrics.record("read", (time.perf_counter() - started) * 1000, outcome="error", error=exc)
+            raise
+        member_metrics.record("read", (time.perf_counter() - started) * 1000)
         return reply(profile=profile["username"], **state)
 
     @router.put("/{username}/collections/{name}")
@@ -218,7 +664,14 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
         cleaned = collections.normalize_items(name, items)
         if len({item["id"] for item in cleaned}) != len(items):
             raise HTTPException(422, "invalid_items")
-        ok, state = collections.update_list_atomic(name, revision, cleaned, owner="member:" + key)
+        started = time.perf_counter()
+        try:
+            ok, state = collections.update_list_atomic(name, revision, cleaned, owner="member:" + key)
+        except Exception as exc:
+            member_metrics.record("write", (time.perf_counter() - started) * 1000, outcome="error", error=exc)
+            raise
+        member_metrics.record("write", (time.perf_counter() - started) * 1000,
+                              outcome="ok" if ok else "conflict")
         if not ok:
             return JSONResponse({"error": "revision_conflict", **state}, status_code=409,
                                 headers={"Cache-Control": "no-store"})

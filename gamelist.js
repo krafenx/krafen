@@ -155,6 +155,9 @@
         const grid = document.getElementById('game-list');
         grid.hidden = items.length === 0;
         document.getElementById('empty-state').classList.toggle('hidden', items.length > 0);
+        document.getElementById('empty-hint').textContent = admin.isAdmin()
+            ? 'Пока нет игр. Нажми «+ Добавить игру», чтобы добавить первую.'
+            : 'В этой игровой коллекции пока пусто.';
         grid.innerHTML = items.map((item, idx) => {
             const st = STATUS[item.status] || STATUS.playing;
             return `

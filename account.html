@@ -4,10 +4,10 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="robots" content="noindex, nofollow">
-    <title>Профиль · krafen</title>
+    <title>Панель участника · krafen</title>
     <link rel="icon" href="/favicon.png">
-    <link rel="stylesheet" href="/fonts.css?v=11">
-    <link rel="stylesheet" href="/style.css?v=11">
+    <link rel="stylesheet" href="/fonts.css?v=18">
+    <link rel="stylesheet" href="/style.css?v=18">
     <style nonce="__CSP_NONCE__">
         [hidden] { display: none !important; }
         .page-section { max-width: 760px; margin: auto; }
@@ -23,9 +23,67 @@
         #notice, output { display: block; margin-top: 16px; color: var(--silver-bright); }
         #notice.error { color: #ffbaba; }
         #invites p, .hint { margin: 12px 0 18px; color: var(--silver); }
+        #invite-list { list-style: none; margin: 0; padding: 0; }
+        #invite-list li, #member-list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; border-top: 1px solid #ffffff22; padding: 12px 0; }
+        #temporary-password { overflow-wrap: anywhere; font-family: var(--font-mono, monospace); }
+        #alpha-metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(180px,1fr)); gap: 8px 18px; }
+        #alpha-metrics dt { color: var(--silver); }
+        #alpha-metrics dd { margin: 0 0 10px; font-variant-numeric: tabular-nums; }
+        #statsfm-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 14px 0; }
+        #statsfm-top-tracks { list-style: none; margin: 0; padding: 0; }
+        #statsfm-top-tracks li { padding: 8px 4px; border-top: 1px solid #ffffff18; }
+        #section-order-list { list-style: none; margin: 8px 0; padding: 0; max-width: 520px; }
+        #section-order-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 12px; border-top: 1px solid var(--line); color: var(--silver-bright); }
+        #section-order-list .order-buttons { display: flex; gap: 6px; }
+        #section-order-list button { width: 32px; height: 32px; color: var(--silver-bright); border: 1px solid var(--glass-border); border-radius: 50%; background: transparent; cursor: pointer; }
+        #section-order-list button:hover:not(:disabled) { color: #fff; border-color: var(--crimson-bright); background: rgba(124,10,10,.2); }
+        #section-order-list button:disabled { opacity: .3; cursor: default; }
         input[type=checkbox] { accent-color: #ad2020; }
+        body.dashboard-mode { background: var(--void); min-height: 100vh; }
+        body.dashboard-mode .topnav { position: sticky; top: 0; z-index: 20; width: 100%; max-width: none; margin: 0; padding: 14px 30px; border-bottom: 1px solid var(--line); background: rgba(5,5,5,.9); backdrop-filter: blur(14px); }
+        body.dashboard-mode .page-section { width: min(1240px, calc(100% - 300px)); max-width: none; margin: 34px 28px 60px 276px; }
+        body.dashboard-mode .page-display { margin: 8px 0 4px; font-family: var(--font-heading); font-size: clamp(38px,4vw,54px); font-weight: 400; line-height: 1.05; letter-spacing: .01em; }
+        body.dashboard-mode #handle { color: var(--silver-dim); }
+        body.dashboard-mode .glass { margin-top: 14px; padding: clamp(18px,2vw,28px); border-color: var(--glass-border); background: var(--glass); }
+        body.dashboard-mode #dashboard-nav { display: none !important; }
+        #dashboard-sidebar { position: fixed; z-index: 15; top: 66px; bottom: 0; left: 0; width: 238px; padding: 24px 14px 18px; border-right: 1px solid var(--line); background: rgba(5,5,5,.94); overflow-y: auto; }
+        .dashboard-nav-group { margin: 0 0 24px; }
+        .dashboard-nav-label { padding: 0 12px 8px; color: var(--silver); font-size: 10px; letter-spacing: .22em; text-transform: uppercase; }
+        .dashboard-nav-link { display: flex; align-items: center; gap: 11px; min-height: 42px; margin: 3px 0; padding: 9px 12px; border: 1px solid transparent; border-radius: 7px; color: var(--silver); text-decoration: none; font-size: 12px; letter-spacing: .02em; transition: background .22s var(--ease),border-color .22s var(--ease),color .22s var(--ease); }
+        .dashboard-nav-link:hover, .dashboard-nav-link.active { color: #fff; border-color: rgba(163,19,19,.34); background: rgba(124,10,10,.16); }
+        .dashboard-nav-icon { width: 20px; text-align: center; color: var(--crimson-bright); font-size: 15px; }
+        .dashboard-sidebar-user { margin-top: 34px; padding: 14px 12px; border-top: 1px solid var(--line); color: var(--silver-dim); font-size: 12px; overflow-wrap: anywhere; }
+        #dashboard-overview-cards { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px; margin: 20px 0 24px; }
+        .dashboard-stat { position: relative; min-height: 106px; padding: 17px; overflow: hidden; border: 1px solid var(--glass-border); border-radius: 10px; background: linear-gradient(145deg,rgba(18,18,21,.9),rgba(8,8,9,.92)); }
+        .dashboard-stat::before { content: ""; position: absolute; top: 0; left: 0; width: 46px; height: 1px; background: var(--crimson-bright); box-shadow: 0 0 10px rgba(163,19,19,.65); }
+        .dashboard-stat-label { color: var(--silver); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
+        .dashboard-stat-value { display: block; margin-top: 13px; color: var(--silver-bright); font-family: var(--font-heading); font-size: 23px; font-weight: 400; overflow-wrap: anywhere; }
+        body.dashboard-mode #collections { margin: 16px 0; }
+        body.dashboard-mode #bio { font-size: 16px; }
+        body.dashboard-mode #edit, body.dashboard-mode #account-connections, body.dashboard-mode #account-security, body.dashboard-mode #invites { scroll-margin-top: 88px; }
+        body.dashboard-mode #bio, body.dashboard-mode #profile-social-links, body.dashboard-mode #statsfm-widget, body.dashboard-mode #spotify-widget { display: none !important; }
+        body.dashboard-mode [data-dashboard-panel]:not([hidden]) { animation: dashboard-enter .28s var(--ease) both; }
+        @keyframes dashboard-enter { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+        body.dashboard-mode .field { margin: 16px 0; }
+        body.dashboard-mode h2 { color: var(--silver-bright); font-family: var(--font-heading); font-size: 28px; font-weight: 400; }
+        body.dashboard-mode #notice { padding: 10px 0; border-top: 1px solid var(--line); color: var(--silver); }
+        @media (max-width: 980px) {
+            body.dashboard-mode .page-section { width: auto; margin: 24px 18px 48px 254px; }
+            #dashboard-sidebar { width: 220px; }
+            #dashboard-overview-cards { grid-template-columns: repeat(2,minmax(0,1fr)); }
+        }
+        @media (max-width: 700px) {
+            #dashboard-sidebar { position: static; width: auto; padding: 10px 12px; border-right: 0; border-bottom: 1px solid #ffffff12; white-space: nowrap; overflow-x: auto; }
+            .dashboard-nav-group { display: inline-flex; align-items: center; gap: 4px; margin: 0 14px 0 0; vertical-align: top; }
+            .dashboard-nav-label, .dashboard-sidebar-user { display: none; }
+            .dashboard-nav-link { display: inline-flex; min-height: 38px; margin: 0; padding: 8px 10px; }
+            body.dashboard-mode .page-section { width: auto; margin: 22px 14px 42px; padding: 0; }
+            body.dashboard-mode .topnav { padding: 12px 14px; }
+            #dashboard-overview-cards { gap: 8px; }
+            .dashboard-stat { padding: 13px; min-height: 92px; }
+        }
     </style>
-    <script defer nonce="__CSP_NONCE__" src="/account.js?v=2"></script>
+    <script defer nonce="__CSP_NONCE__" src="/account.js?v=26"></script>
 </head>
 <body>
     <div class="fog"></div><div class="vignette"></div><div class="grain"></div>
@@ -33,17 +91,52 @@
         <a class="brand" href="/">kra<em>fen</em></a>
         <a class="btn-action" href="/" id="back">← На главную</a>
     </nav>
+    <aside id="dashboard-sidebar" hidden aria-label="Навигация панели">
+        <div class="dashboard-nav-group"><div class="dashboard-nav-label">Общее</div>
+            <a class="dashboard-nav-link active" href="#dashboard-overview-panel" data-dashboard-target="dashboard-overview-panel"><span class="dashboard-nav-icon">⌂</span> Панель</a>
+            <a class="dashboard-nav-link" href="#edit" data-dashboard-target="edit"><span class="dashboard-nav-icon">◉</span> Профиль и видимость</a>
+            <a class="dashboard-nav-link" href="#account-connections" data-dashboard-target="account-connections"><span class="dashboard-nav-icon">◈</span> Подключения</a>
+        </div>
+        <div class="dashboard-nav-group"><div class="dashboard-nav-label">Аккаунт</div>
+            <a class="dashboard-nav-link" href="#account-security" data-dashboard-target="account-security"><span class="dashboard-nav-icon">⚿</span> Безопасность и данные</a>
+            <a class="dashboard-nav-link" href="#invites" id="dashboard-sidebar-admin" data-dashboard-target="invites" hidden><span class="dashboard-nav-icon">♧</span> Приглашения и участники</a>
+            <a class="dashboard-nav-link" href="/" id="dashboard-sidebar-public"><span class="dashboard-nav-icon">↗</span> На главную</a>
+        </div>
+        <div class="dashboard-sidebar-user" id="dashboard-sidebar-user"></div>
+    </aside>
     <main class="page-section">
+        <div id="dashboard-overview-panel" data-dashboard-panel>
         <div class="sec-eyebrow" id="handle">Закрытая альфа</div>
         <h1 class="page-display" id="heading">Профиль</h1>
+        <p class="hint" id="dashboard-welcome">Управляй профилем, подключениями и приватностью в одном месте.</p>
+        <div id="dashboard-overview-cards" hidden>
+            <div class="dashboard-stat"><span class="dashboard-stat-label">Публичная страница</span><strong class="dashboard-stat-value" id="dashboard-public-status">Закрыта</strong></div>
+            <div class="dashboard-stat"><span class="dashboard-stat-label">Открытые разделы</span><strong class="dashboard-stat-value" id="dashboard-sections-count">0 из 4</strong></div>
+            <div class="dashboard-stat"><span class="dashboard-stat-label">Ссылки профиля</span><strong class="dashboard-stat-value" id="dashboard-links-count">0</strong></div>
+            <div class="dashboard-stat"><span class="dashboard-stat-label">Подключения</span><strong class="dashboard-stat-value" id="dashboard-connections-count">0</strong></div>
+        </div>
         <noscript>Для работы с профилем включи JavaScript.</noscript>
+        <nav class="actions" id="dashboard-nav" aria-label="Разделы панели" hidden>
+            <a class="btn-action" href="#edit">Профиль и видимость</a>
+            <a class="btn-action" href="#account-connections">Подключения</a>
+            <a class="btn-action" href="#account-security">Безопасность и данные</a>
+            <a class="btn-action" href="#invites" id="dashboard-admin-link" hidden>Участники и приглашения</a>
+        </nav>
         <nav class="actions" id="collections" aria-label="Коллекции" hidden>
             <a class="btn-action" data-section="watchlist">Watchlist</a>
             <a class="btn-action" data-section="gamelist">Gamelist</a>
             <a class="btn-action" data-section="wishlist">Wishlist</a>
             <a class="btn-action" data-section="setup">Setup</a>
         </nav>
+        </div>
         <p id="bio" class="glass no-lift" hidden></p>
+        <nav id="profile-social-links" class="actions" aria-label="Соцсети" hidden></nav>
+        <section id="statsfm-widget" class="glass no-lift" hidden aria-label="stats.fm">
+            <header class="actions" id="statsfm-header"></header><div class="actions" id="statsfm-summary"></div><ol id="statsfm-top-tracks"></ol>
+        </section>
+        <section id="spotify-widget" class="glass no-lift" hidden aria-label="Spotify">
+            <div id="spotify-now-playing"></div><div id="spotify-recent" class="actions"></div>
+        </section>
         <form class="glass no-lift" id="auth" method="post" hidden>
             <div class="actions">
                 <button class="filter-pill active" id="login" type="button" aria-pressed="true">Вход</button>
@@ -64,7 +157,9 @@
             <p class="hint" id="rules" hidden>Имя — от 3 до 24 латинских букв, цифр или знаков _. Пароль — от 12 символов.</p>
             <button class="btn-primary" id="enter">Войти</button>
         </form>
-        <form class="glass no-lift" id="edit" method="post" hidden>
+        <form class="glass no-lift" id="edit" method="post" hidden data-dashboard-panel>
+            <h2>Профиль и видимость</h2>
+            <p class="hint">Настрой, что гости увидят на твоей странице.</p>
             <label class="field">
                 <span class="field-label">Отображаемое имя</span>
                 <input class="kf-input" name="display_name" maxlength="60" required>
@@ -73,19 +168,73 @@
                 <span class="field-label">О себе</span>
                 <textarea class="kf-area" name="bio" maxlength="500" rows="4"></textarea>
             </label>
-            <label class="field"><input type="checkbox" name="public"> Показывать профиль и все четыре коллекции всем по ссылке</label>
+            <fieldset class="field" id="social-links-editor"><legend class="field-label">Соцсети и сервисы</legend><p class="hint">Добавь до 9 публичных ссылок на свои профили. OAuth-подключения появятся отдельно.</p><div id="social-link-rows"></div><button class="btn-action" id="add-social-link" type="button">Добавить ссылку</button></fieldset>
+            <label class="field"><input id="public-profile" type="checkbox" name="public" aria-describedby="visibility-help"> Показывать профиль и все четыре коллекции всем по ссылке</label>
+            <p class="hint" id="visibility-help">Пока профиль закрыт, его не видят другие участники и гости. При публикации по ссылке видны имя, описание и ссылки. Для каждого раздела коллекций можно отдельно выбрать доступность; Spotify и stats.fm требуют отдельного согласия.</p>
+            <fieldset class="field"><legend class="field-label">Разделы, доступные по ссылке</legend>
+                <label class="field"><input type="checkbox" name="section_watchlist" checked> Watchlist</label>
+                <label class="field"><input type="checkbox" name="section_gamelist" checked> Gamelist</label>
+                <label class="field"><input type="checkbox" name="section_wishlist" checked> Wishlist</label>
+                <label class="field"><input type="checkbox" name="section_setup" checked> Setup</label>
+            </fieldset>
+            <fieldset class="field"><legend class="field-label">Порядок разделов</legend><p class="hint">Этот порядок будет виден на странице профиля и в панели.</p><ol id="section-order-list"></ol></fieldset>
+            <label class="field"><input type="checkbox" name="spotify_public" id="spotify-public"> Показывать Spotify-виджет на публичной странице</label>
+            <label class="field"><span class="field-label">Профиль stats.fm</span><input class="kf-input" name="statsfm_user_id" id="statsfm-user-id" maxlength="300" placeholder="Имя, ID или https://stats.fm/user/…"><small class="hint">Профиль и статистика должны быть открыты в настройках приватности stats.fm.</small></label>
+            <label class="field"><input type="checkbox" name="statsfm_public" id="statsfm-public"> Показывать stats.fm-виджет на публичной странице</label>
             <div class="actions">
                 <button class="btn-primary">Сохранить</button>
                 <a class="btn-action" id="preview">Моя страница ↗</a>
                 <button class="btn-action" type="button" id="logout">Выйти</button>
             </div>
         </form>
-        <section class="glass no-lift" id="invites" hidden>
+        <section class="glass no-lift" id="account-connections" hidden data-dashboard-panel>
+            <h2>Подключённые сервисы</h2>
+            <p class="hint">Личные подключения принадлежат только твоему аккаунту. Для Spotify запрашиваются только чтение текущего воспроизведения и недавно прослушанных треков.</p>
+            <div class="actions"><a class="btn-action" href="/api/members/oauth/spotify">Подключить Spotify</a><button class="btn-action" id="disconnect-spotify" type="button">Отключить Spotify</button></div>
+            <output id="connection-status" aria-live="polite"></output>
+        </section>
+        <section class="glass no-lift" id="account-security" hidden data-dashboard-panel>
+            <h2>Безопасность аккаунта</h2>
+            <form id="password-form" method="post">
+                <label class="field">
+                    <span class="field-label">Текущий пароль</span>
+                    <input class="kf-input" type="password" name="current_password" autocomplete="current-password" required maxlength="256">
+                </label>
+                <label class="field">
+                    <span class="field-label">Новый пароль (минимум 12 символов)</span>
+                    <input class="kf-input" type="password" name="new_password" autocomplete="new-password" minlength="12" required maxlength="256">
+                </label>
+                <button class="btn-primary">Сменить пароль</button>
+            </form>
+            <button class="btn-action" type="button" id="revoke-sessions">Завершить другие сессии</button>
+            <a class="btn-action" id="export-data" href="/api/members/me/export">Скачать мои данные (JSON)</a>
+            <form id="delete-account" method="post">
+                <h3>Удалить аккаунт и коллекции</h3>
+                <p class="hint">Удаление необратимо. Введи пароль и имя аккаунта для подтверждения. Резервные копии удаляются по сроку хранения.</p>
+                <label class="field"><span class="field-label">Текущий пароль</span>
+                    <input class="kf-input" type="password" name="password" autocomplete="current-password" required maxlength="256">
+                </label>
+                <label class="field"><span class="field-label">Имя аккаунта для подтверждения</span>
+                    <input class="kf-input" name="confirm_username" autocomplete="off" required>
+                </label>
+                <button class="btn-action" type="submit">Удалить аккаунт навсегда</button>
+            </form>
+        </section>
+        <section class="glass no-lift" id="invites" hidden data-dashboard-panel>
             <h2>Приглашения</h2>
             <p>Передай другу адрес страницы регистрации и одноразовый код. Он действует 48 часов.</p>
-            <a class="btn-action" href="/account#register" id="signup-link"></a>
+            <a class="btn-action" href="/dashboard#register" id="signup-link"></a>
             <button class="btn-primary sm" id="issue">Создать код</button>
             <output id="code"></output>
+            <h3>Последние приглашения</h3>
+            <p class="hint">Код показан только при создании; старые коды повторно не раскрываются.</p>
+            <ul id="invite-list" aria-live="polite"></ul>
+            <h2>Участники</h2>
+            <ul id="member-list" aria-live="polite"></ul>
+            <output id="temporary-password" aria-live="polite"></output>
+            <h2>Альфа: состояние хранилища</h2>
+            <p class="hint">Задержки и ошибки внешних API — по последним 1000 запросам с момента запуска сервера. Счётчики сбрасываются при перезапуске; неуспешные ответы показаны по HTTP-коду.</p>
+            <dl id="alpha-metrics" aria-live="polite"><dt>Загрузка…</dt></dl>
         </section>
         <p role="status" id="notice">Загрузка…</p>
     </main>

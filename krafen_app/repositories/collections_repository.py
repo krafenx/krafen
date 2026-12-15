@@ -473,6 +473,20 @@ class CollectionsRepository:
     def _connect(self):
         return sqlite_connect(resolve_db_path(self._db_path))
 
+    def delete_owner(self, owner: str) -> int:
+        """Удаляет все строки и ревизии одного владельца в одной транзакции."""
+        if not owner or owner == DEFAULT_PROFILE:
+            raise ValueError("invalid_owner")
+        tables = ("watchlist_items", "gamelist_items", "wishlist_items", "setup_items")
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            removed = 0
+            for table in tables:
+                removed += conn.execute(f"DELETE FROM {table} WHERE owner=?", (owner,)).rowcount
+            removed += conn.execute("DELETE FROM collection_meta WHERE owner=?", (owner,)).rowcount
+            conn.commit()
+            return removed
+
     def get_state(self, name: str, owner: str = DEFAULT_PROFILE) -> CollectionState:
         with self._lock, self._connect() as conn:
             row = conn.execute(
