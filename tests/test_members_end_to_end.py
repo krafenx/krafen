@@ -50,6 +50,11 @@ gamma = TestClient(server.app, base_url="https://krafen.me")
 try:
     dashboard = a.get("/dashboard")
     assert dashboard.status_code == 200 and "id=\"auth\"" in dashboard.text
+    for route in ("krafen", "danonsha", "api", "dashboard", "account", "kino", "admin", "watchlist",
+                  "gamelist", "wishlist", "setup", "telegram", "donate", "recap", "wrapped"):
+        assert route in server._MEMBER_RESERVED, route
+    for route in server._STATIC_PAGE_REDIRECTS:
+        assert route.strip("/").lower() in server._MEMBER_RESERVED
     legacy_account = b.get("/account", follow_redirects=False)
     assert legacy_account.status_code == 301 and legacy_account.headers["location"] == "/dashboard"
     assert owner.post("/api/admin", headers=origin,
@@ -164,6 +169,11 @@ try:
     assert public_profile.status_code == 200
     assert public_profile.json()["member"]["social_links"] == [{"service": "YouTube", "url": "https://youtube.com/@alpha"}]
     assert public_profile.json()["member"]["statsfm_public"] is True
+    for suffix in ("", "/watchlist"):
+        redirect = a.get("/Alpha_Friend" + suffix + "/?view=guest", follow_redirects=False)
+        assert redirect.status_code == 302 and redirect.headers["location"] == "/alpha_friend" + suffix + "?view=guest"
+        assert "no-store" in redirect.headers["cache-control"]
+    assert 'data-edit="false"' in a.get("/Alpha_Friend/watchlist/?view=guest").text
     assert public_profile.json()["member"]["visible_sections"] == ["setup", "wishlist", "gamelist", "watchlist"]
     assert a.put("/api/members/me", headers=origin,
                  json={"display_name": "Alpha Friend", "bio": "", "public": True,
@@ -359,7 +369,20 @@ try:
     conflict = a.put(alpha_watch, headers=origin,
                      json={"revision": 0, "items": []})
     assert conflict.status_code == 409
-    print(json.dumps({"members": 2, "collections": len(collections), "conflict": conflict.status_code,
+    # Seed both original profiles with distinct rows before taking the paired snapshot.
+    baseline = {}
+    for original in ("krafen", "danonsha"):
+        service = server._collections_service
+        state = service.read_list("watchlist", owner=original)
+        ok, saved = service.save_raw_list("watchlist", state["revision"], [
+            {"id": "original", "title": original, "type": "movie", "status": "watching", "rating": 6}
+        ], owner=original)
+        assert ok and saved["items"][0]["title"] == original
+        baseline[original] = saved
+    for participant, username in ((a, "alpha_friend"), (b, "beta_friend")):
+        export = participant.get("/api/members/me/export").json()["export"]
+        baseline[username] = [export["profile"], export["collections"]]
+    print(json.dumps({"members": 2, "baseline": baseline, "collections": len(collections), "conflict": conflict.status_code,
                       "beta_password": beta_password}))
 finally:
     owner.close(); a.close(); b.close(); a_other.close(); gamma.close()
@@ -382,6 +405,7 @@ finally:
             restored_data = restore_snapshot(snapshot, restore_root / "data", ROOT)
             restart_env = env.copy()
             restart_env["DATA_DIR"] = str(restored_data)
+            restart_env["BASELINE"] = json.dumps(result_data["baseline"])
             restart_env["BETA_TEST_PASSWORD"] = result_data["beta_password"]
             restart_env["ALPHA_TEST_PASSWORD"] = "member-new-password-123"
             restart_env["ALPHA_OLD_PASSWORD"] = "member-password-123"
@@ -393,6 +417,11 @@ server.init_storage(force=True)
 client = TestClient(server.app, base_url="https://krafen.me")
 origin = {"Origin": "https://krafen.me", "Sec-Fetch-Site": "same-origin"}
 try:
+    import json, os
+    baseline = json.loads(os.environ["BASELINE"])
+    for original in ("krafen", "danonsha"):
+        restored = server._collections_service.read_list("watchlist", use_cache=False, owner=original)
+        assert restored == baseline[original], original
     old_alpha = client.post("/api/members/login", headers=origin,
         json={"username": "alpha_friend", "password": __import__("os").environ["ALPHA_OLD_PASSWORD"]})
     assert old_alpha.status_code == 401
@@ -405,6 +434,8 @@ try:
         login = client.post("/api/members/login", headers=origin,
             json={"username": username, "password": password})
         assert login.status_code == 200, login.text
+        export = client.get("/api/members/me/export").json()["export"]
+        assert [export["profile"], export["collections"]] == baseline[username], username
         for name, status in collections.items():
             response = client.get(f"/api/members/{username}/collections/{name}")
             assert response.status_code == 200, response.text

@@ -3,7 +3,16 @@ const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 const { randomBytes } = require('node:crypto');
 
-async function verifyConcurrentEdits({ member, username }, errors) {
+async function signIn(tab, username, password) {
+    await tab.goto('/dashboard');
+    await tab.fill('#auth [name=username]', username);
+    await tab.fill('#auth [name=password]', password);
+    await tab.click('#enter');
+    await tab.waitForSelector('#dashboard-overview-cards');
+    assert.equal(await tab.getAttribute('#profile-url', 'href'), '/' + username);
+}
+
+async function verifyConcurrentEdits({ member, username, password }, errors, visitors) {
     const second = await member.context().newPage();
     second.setDefaultTimeout(7500);
     second.on('pageerror', error => errors.push(error.message));
@@ -52,7 +61,49 @@ async function verifyConcurrentEdits({ member, username }, errors) {
         await member.reload();
         await open(member);
         assert.equal(await member.inputValue(field), 'second', name);
-        console.log('Concurrent edit and retry passed', name);
+        if (name === 'watchlist') {
+            await second.goto('/dashboard#edit');
+            await second.click('#logout');
+            await second.waitForSelector('#auth');
+            await member.fill(field, 'after login');
+            await member.click(submit);
+            await member.waitForSelector('#save-indicator.error');
+            await signIn(second, username, password);
+            await member.click('#save-indicator + button');
+            await member.waitForSelector('#save-indicator.saved');
+            assert.equal((await read()).items[0][key], 'after login');
+        }
+        const profile = (await (await member.request.get('/api/members/me')).json()).member;
+        for (const published of [false, true, false]) {
+            const response = await member.request.put('/api/members/me', {
+                headers: { Origin: new URL(member.url()).origin },
+                data: { display_name: profile.display_name, public: published, public_sections: [name] }
+            });
+            assert.equal(response.status(), 200);
+            for (const visitor of visitors) {
+                const page = await visitor.goto(path);
+                assert.equal(page.status(), published ? 200 : 404);
+                if (published) {
+                    await visitor.waitForSelector('[data-id="editor-test"]');
+                    assert.equal(await visitor.isVisible('#add-btn'), false);
+                    await visitor.reload();
+                    await visitor.waitForSelector('[data-id="editor-test"]');
+                }
+                assert.equal((await visitor.request.get(api)).status(), published ? 200 : 404);
+            }
+        }
+        const remove = { watchlist: '#review-remove-btn', gamelist: '#delete-game-btn', wishlist: '#delete-wish-btn', setup: '#delete-item-btn' };
+        if (name === 'watchlist') await open(member);
+        const deleted = member.waitForResponse(r => r.url().endsWith(api) && r.request().method() === 'PUT');
+        member.once('dialog', dialog => dialog.accept());
+        await member.click(remove[name]);
+        assert.equal((await deleted).status(), 200);
+        await member.waitForSelector('#save-indicator.saved');
+        await member.reload();
+        await member.waitForSelector('body.is-admin');
+        assert.equal((await read()).items.length, 0);
+        assert.equal(await member.locator(row).count(), 0);
+        console.log('Concurrent edit, visibility and delete passed', name);
     }
     await second.close();
 }
@@ -87,13 +138,14 @@ async function run() {
             await member.goto('/dashboard#register');
             await member.fill('[name=code]', await owner.textContent('#code'));
             await member.fill('#auth [name=username]', username);
-            await member.fill('#auth [name=password]', randomBytes(18).toString('hex'));
+            const password = randomBytes(18).toString('hex');
+            await member.fill('#auth [name=password]', password);
             await member.press('#auth [name=password]', 'Enter');
             await member.waitForSelector('#dashboard-overview-cards');
             assert.equal((await guest.request.get('/' + username)).status(), 404);
             assert.equal(await member.isVisible('#copy-url'), false);
             assert.equal(await member.getAttribute('#profile-url', 'href'), '/' + username);
-            users.push({ member, username });
+            users.push({ member, username, password });
         }
 
         const [{ member, username }, other] = users;
@@ -273,7 +325,8 @@ async function run() {
         await member.goto('/dashboard#edit');
         await member.waitForSelector('#auth');
         assert.equal(await member.isVisible('#edit'), false);
-        await verifyConcurrentEdits(other, errors);
+        await signIn(member, username, users[0].password);
+        await verifyConcurrentEdits(other, errors, [member, guest]);
         assert.deepEqual(errors, []);
         console.log('Passed invitations, registration, profile editing, visibility, logout and back navigation');
     } finally {

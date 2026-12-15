@@ -4467,7 +4467,9 @@ def static_file(full_path: str, request: Request) -> Response:
         if profile:
             canonical = username + separator + section
             if full_path != canonical:
-                return RedirectResponse("/" + canonical, status_code=302)
+                suffix = "?" + request.url.query if request.url.query else ""
+                return RedirectResponse("/" + canonical + suffix, status_code=302,
+                                        headers={"Cache-Control": "private, no-store"})
             member_collection = section or None
             path = ROOT / ((section or "account") + ".html")
     if not path:
@@ -4494,7 +4496,7 @@ def static_file(full_path: str, request: Request) -> Response:
             visible = ",".join(members.profile_visible_sections(profile))
             attrs = f'data-member="{username}" data-edit="{editable}" data-sections="{visible}"'
             body = body.replace("<html ", f"<html {attrs} ", 1)
-            body = re.sub(r"/app[.]js[?]v=[0-9]+", "/app.js?v=members2", body)
+            body = re.sub(r"/app[.]js[?]v=[0-9]+", "/app.js?v=members3", body)
             body = body.replace("https://krafen.me/" + section, f"https://krafen.me/{username}/{section}")
             body = body.replace(" krafen —", f" {username} —")
         if path == ROOT / "index.html":

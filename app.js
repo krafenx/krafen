@@ -989,10 +989,10 @@
     }
 
     function initCommandPalette() {
-        if (window.__kfCmdkLoaded || document.querySelector('script[src="/cmdk.js?v=18"]')) return;
+        if (window.__kfCmdkLoaded || document.querySelector('script[src="/cmdk.js?v=19"]')) return;
         const s = document.createElement('script');
         s.setAttribute('data-cfasync', 'false');
-        s.src = '/cmdk.js?v=18';
+        s.src = '/cmdk.js?v=19';
         s.defer = true;
         const nonceEl = document.querySelector('script[nonce]');
         if (nonceEl && nonceEl.nonce) s.nonce = nonceEl.nonce;
@@ -1224,7 +1224,28 @@
         const retry = document.createElement('button');
         retry.textContent = 'Повторить';
         retry.hidden = true;
-        retry.onclick = save;
+        retry.onclick = async () => {
+            if (retry.disabled || busy) return;
+            if (member && dirty && !admin.isAdmin()) {
+                retry.disabled = true;
+                try {
+                    const response = await fetch('/api/members/me', { cache: 'no-store', credentials: 'same-origin' });
+                    if (!response.ok) throw Error('session');
+                    const session = await response.json();
+                    if (session.member?.username !== member) {
+                        status('error', 'Войдите как /' + member + ' в другой вкладке');
+                        return;
+                    }
+                    admin.setAdmin(true);
+                } catch {
+                    status('error', 'Не удалось проверить вход. Повторите попытку');
+                    return;
+                } finally {
+                    retry.disabled = false;
+                }
+            }
+            await save();
+        };
         indicator.after(retry);
         indicator.setAttribute('role', 'status');
         window.addEventListener('beforeunload', event => {
@@ -1276,7 +1297,8 @@
                 timer = setTimeout(() => status('', ''), 1800);
             } catch (error) {
                 const message = error.message === 'rejected' ? 'Часть записей не принята. Проверьте список' : 'Не сохранено';
-                status('error', error.message === 'login' ? 'Войдите снова и повторите' : message);
+                const loginHint = member ? 'Войдите как /' + member + ' в другой вкладке и повторите' : 'Войдите снова и повторите';
+                status('error', error.message === 'login' ? loginHint : message);
                 retry.hidden = false;
             } finally {
                 busy = false;
