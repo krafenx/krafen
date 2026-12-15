@@ -420,7 +420,7 @@
         return Boolean(document.querySelector('.modal.open, .mobile-nav.open, .kf-cmd-backdrop.open'));
     }
 
-    function initSmooth() {
+    function initSmooth(dynamicRail = false) {
         const isTouch = matchMedia('(pointer: coarse)').matches;
         const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
         const heroInner = document.querySelector('.hero-inner');
@@ -463,7 +463,7 @@
         window.addEventListener('resize', measureLayout, { passive: true });
         measureLayout();
 
-        if (railLinks.length) {
+        if (railLinks.length && !dynamicRail) {
             const secObserver = new IntersectionObserver((entries) => {
                 entries.forEach((entry) => {
                     if (!entry.isIntersecting) return;
@@ -1145,7 +1145,7 @@
 
     // Member pages share the visual layer without collection or admin handlers.
     if (document.currentScript?.hasAttribute('data-atmosphere-only')) {
-        window.KrafenUI = { observeReveals };
+        window.KrafenUI = { observeReveals, initProfileScroll: () => initSmooth(true) };
         onReady(() => {
             initDock();
             initMobileNav();

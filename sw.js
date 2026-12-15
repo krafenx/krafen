@@ -25,6 +25,7 @@ const PRECACHE_ASSETS = [
     '/',
     '/fonts.css?v=19',
     '/style.css?v=19',
+    '/home.css?v=1',
     '/app.js?v=19',
     '/cmdk.js?v=19',
     '/favicon.png',

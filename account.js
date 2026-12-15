@@ -415,23 +415,36 @@ async function loadStatsFmWidget(username) {
         }
         const summary = byId('statsfm-summary'); summary.replaceChildren();
         for (const [value, label] of [[Number(data.minutes || 0).toLocaleString('ru-RU'), 'минут · 4 недели'], [Number(data.streams || 0).toLocaleString('ru-RU'), 'прослушиваний · 4 недели']]) {
-            const item = document.createElement('div'); item.className = 'glass no-lift';
-            const number = document.createElement('strong'); number.textContent = value;
-            const caption = document.createElement('small'); caption.textContent = label;
-            item.append(number, document.createElement('br'), caption); summary.append(item);
+            const item = part(summary, 'div', '');
+            part(item, 'span', label);
+            part(item, 'strong', value);
         }
         const list = byId('statsfm-top-tracks'); list.replaceChildren();
-        (data.top_tracks || []).slice(0, 5).forEach((track, index) => {
-            const row = document.createElement('li'); row.className = 'actions';
-            if (track.image && /^https:\/\//i.test(track.image)) {
-                const image = document.createElement('img'); image.src = track.image; image.alt = ''; image.width = 36; image.height = 36; image.loading = 'lazy';
-                image.style.cssText = 'width:36px;height:36px;object-fit:cover;border-radius:5px'; row.append(image);
-            }
-            const text = document.createElement('span'); text.textContent = `${index + 1}. ${track.name} — ${track.artist}`;
-            row.append(text); list.append(row);
-        });
+        for (const track of (data.top_tracks || []).slice(0, 5)) {
+            const row = part(list, 'li', '', 'music-history-row');
+            renderMusicRow(row, track, true);
+        }
+        list.hidden = !list.children.length;
         box.hidden = false;
     } catch { /* stats.fm widget is optional; keep the rest of the profile available */ }
+}
+
+function renderMusicRow(row, track, compact, blur) {
+    const art = part(row, 'div', '♪', compact ? 'music-history-art' : 'music-art');
+    if (/^https:\/\//i.test(track.image)) {
+        const image = new Image();
+        image.alt = '';
+        image.loading = 'lazy';
+        image.onload = () => {
+            if (blur) blur.style.backgroundImage = 'url(' + JSON.stringify(image.src) + ')';
+        };
+        image.onerror = () => { art.textContent = '♪'; };
+        image.src = track.image;
+        art.replaceChildren(image);
+    }
+    const meta = part(row, 'div', '', compact ? 'music-history-meta' : 'col');
+    part(meta, 'div', track.name, compact ? 'music-history-name' : 'track-title');
+    part(meta, 'div', track.artist, compact ? 'music-history-artist' : 'track-artist');
 }
 
 async function loadSpotifyWidget(username) {
@@ -441,23 +454,33 @@ async function loadSpotifyWidget(username) {
         if (!response.ok) return;
         const data = await response.json();
         if (!data.connected || !data.track) return;
-        const renderTrack = (item, compact = false) => {
-            const card = document.createElement('div'); card.className = 'actions';
-            if (item.image && /^https:\/\//i.test(item.image)) {
-                const image = document.createElement('img'); image.src = item.image; image.alt = ''; image.loading = 'lazy';
-                image.width = compact ? 40 : 64; image.height = compact ? 40 : 64; card.append(image);
+        const badge = box.querySelector('.status-badge');
+        badge.classList.toggle('live', !!data.track.is_playing);
+        badge.classList.toggle('muted', !data.track.is_playing);
+        part(badge, 'span', '', 'dot');
+        badge.append(data.track.is_playing ? 'играет сейчас' : 'недавно играло');
+        const recent = byId('spotify-recent');
+        function renderTrack(item, compact) {
+            const linked = /^https:\/\/open\.spotify\.com\//i.test(item.url);
+            const row = part(compact ? recent : byId('spotify-now-playing'), linked ? 'a' : 'div', '',
+                compact ? 'music-history-row' : 'music-main');
+            if (linked) {
+                row.href = item.url;
+                row.target = '_blank';
+                row.rel = 'noopener noreferrer';
             }
-            const details = document.createElement('span');
-            details.textContent = `${item.is_playing ? 'Сейчас играет · ' : ''}${item.name} — ${item.artist}`;
-            card.append(details);
-            if (/^https:\/\/open\.spotify\.com\//i.test(item.url)) {
-                const link = document.createElement('a'); link.href = item.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; link.textContent = 'Spotify ↗'; card.append(link);
-            }
-            return card;
+            renderMusicRow(row, item, compact, compact ? null : box.querySelector('.music-blur'));
+        }
+        renderTrack(data.track, false);
+        for (const item of data.recent || []) renderTrack(item, true);
+        const toggle = box.querySelector('.music-history-toggle');
+        toggle.hidden = !recent.children.length;
+        toggle.onclick = () => {
+            recent.hidden = !recent.hidden;
+            toggle.classList.toggle('open', !recent.hidden);
+            toggle.setAttribute('aria-expanded', String(!recent.hidden));
+            toggle.textContent = recent.hidden ? 'История ▾' : 'История ▴';
         };
-        byId('spotify-now-playing').replaceChildren(renderTrack(data.track));
-        const recent = byId('spotify-recent'); recent.replaceChildren();
-        for (const item of data.recent || []) recent.append(renderTrack(item, true));
         box.hidden = false;
     } catch { /* profile is still usable if the music provider is unavailable */ }
 }
@@ -528,9 +551,10 @@ function drawWidget(box, key, value) {
         box.append(list);
     } else if (key === 'clock') {
         const clock = document.createElement('time');
-        clock.className = 'widget-time';
+        clock.className = box.classList.contains('clock-body') ? 'time-value' : 'widget-time';
         clock.dataset.offset = value;
         box.append(clock);
+        if (clock.classList.contains('time-value')) part(box, 'div', '', 'time-date');
         tick(clock);
     } else if (key === 'countdown') {
         if (!value.date) return;
@@ -553,7 +577,15 @@ function tick(clock) {
         return;
     }
     const offset = Number(clock.dataset.offset);
-    clock.textContent = new Date(Date.now() + offset * 60000).toISOString().slice(11, 16) + ' · ' + offsetLabel(offset);
+    const local = new Date(Date.now() + offset * 60000);
+    if (clock.classList.contains('time-value')) {
+        clock.textContent = local.toISOString().slice(11, 19);
+        const date = clock.nextElementSibling;
+        if (date.dataset.day !== local.toISOString().slice(0, 10)) {
+            date.dataset.day = local.toISOString().slice(0, 10);
+            date.textContent = local.toLocaleDateString('ru-RU', { weekday:'long', day:'numeric', month:'long', timeZone:'UTC' });
+        }
+    } else clock.textContent = local.toISOString().slice(11, 16) + ' · ' + offsetLabel(offset);
 }
 function tickWidgets() {
     if (!document.hidden) document.querySelectorAll('time[data-offset],time[data-deadline]').forEach(tick);
@@ -563,7 +595,8 @@ function scheduleWidgets() {
     clearTimeout(widgetTimer);
     if (document.hidden || !document.querySelector('time[data-offset],time[data-deadline]')) return;
     tickWidgets();
-    widgetTimer = setTimeout(scheduleWidgets, 60050 - Date.now() % 60000);
+    const period = document.querySelector('time.time-value') ? 1000 : 60000;
+    widgetTimer = setTimeout(scheduleWidgets, period + 20 - Date.now() % period);
 }
 document.addEventListener('visibilitychange', scheduleWidgets);
 
@@ -744,14 +777,31 @@ function arrangeProfile(member) {
             continue;
         }
         if (!library[key] || !Object.hasOwn(member.widgets, key)) continue;
+        if (key === 'countdown') {
+            const event = member.widgets.countdown;
+            const clock = container.lastElementChild;
+            const paired = clock?.dataset.widget === 'clock';
+            const card = paired ? clock : part(container, 'section', '', 'glass pad-card reveal');
+            const fields = part(card, 'div', '', 'mini-grid');
+            fields.dataset.widget = key;
+            const date = part(fields, 'div', '');
+            part(date, 'span', event.title);
+            part(date, 'strong', new Date(event.date).toLocaleDateString('ru-RU', { day:'numeric', month:'long', timeZone:'UTC' }));
+            const remaining = part(fields, 'div', '');
+            part(remaining, 'span', 'Осталось');
+            const timer = part(part(remaining, 'strong', '', 'mono'), 'time', '');
+            timer.dateTime = timer.dataset.deadline = event.date;
+            tick(timer);
+            continue;
+        }
         const card = document.createElement('section');
-        card.className = 'glass no-lift';
+        card.className = 'glass pad-card reveal';
         card.dataset.widget = key;
-        const caption = document.createElement('h2');
-        caption.className = 'widget-caption';
-        caption.textContent = library[key][0];
+        const caption = document.createElement('div');
+        caption.className = 'music-eyebrow';
+        caption.textContent = key === 'clock' ? offsetLabel(member.widgets.clock) : library[key][0];
         const content = document.createElement('div');
-        content.className = 'widget-body';
+        content.className = key === 'clock' ? 'clock-body' : 'widget-body';
         drawWidget(content, key, member.widgets[key]);
         card.append(caption, content);
         container.append(card);
@@ -845,6 +895,10 @@ const defaultAccent = '#a31313';
 function paintStyle(root, prefix, style) {
     root.classList.add('styled-profile');
     root.style.setProperty('--accent', style.accent || defaultAccent);
+    if (prefix === 'profile' && style.accent && style.accent !== defaultAccent) {
+        root.style.setProperty('--crimson-bright', style.accent);
+        root.dataset.customAccent = 'true';
+    }
     for (const key of ['shape', 'font', 'align', 'density']) root.dataset[key] = style[key] || '';
     const shade = { dark: '#050509ce,#050509ef', light: '#05050980,#050509bb' }[style.shade] || '#05050999,#050509db';
     root.style.backgroundImage = style.background
@@ -1136,6 +1190,7 @@ byId('badge-form').onsubmit = event => {
 function profileHome(member, preview) {
     const main = document.querySelector('main');
     main.className = 'member-home';
+    byId('glow').hidden = byId('flash').hidden = false;
     const hero = byId('page-intro');
     hero.className = 'section hero';
     byId('page-number').textContent = '01';
@@ -1153,7 +1208,7 @@ function profileHome(member, preview) {
     }
     const handle = byId('handle');
     handle.className = 'hero-eyebrow';
-    handle.textContent = 'profile · /' + member.username;
+    handle.textContent = 'profile · collections · live status';
     const name = byId('heading');
     const display = member.display_name;
     const letters = Array.from(display);
@@ -1188,6 +1243,7 @@ function profileHome(member, preview) {
     }
     function nav(label, href) {
         const anchor = link(menu, label, href);
+        if (href === '#page-intro') anchor.className = 'active';
         drawer.append(anchor.cloneNode(true));
     }
     nav('Главная', '#page-intro');
@@ -1207,8 +1263,19 @@ function profileHome(member, preview) {
         });
         link(actions, 'Коллекции', '#library', 'btn-primary');
     }
+    if (member.partner) link(actions, member.partner + ' ↗', '/' + member.partner, 'btn-ghost');
     if (!socials.hidden) {
-        link(actions, 'Контакты', '#socials', actions.children.length ? 'btn-ghost' : 'btn-primary');
+        const telegram = socials.querySelector('[data-service="Telegram"]')?.closest('a');
+        if (telegram) {
+            const shortcut = link(actions, 'Telegram', telegram.href, 'btn-ghost');
+            shortcut.target = '_blank';
+            shortcut.rel = 'noopener noreferrer';
+            const icon = telegram.querySelector('svg').cloneNode(true);
+            icon.setAttribute('width', '15');
+            icon.setAttribute('height', '15');
+            icon.setAttribute('fill', 'currentColor');
+            shortcut.prepend(icon);
+        } else link(actions, 'Контакты', '#socials', actions.children.length ? 'btn-ghost' : 'btn-primary');
     }
     const back = byId('back');
     nav(preview ? 'В кабинет' : 'Мой профиль', '/dashboard');
@@ -1231,7 +1298,11 @@ function profileHome(member, preview) {
                 ? 'Личные сообщения, основной Telegram-канал и профили на площадках.'
                 : 'Ссылки на профили и способы связаться со мной.', 'sub');
         } else if (id === 'library') {
-            part(header, 'p', 'Мои открытые списки и подборки.', 'sub');
+            part(header, 'p', collections.children.length === 4
+                ? 'Собственные списки просмотренного, пройденных игр, конфигурации ПК и покупок.'
+                : 'Мои открытые списки и подборки.', 'sub');
+        } else {
+            part(header, 'p', '', 'sub');
         }
         const grid = part(node, 'div', '', gridClass);
         sections.push({ node, label, ghost, eyebrow, grid });
@@ -1248,7 +1319,8 @@ function profileHome(member, preview) {
             grid.replaceWith(block);
             sections.at(-1).grid = block;
         } else {
-            if (!lastGroup) lastGroup = section('live-' + sections.length, 'пульс', 'Сейчас', 'member-live');
+            if (block === byId('bio')) block.className = 'glass pad-card reveal hero-tagline';
+            if (!lastGroup) lastGroup = section('live-' + sections.length, 'статус и время', 'Сейчас в сети', 'member-live grid-2-eq');
             lastGroup.append(block);
         }
     }
@@ -1268,11 +1340,22 @@ function profileHome(member, preview) {
         for (const { node, label, ghost, eyebrow, grid } of sections) {
             node.hidden = ![...grid.children].some(child => !child.hidden);
             if (node.hidden) continue;
+            if (grid.classList.contains('member-live')) {
+                const items = [...grid.children].filter(el => !el.hidden);
+                const split = items[0].id === 'spotify-widget' && items[1]?.dataset.widget === 'clock';
+                grid.classList.toggle('grid-2', split);
+                grid.classList.toggle('grid-2-eq', !split);
+                const labels = items.map(el => el.dataset.widget === 'clock' ? 'Локальное время' :
+                    el.getAttribute('aria-label') || el.querySelector('.music-eyebrow')?.textContent).filter(Boolean);
+                const sub = node.querySelector('.sub');
+                sub.textContent = labels.join(' · ');
+                sub.hidden = !labels.length;
+            }
             eyebrow.textContent = String(stops.length).padStart(2, '0') + ' / ' + label;
             ghost.textContent = String(stops.length + 1).padStart(2, '0');
-            stops.push([node, node.id === 'socials' ? 'сети' : node.id === 'library' ? 'списки' : label]);
+            stops.push([node, node.id === 'socials' ? 'сети' : node.id === 'library' ? 'списки' : 'пульс']);
         }
-        rail.hidden = cue.hidden = stops.length === 1;
+        document.querySelector('.rail-line').hidden = byId('rail-progress').hidden = rail.hidden = cue.hidden = stops.length === 1;
         for (const [node, label] of stops) {
             const anchor = link(rail, '', '#' + node.id);
             part(anchor, 'span', '', 'dot');
@@ -1289,7 +1372,8 @@ function profileHome(member, preview) {
     }
     const footer = part(main, 'footer', '', 'site');
     part(footer, 'div', member.username, 'foot-name');
-    link(footer, 'krafen ↗', '/', 'btn-ghost');
+    part(footer, 'div', 'личный сайт и коллекции');
+    window.KrafenUI?.initProfileScroll?.();
     const destination = document.getElementById(location.hash.slice(1));
     if (destination && main.contains(destination)) destination.scrollIntoView();
 }

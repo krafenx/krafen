@@ -280,6 +280,24 @@ async function run() {
         const home = await member.context().newPage();
         await home.goto('/', { waitUntil: 'domcontentloaded' });
         await home.waitForSelector('#socials .social-card', { state:'attached', timeout:8000 });
+        const reference = await member.context().newPage();
+        const track = { name:'Трек'.repeat(30), artist:'Исполнитель', is_playing:true };
+        await reference.route('**/api/members/profile/' + username + '*', async route => {
+            const response = await route.fetch();
+            const json = await response.json();
+            Object.assign(json.member, { display_name:'krafen', appearance:{}, spotify_public:true, statsfm_public:true,
+                block_order:['status','bio','spotify','clock','countdown','statsfm','collections','links'] });
+            await route.fulfill({ response, json });
+        });
+        await reference.route('**/api/members/*/spotify*', route => route.fulfill({ json:{ connected:true, track, recent:[track] } }));
+        await reference.route('**/api/members/*/statsfm*', route => route.fulfill({ json:{ connected:true, profile:{ display_name:'Test' }, top_tracks:[track] } }));
+        await reference.goto(member.url());
+        await reference.waitForSelector('#spotify-widget .track-title');
+        await reference.waitForSelector('#statsfm-widget .music-history-row');
+        await reference.click('.music-history-toggle');
+        await reference.waitForSelector('#spotify-recent .music-history-row');
+        await reference.click('.music-history-toggle');
+        assert.equal(await reference.isVisible('#spotify-recent'), false);
         const measure = page => page.evaluate(async () => {
             await document.fonts.ready;
             const metrics = {};
@@ -289,10 +307,24 @@ async function run() {
             }
             return metrics;
         });
-        for (const [width, columns] of [[1440,4], [981,4], [768,2], [390,1], [320,1]]) {
+        const layout = page => page.evaluate(async () => {
+            await document.fonts.ready;
+            const status = document.querySelector('.hero-status');
+            status.replaceChildren(status.querySelector('.dot'), 'В кино');
+            const metrics = {};
+            for (const selector of ['.hero','.hero-name','.hero-tagline','.hero-status','.hero-actions','.music-card','.music-body','.music-head','.music-art','.time-value','.time-date','.mini-grid','.social-grid','.social-grid .social-card','.dock','.rail','footer.site']) {
+                const s = getComputedStyle(document.querySelector(selector));
+                metrics[selector] = [s.fontFamily,s.fontSize,s.lineHeight,s.padding,s.gap,s.borderRadius,s.minHeight,s.width];
+            }
+            return metrics;
+        });
+        for (const [width, columns] of [[1440,4], [1024,4], [981,4], [768,2], [390,1], [375,1], [320,1]]) {
+            await reference.setViewportSize({ width, height: 900 });
             await member.setViewportSize({ width, height: 900 });
             await home.setViewportSize({ width, height: 900 });
             assert.deepEqual(await measure(member), await measure(home), 'homepage styles at ' + width);
+            assert.deepEqual(await layout(reference), await layout(home), 'profile layout at ' + width);
+            assert.ok(await reference.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'profile width ' + width);
             const grid = await member.locator('#profile-social-links').evaluate(el => ({
                 columns: getComputedStyle(el).gridTemplateColumns.split(' ').length,
                 gap: getComputedStyle(el).gap,
@@ -300,6 +332,7 @@ async function run() {
             }));
             assert.deepEqual(grid, { columns, gap:'18px', overflow:false }, 'social grid at ' + width);
         }
+        await reference.close();
         await home.close();
         assert.equal(await member.getAttribute('body', 'data-shape'), 'rounded');
         assert.equal(await member.getAttribute('body', 'data-font'), 'mono');
