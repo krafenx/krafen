@@ -42,6 +42,33 @@ async function run() {
         }
 
         const [{ member, username }, other] = users;
+        await member.goto('/dashboard#appearance');
+        const png = await member.evaluate(() => {
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#105599';
+            ctx.fillRect(0, 0, 180, 150);
+            return canvas.toDataURL().split(',')[1];
+        });
+        for (const key of ['avatar', 'banner', 'background']) {
+            await member.setInputFiles('#file-' + key, {
+                name: key + '.png', mimeType: 'image/png', buffer: Buffer.from(png, 'base64')
+            });
+            await member.locator('#image-fields .crop:visible').nth(['avatar', 'banner', 'background'].indexOf(key)).waitFor();
+        }
+        await member.locator('.crop input').first().press('ArrowRight');
+        for (const width of [320, 375, 1440]) {
+            await member.setViewportSize({ width, height: 900 });
+            assert.equal(await member.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'overflow ' + width);
+        }
+        await member.setViewportSize({ width: 375, height: 900 });
+        await member.click('[aria-label="Цвет #79e0cb"]');
+        await member.click('#appearance [type=submit]');
+        await member.getByText('Оформление сохранено.', { exact: true }).waitFor();
+        await member.reload();
+        await member.waitForSelector('#sample-avatar');
+        assert.equal(await member.inputValue('#accent'), '#79e0cb');
+        assert.equal((await guest.request.get('/' + username)).status(), 404);
         await member.goto('/dashboard#edit');
         await member.fill('[name=display_name]', 'Первый участник');
         await member.fill('[name=bio]', 'Тестовое описание');
@@ -67,6 +94,9 @@ async function run() {
         await member.click('#guest-view');
         await member.waitForSelector('#collections a[data-section=watchlist]');
         assert.equal(await member.locator('#collections a:visible').count(), 1);
+        await member.waitForSelector('#profile-avatar');
+        await member.waitForSelector('#profile-banner');
+        assert.equal(await member.evaluate(() => getComputedStyle(document.body).backgroundImage.includes('data:image/jpeg')), true);
         await member.click('#collections a[data-section=watchlist]');
         await member.waitForSelector('#stats-row .watching');
         assert.equal(await member.isVisible('#add-btn'), false);
@@ -84,6 +114,16 @@ async function run() {
         await member.uncheck('#public-profile');
         await save();
         assert.equal((await guest.request.get('/' + username + '/watchlist')).status(), 404);
+        await member.click('[data-dashboard-target=appearance]');
+        await member.locator('#image-fields button').first().click();
+        await member.click('#undo-style');
+        assert.equal(await member.isVisible('#sample-avatar'), true);
+        await member.locator('#image-fields button').first().click();
+        await member.click('#appearance [type=submit]');
+        await member.getByText('Оформление сохранено.', { exact: true }).waitFor();
+        const style = (await (await member.request.get('/api/members/me')).json()).member.appearance;
+        assert.ok(!style.avatar && style.banner && style.background && style.accent === '#79e0cb');
+        await member.click('.dashboard-nav-link[data-dashboard-target=edit]');
         await member.click('#logout');
         await member.waitForSelector('#auth');
         // Back returns to the preview of the now-private Watchlist.

@@ -1,6 +1,7 @@
 """Invite-only member accounts, independent of site administration."""
 import base64
 import hashlib
+from io import BytesIO
 import hmac
 import json
 import re
@@ -88,6 +89,43 @@ def _member_spotify_track(item, playing):
         "url": str(external.get("spotify") or "")[:1000],
         "is_playing": bool(playing),
     }
+
+
+IMAGE_SIZES = {"avatar": (320, 320), "banner": (1200, 400), "background": (1440, 900)}
+
+
+def appearance_patch(body):
+    from PIL import Image
+
+    if not body or set(body) - {*IMAGE_SIZES, "accent"}:
+        raise HTTPException(422, "invalid_appearance")
+    result = {}
+    for key, value in body.items():
+        if value is None:
+            result[key] = None
+        elif key == "accent":
+            if not isinstance(value, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+                raise HTTPException(422, "invalid_appearance")
+            result[key] = value
+        else:
+            prefix = "data:image/jpeg;base64,"
+            if not isinstance(value, str) or not value.startswith(prefix) or len(value) > 320000:
+                raise HTTPException(422, "invalid_appearance")
+            try:
+                raw = base64.b64decode(value[len(prefix):], validate=True)
+                with Image.open(BytesIO(raw), formats=["JPEG"]) as image:
+                    if image.size != IMAGE_SIZES[key]:
+                        raise ValueError()
+                    output = BytesIO()
+                    clean = image.convert("RGB")
+                    clean.info.clear()
+                    clean.save(output, "JPEG", quality=83, optimize=True)
+                    if output.tell() > 350000:
+                        raise ValueError()
+                    result[key] = prefix + base64.b64encode(output.getvalue()).decode("ascii")
+            except (ValueError, OSError, Image.DecompressionBombError) as exc:
+                raise HTTPException(422, "invalid_appearance") from exc
+    return result
 
 
 def visible_profile(conn, request, username):
@@ -396,13 +434,32 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
     def me(request: Request):
         with connect() as conn:
             row = current(conn, request)
+            if row:
+                appearance = json.loads(member_repository.appearance(conn, row["username"]))
         if not row:
             return reply(member=None)
         member = dict(row)
         member["social_links"] = json.loads(member.get("social_links") or "[]")
         member["public_sections"] = profile_saved_sections({"public_sections": member.get("public_sections"), "section_order": member.get("section_order")})
         member["section_order"] = profile_section_order(member)
+        member["appearance"] = appearance
         return reply(member=member)
+
+    @router.put("/me/appearance")
+    def update_appearance(request: Request, body: dict):
+        same_origin(request)
+        rate_limit(request, "member_appearance", 12, 60)
+        with connect() as conn:
+            if not current(conn, request):
+                raise HTTPException(401, "signed_out")
+        patch = appearance_patch(body)
+        with connect() as conn:
+            row = current(conn, request)
+            if not row:
+                raise HTTPException(401, "signed_out")
+            member_repository.save_appearance(conn, row["id"], json.dumps(patch))
+            appearance = json.loads(member_repository.appearance(conn, row["username"]))
+        return reply(appearance=appearance)
 
     @router.put("/me")
     def edit(request: Request, body: dict):
@@ -488,6 +545,7 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
             if not member:
                 raise HTTPException(401, "signed_out")
             collection_key = member_repository.collection_key_for_member(conn, member["id"])
+            appearance = json.loads(member_repository.appearance(conn, member["username"]))
         if not collection_key:
             raise HTTPException(404, "missing")
         owner = "member:" + collection_key
@@ -495,6 +553,7 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
             "schema_version": 1,
             "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "profile": {
+                "appearance": appearance,
                 "username": member["username"],
                 "display_name": member["display_name"],
                 "bio": member["bio"],
@@ -623,9 +682,11 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
     def profile(username: str, request: Request):
         with connect() as conn:
             row = visible_profile(conn, request, username)
+            if row:
+                appearance = json.loads(member_repository.appearance(conn, row["username"]))
         if not row:
             raise HTTPException(404, "missing")
-        return reply(member={"username": row["username"], "display_name": row["display_name"], "bio": row["bio"],
+        return reply(member={"appearance": appearance, "username": row["username"], "display_name": row["display_name"], "bio": row["bio"],
                              "social_links": json.loads(row["social_links"] or "[]"), "spotify_public": bool(row["spotify_public"]), "statsfm_public": bool(row["statsfm_public"]), "visible_sections": profile_visible_sections(row)})
 
     @router.get("/{username}/collections/{name}")

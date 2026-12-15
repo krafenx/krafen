@@ -106,6 +106,16 @@ try:
     assert a.post("/api/members/login", headers=origin,
         json={"username": "alpha_friend", "password": "member-password-123"}).status_code == 200
 
+    style_url = "/api/members/me/appearance"
+    assert a_other.put(style_url, headers=origin, json={"accent": "#ffffff"}).status_code == 401
+    for invalid in ({"accent": "blue"}, {"avatar": "data:image/jpeg;base64,AAAA"}, {"unknown": 1}):
+        assert a.put(style_url, headers=origin, json=invalid).status_code == 422
+    assert a.put(style_url, headers=origin, json={"accent": "#ffbb33"}).status_code == 200
+    assert a.get("/api/members/me/export").json()["export"]["profile"]["appearance"]["accent"] == "#ffbb33"
+    assert b.get("/api/members/me").json()["member"]["appearance"] == {}
+    assert b.get("/api/members/profile/alpha_friend").status_code == 404
+    assert a.put(style_url, headers=origin, json={"accent": None}).json()["appearance"] == {}
+
     collections = ("watchlist", "gamelist", "wishlist", "setup")
     for name in collections:
         # Deliberately identical IDs but different user-specific status and rating.

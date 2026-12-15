@@ -2,6 +2,7 @@
 
 const byId = id => document.getElementById(id);
 const messages = {
+    invalid_appearance: 'Проверь размер и формат изображений и выбранный цвет.',
     invalid_fields: 'Проверь имя и длину пароля или заполненные поля.',
     name_taken: 'Имя занято или зарезервировано. Выбери другое.',
     invalid_invite: 'Код неверный, уже использован или истёк.',
@@ -445,7 +446,167 @@ byId('copy-url').onclick = async () => {
     }
 };
 
+const defaultAccent = '#bcaaff';
+
+function paintStyle(root, prefix, style) {
+    root.classList.add('styled-profile');
+    root.style.setProperty('--accent', style.accent || defaultAccent);
+    root.style.backgroundImage = style.background
+        ? 'linear-gradient(#05050999,#050509db),url("' + style.background + '")' : '';
+    for (const key of ['avatar', 'banner']) {
+        const image = byId(prefix + '-' + key);
+        image.hidden = !style[key];
+        if (style[key]) image.src = style[key];
+        else image.removeAttribute('src');
+    }
+}
+
+function setupAppearance(member) {
+    const form = byId('appearance');
+    const status = byId('style-status');
+    const accent = byId('accent');
+    const submit = form.querySelector('[type=submit]');
+    const resets = [];
+    const encoders = [];
+    let saved = member.appearance || {};
+    let changes = {};
+    let busy = false;
+
+    function preview() {
+        paintStyle(byId('style-preview'), 'sample', { ...saved, ...changes });
+        submit.disabled = busy || !Object.keys(changes).length;
+    }
+    function reset() {
+        changes = {};
+        resets.forEach(clear => clear());
+        accent.value = saved.accent || defaultAccent;
+        status.textContent = '';
+        preview();
+    }
+    accent.oninput = () => {
+        changes.accent = accent.value;
+        status.textContent = '';
+        preview();
+    };
+    for (const color of [defaultAccent, '#79e0cb', '#ff96ae', '#ffbc68', '#8dc9ff', '#dedede']) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.style.backgroundColor = color;
+        button.setAttribute('aria-label', 'Цвет ' + color);
+        button.onclick = () => { accent.value = color; accent.oninput(); };
+        byId('swatches').append(button);
+    }
+
+    for (const [key, title, width, height] of [
+        ['avatar', 'Аватар', 320, 320], ['banner', 'Баннер', 1200, 400], ['background', 'Фон', 1440, 900]
+    ]) {
+        const box = document.createElement('fieldset');
+        box.innerHTML = '<legend>' + title + ' · ' + width + ' × ' + height + '</legend>' +
+            '<input type="file" id="file-' + key + '" aria-label="' + title + '" accept="image/jpeg,image/png,image/webp">' +
+            '<div class="crop" hidden><label>Масштаб<input type="range" min="100" max="300" value="100"></label>' +
+            '<label>По ширине<input type="range" value="50"></label><label>По высоте<input type="range" value="50"></label></div>' +
+            '<button type="button" class="btn-action">Убрать</button>';
+        byId('image-fields').append(box);
+        const file = box.querySelector('[type=file]');
+        const controls = box.querySelector('.crop');
+        const [zoom, x, y] = controls.querySelectorAll('input');
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext('2d', { alpha: false });
+        let source;
+        let frame;
+        function clear() {
+            cancelAnimationFrame(frame);
+            source?.close();
+            source = null;
+            controls.hidden = true;
+            file.value = '';
+            zoom.value = 100;
+            x.value = y.value = 50;
+        }
+        resets.push(clear);
+        function draw() {
+            const scale = Math.max(width / source.width, height / source.height) * zoom.value / 100;
+            const w = source.width * scale;
+            const h = source.height * scale;
+            context.fillStyle = '#101013';
+            context.fillRect(0, 0, width, height);
+            context.drawImage(source, (width - w) * x.value / 100, (height - h) * y.value / 100, w, h);
+            const url = canvas.toDataURL('image/jpeg', 0.83);
+            changes[key] = url;
+            preview();
+        }
+        encoders.push(patch => {
+            if (!source) return;
+            for (const quality of [0.85, 0.72, 0.58, 0.43, 0.3, 0.18]) {
+                patch[key] = canvas.toDataURL('image/jpeg', quality);
+                if (patch[key].length <= 320000) return;
+            }
+            throw Error('Выбери менее детальное изображение для поля «' + title + '».');
+        });
+        controls.oninput = () => {
+            cancelAnimationFrame(frame);
+            frame = requestAnimationFrame(draw);
+        };
+        file.onchange = async () => {
+            const upload = file.files[0];
+            if (!upload) return;
+            clear();
+            busy = true;
+            form.inert = true;
+            status.textContent = 'Подготовка изображения…';
+            try {
+                if (upload.size > 8388608 || !['image/png','image/jpeg','image/webp'].includes(upload.type)) throw Error();
+                source = await createImageBitmap(upload, { resizeWidth: width * 2, resizeQuality: 'high' });
+                if (source.height > 10000) throw Error();
+                controls.hidden = false;
+                draw();
+                status.textContent = 'Проверь кадр перед сохранением.';
+            } catch {
+                clear();
+                status.textContent = 'Не удалось открыть файл. Выбери JPG, PNG или WebP до 8 МБ.';
+            } finally {
+                form.inert = false;
+                busy = false;
+                preview();
+            }
+        };
+        box.querySelector('button').onclick = () => {
+            clear();
+            changes[key] = null;
+            status.textContent = 'Изображение будет удалено после сохранения.';
+            preview();
+        };
+    }
+    byId('undo-style').onclick = reset;
+    form.onsubmit = async event => {
+        event.preventDefault();
+        if (busy) return;
+        busy = true;
+        form.inert = true;
+        status.textContent = 'Сохранение…';
+        try {
+            await new Promise(resolve => requestAnimationFrame(resolve));
+            const patch = { ...changes };
+            for (const encode of encoders) encode(patch);
+            saved = (await api('me/appearance', 'PUT', patch)).appearance;
+            reset();
+            status.textContent = 'Оформление сохранено.';
+        } catch (error) {
+            status.textContent = error.message;
+        } finally {
+            busy = false;
+            form.inert = false;
+            preview();
+        }
+    };
+    reset();
+}
+
 function updateOverview(member) {
+    byId("sample-name").textContent = member.display_name;
+    byId("sample-bio").textContent = member.bio;
     byId('dashboard-welcome').textContent = 'С возвращением, ' + member.display_name + '.';
     document.title = 'Панель · ' + member.display_name;
     byId('dashboard-public-status').textContent = member.public ? 'Открыта' : 'Закрыта';
@@ -483,6 +644,7 @@ async function load() {
         if (preview) {
             for (const link of byId('collections').querySelectorAll('a')) link.search = '?view=guest';
         }
+        paintStyle(document.body, 'profile', member.appearance || {});
         byId('heading').textContent = member.display_name;
         document.title = member.display_name + ' · krafen';
         byId('handle').textContent = '/' + member.username;
@@ -506,6 +668,7 @@ async function load() {
         byId('heading').textContent = 'Панель';
         byId('dashboard-welcome').hidden = false;
         byId('dashboard-sidebar-user').textContent = '/' + member.username;
+        setupAppearance(member);
         updateOverview(member);
         const form = byId('edit');
         form.elements.display_name.value = member.display_name;

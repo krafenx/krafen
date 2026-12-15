@@ -22,6 +22,25 @@
         #bio { white-space: pre-wrap; font-size: 18px; line-height: 1.65; }
         #draft-card { box-sizing: border-box; width: min(100%, 375px); margin: 14px auto; padding: 18px; border: 1px solid var(--line); border-radius: 18px; text-align: center; overflow-wrap: anywhere; }
         #draft-bio { white-space: pre-wrap; margin: 10px 0; }
+        .look-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,375px); gap:24px; align-items:start; }
+        .look-grid fieldset { min-width:0; border:0; border-top:1px solid var(--line); padding:14px 0; margin:14px 0; }
+        .look-grid input { max-width:100%; accent-color:var(--silver-bright); }
+        .look-grid input[type=file] { display:block; margin:10px 0; font-size:14px; }
+        .look-grid input::file-selector-button { background:#27272c; color:white; border:0; border-radius:8px; padding:10px; cursor:pointer; }
+        .look-grid input[type=color] { width:52px; height:40px; padding:2px; border-radius:8px; }
+        .crop label { display:grid; grid-template-columns:95px 1fr; align-items:center; min-height:36px; }
+        .crop input { width:100%; min-width:0; }
+        .look-card { position:sticky; top:92px; border-radius:22px; background:#101013; padding:18px; overflow-wrap:anywhere; border:1px solid var(--line); }
+        .styled-profile { background-position:center; background-size:cover; --accent:#bcaaff; }
+        .styled-profile .cover { display:block; width:100%; aspect-ratio:3; object-fit:cover; border-radius:16px; margin-bottom:18px; }
+        .styled-profile .portrait { display:block; width:clamp(78px,16vw,128px); aspect-ratio:1; border-radius:50%; border:3px solid var(--accent); margin:0 0 16px 12px; position:relative; }
+        .cover:not([hidden]) + .portrait { margin-top:-54px; }
+        .styled-profile #collections a, .look-card .sample { border-bottom:2px solid var(--accent); }
+        .look-card .sample { display:inline-block; padding:8px 0; margin-top:12px; }
+        .look-card strong { display:block; font-size:26px; }
+        .look-card p { margin:12px 0; white-space:pre-wrap; }
+        #swatches button { width:34px; height:34px; border-radius:50%; border:1px solid #ffffff50; cursor:pointer; }
+        @media(max-width:980px) { .look-grid { grid-template-columns:minmax(0,1fr); } .look-card { position:static; grid-row:1; width:min(100%,375px); box-sizing:border-box; margin:auto; } }
         #profile-guide { padding: 18px; margin-bottom: 20px; }
         #profile-url { overflow-wrap: anywhere; white-space: normal; max-width: 100%; }
         #profile-progress { display: block; width: 100%; height: 8px; margin: 10px 0; accent-color: var(--silver-bright); }
@@ -89,7 +108,7 @@
             .dashboard-stat { padding: 13px; min-height: 92px; }
         }
     </style>
-    <script defer nonce="__CSP_NONCE__" src="/account.js?v=28"></script>
+    <script defer nonce="__CSP_NONCE__" src="/account.js?v=29"></script>
 </head>
 <body>
     <div class="fog"></div><div class="vignette"></div><div class="grain"></div>
@@ -101,6 +120,7 @@
         <div class="dashboard-nav-group"><div class="dashboard-nav-label">Общее</div>
             <a class="dashboard-nav-link active" href="#dashboard-overview-panel" data-dashboard-target="dashboard-overview-panel"><span class="dashboard-nav-icon">⌂</span> Панель</a>
             <a class="dashboard-nav-link" href="#edit" data-dashboard-target="edit"><span class="dashboard-nav-icon">◉</span> Профиль и видимость</a>
+            <a class="dashboard-nav-link" href="#appearance" data-dashboard-target="appearance"><span class="dashboard-nav-icon">◐</span> Оформление</a>
             <a class="dashboard-nav-link" href="#account-connections" data-dashboard-target="account-connections"><span class="dashboard-nav-icon">◈</span> Подключения</a>
         </div>
         <div class="dashboard-nav-group"><div class="dashboard-nav-label">Аккаунт</div>
@@ -112,6 +132,8 @@
     </aside>
     <main class="page-section">
         <div id="dashboard-overview-panel" data-dashboard-panel>
+        <img class="cover" id="profile-banner" alt="" hidden>
+        <img class="portrait" id="profile-avatar" alt="" hidden>
         <div class="sec-eyebrow" id="handle">Закрытая альфа</div>
         <h1 class="page-display" id="heading">Профиль</h1>
         <p class="hint" id="dashboard-welcome" hidden>Управляй профилем, подключениями и приватностью в одном месте.</p>
@@ -214,6 +236,30 @@
                 <a class="btn-action" id="preview">Моя страница ↗</a>
                 <a class="btn-action" id="guest-view" hidden>Как видят гости ↗</a>
                 <button class="btn-action" type="button" id="logout">Выйти</button>
+            </div>
+        </form>
+        <form class="glass no-lift" id="appearance" method="post" hidden data-dashboard-panel>
+            <h2>Оформление</h2>
+            <p class="hint">JPG, PNG или WebP до 8 МБ. Кадр сохраняется без оригинала. Оформление видно всем, кто может открыть профиль.</p>
+            <div class="look-grid">
+                <div>
+                    <fieldset><legend>Акцентный цвет</legend>
+                        <div class="actions"><input id="accent" type="color" aria-label="Свой цвет"><span id="swatches" class="actions"></span></div>
+                    </fieldset>
+                    <div id="image-fields"></div>
+                    <div class="actions">
+                        <button type="submit" class="btn-primary">Сохранить оформление</button>
+                        <button type="button" class="btn-action" id="undo-style">Отменить изменения</button>
+                    </div>
+                    <p role="status" id="style-status" class="hint"></p>
+                </div>
+                <div class="look-card styled-profile" id="style-preview" aria-label="Предпросмотр оформления">
+                    <img class="cover" id="sample-banner" alt="" hidden>
+                    <img class="portrait" id="sample-avatar" alt="" hidden>
+                    <strong id="sample-name"></strong>
+                    <p id="sample-bio"></p>
+                    <span class="sample">Коллекции</span>
+                </div>
             </div>
         </form>
         <section class="glass no-lift" id="account-connections" hidden data-dashboard-panel>

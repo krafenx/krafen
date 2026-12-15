@@ -37,6 +37,7 @@ def init_schema(conn) -> None:
             provider TEXT NOT NULL, verifier TEXT NOT NULL, expires INTEGER NOT NULL
         );
     """)
+    ensure_columns(conn, "members", (("appearance", "TEXT NOT NULL DEFAULT '{}'"),))
     ensure_columns(conn, "members", (("collection_key", "TEXT"), ("suspended", "INTEGER NOT NULL DEFAULT 0"), ("public_sections", "TEXT NOT NULL DEFAULT '[\"watchlist\",\"gamelist\",\"wishlist\",\"setup\"]'"), ("section_order", "TEXT NOT NULL DEFAULT '[\"watchlist\",\"gamelist\",\"wishlist\",\"setup\"]'"), ("social_links", "TEXT NOT NULL DEFAULT '[]'"), ("spotify_public", "INTEGER NOT NULL DEFAULT 0"), ("statsfm_user_id", "TEXT NOT NULL DEFAULT ''"), ("statsfm_public", "INTEGER NOT NULL DEFAULT 0")))
     ensure_columns(conn, "member_invites", (
         ("created_at", "INTEGER NOT NULL DEFAULT 0"), ("used_at", "INTEGER"), ("revoked_at", "INTEGER")
@@ -229,6 +230,14 @@ def replace_session(conn, now: int, old_digest: bytes, new_digest: bytes, member
 
 def delete_session(conn, session_digest: bytes) -> None:
     conn.execute("DELETE FROM member_sessions WHERE digest=?", (session_digest,))
+
+
+def appearance(conn, username):
+    return conn.execute("SELECT appearance FROM members WHERE username=?", (username,)).fetchone()[0]
+
+
+def save_appearance(conn, member_id, value):
+    conn.execute("UPDATE members SET appearance=json_patch(appearance, ?) WHERE id=?", (value, member_id))
 
 
 def edit_member(conn, member_id: int, display_name: str, bio: str, is_public: bool, social_links: str = "[]", spotify_public: bool = False, statsfm_user_id: str = "", statsfm_public: bool = False, public_sections: str = "[]", section_order: str = "[]") -> None:
