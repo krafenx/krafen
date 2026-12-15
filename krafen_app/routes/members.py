@@ -144,9 +144,31 @@ def appearance_patch(body):
 
 def visible_profile(conn, request, username):
     preview = request.method in ("GET", "HEAD") and request.query_params.get("view") == "guest"
-    viewer = None if preview else current(conn, request)
+    viewer = current(conn, request)
     viewer_id = viewer["id"] if viewer else None
-    return member_repository.visible_profile(conn, viewer_id, username)
+    profile = member_repository.visible_profile(conn, viewer_id, username)
+    if preview and profile:
+        return member_repository.visible_profile(conn, None, username)
+    return profile
+
+
+def achievements(row, appearance, views, has_friend):
+    conditions = {
+        "author": bool(row["bio"].strip()),
+        "artist": all(key in appearance for key in ("avatar", "banner", "background")),
+        "designer": len(saved_layout(row).get("widgets", {})) >= 3,
+        "friend": has_friend,
+        "audience": sum(views) >= 10,
+    }
+    return [key for key, earned in conditions.items() if earned]
+
+
+def community_data(conn, actor):
+    contacts = member_repository.contacts(conn, actor["id"])
+    views = member_repository.daily_views(conn, actor["id"], int(time.time()) // 86400)
+    appearance = json.loads(member_repository.appearance(conn, actor["username"]))
+    return {"contacts": contacts, "views": views, "badges": json.loads(actor["badges"]),
+            "earned": achievements(actor, appearance, views, any(item["state"] == "friend" for item in contacts))}
 
 
 def _normalize_public_sections(value):
@@ -530,6 +552,9 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
         rate_limit(request, "member_edit", 30, 60)
         name = field(body, "display_name", 60).strip()
         bio = field(body, "bio", 500).strip()
+        friends_only = body.get("friends_only")
+        if "friends_only" in body and not isinstance(friends_only, bool):
+            raise HTTPException(422, "invalid_fields")
         raw_links = body.get("social_links", [])
         spotify_public = body.get("spotify_public", False)
         statsfm_public = body.get("statsfm_public", False)
@@ -565,7 +590,7 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
             row = current(conn, request)
             if not row:
                 raise HTTPException(401, "signed_out")
-            member_repository.edit_member(conn, row["id"], name, bio, body["public"], links_json, spotify_public, statsfm_user_id, statsfm_public, json.dumps(public_sections, separators=(",", ":")), json.dumps(section_order, separators=(",", ":")), layout)
+            member_repository.edit_member(conn, row["id"], name, bio, body["public"], links_json, spotify_public, statsfm_user_id, statsfm_public, json.dumps(public_sections, separators=(",", ":")), json.dumps(section_order, separators=(",", ":")), layout, friends_only)
         return reply(ok=True)
 
     @router.post("/me/password")
@@ -610,12 +635,63 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
             count = member_repository.revoke_other_sessions(conn, member["id"], session_id(request))
         return reply(ok=True, revoked=count)
 
+    @router.get("/me/community")
+    def community(request: Request):
+        with connect() as conn:
+            actor = current(conn, request)
+            if not actor:
+                raise HTTPException(401, "signed_out")
+            return reply(**community_data(conn, actor))
+
+    @router.put("/me/badges")
+    def select_badges(request: Request, body: dict):
+        same_origin(request)
+        rate_limit(request, "member_badges", 30, 60)
+        badges = body.get("badges")
+        if not isinstance(badges, list) or len(badges) > 3 or not all(isinstance(x, str) for x in badges):
+            raise HTTPException(422, "invalid_fields")
+        with connect() as conn:
+            actor = current(conn, request)
+            if not actor:
+                raise HTTPException(401, "signed_out")
+            available = community_data(conn, actor)["earned"]
+            if len(set(badges)) != len(badges) or not set(badges) <= set(available):
+                raise HTTPException(422, "invalid_fields")
+            member_repository.set_badges(conn, actor["id"], json.dumps(badges))
+        return reply(ok=True)
+
+    @router.post("/me/contacts/{username}")
+    def update_contact(username: str, request: Request, body: dict):
+        same_origin(request)
+        rate_limit(request, "member_contacts", 40, 60)
+        with connect() as conn:
+            actor = current(conn, request)
+            if not actor:
+                raise HTTPException(401, "signed_out")
+            action = body.get("action")
+            if not isinstance(action, str) or not member_repository.change_contact(conn, actor["id"], username.lower(), action):
+                raise HTTPException(409, "contact_unavailable")
+            return reply(**community_data(conn, actor))
+
+    @router.post("/profile/{username}/view")
+    def count_view(username: str, request: Request):
+        same_origin(request)
+        rate_limit(request, "member_profile_view", 60, 60)
+        with connect() as conn:
+            target = visible_profile(conn, request, username)
+            if not target:
+                raise HTTPException(404, "missing")
+            if not target["editable"] and request.query_params.get("view") != "guest":
+                member_repository.record_view(conn, target["id"], int(time.time()) // 86400)
+        return reply(ok=True)
+
     @router.get("/me/export")
     def export_member_data(request: Request):
         with connect() as conn:
             member = current(conn, request)
             if not member:
                 raise HTTPException(401, "signed_out")
+            social = community_data(conn, member)
             collection_key = member_repository.collection_key_for_member(conn, member["id"])
             appearance = json.loads(member_repository.appearance(conn, member["username"]))
         if not collection_key:
@@ -623,6 +699,7 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
         owner = "member:" + collection_key
         export = {
             "schema_version": 1,
+            "community": social,
             "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "profile": {
                 "layout": saved_layout(member),
@@ -631,6 +708,7 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
                 "display_name": member["display_name"],
                 "bio": member["bio"],
                 "public": bool(member["public"]),
+                "friends_only": bool(member["friends_only"]),
                 "public_sections": profile_saved_sections({"public_sections": member["public_sections"], "section_order": member["section_order"]}),
                 "section_order": profile_section_order(member),
                 "social_links": json.loads(member["social_links"] or "[]"),
@@ -757,6 +835,17 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
             row = visible_profile(conn, request, username)
             if row:
                 appearance = json.loads(member_repository.appearance(conn, row["username"]))
+                viewer = current(conn, request) if request.query_params.get("view") != "guest" else None
+                relation = None
+                if viewer and not row["editable"]:
+                    relation = member_repository.relationship(conn, viewer["id"], row["id"])
+                summary = member_repository.friendship_summary(conn, row["id"])
+                selected = json.loads(row["badges"])
+                views = member_repository.daily_views(conn, row["id"], int(time.time()) // 86400) if "audience" in selected else []
+                earned = achievements(row, appearance, views, summary["has_friend"])
+                partner = summary["partner"]
+                if partner and not visible_profile(conn, request, partner):
+                    partner = None
         if not row:
             raise HTTPException(404, "missing")
         layout = saved_layout(row)
@@ -767,6 +856,8 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
         return reply(member={
             "appearance": appearance, "username": row["username"], "display_name": row["display_name"],
             "widgets": {key: item for key, item in layout.get("widgets", {}).items() if key not in hidden},
+            "relationship": relation, "partner": partner,
+            "badges": [key for key in selected if key in earned],
             "block_order": [key for key in layout["order"] if key not in hidden],
             "bio": "" if "bio" in hidden else row["bio"],
             "social_links": [] if "links" in hidden else [link for link in json.loads(row["social_links"] or "[]") if not link.get("hidden")],

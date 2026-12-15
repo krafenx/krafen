@@ -212,6 +212,43 @@ try:
     assert public["widgets"] == {"tags": ["Cinema", "Music"], "clock": 0}
     assert "status" not in public["block_order"] and public["social_links"] == [card]
     assert a.get("/api/members/me").json()["member"]["layout"] == custom
+    def contact(client, user, action, expected=200):
+        result = client.post("/api/members/me/contacts/" + user, headers=origin, json={"action": action})
+        assert result.status_code == expected, result.text
+        return result.json()
+
+    root = "/api/members/profile/alpha_friend"
+    for visitor in (a, a_other, b):
+        assert visitor.post(root + "/view", headers=origin).status_code == 200
+    assert sum(a.get("/api/members/me/community").json()["views"]) == 2
+    assert a_other.get("/api/members/me/community").status_code == 401
+    assert a.put("/api/members/me/badges", headers=origin, json={"badges":["friend"]}).status_code == 422
+    contact(b, "beta_friend", "request", 409)
+    contact(b, "alpha_friend", "request")
+    contact(b, "alpha_friend", "accept", 409)
+    contact(a, "beta_friend", "accept")
+    assert a.put("/api/members/me/badges", headers=origin, json={"badges":["friend"]}).status_code == 200
+    assert a_other.get(root).json()["member"]["badges"] == ["friend"]
+    assert b.put("/api/members/me", headers=origin, json={"display_name":"Beta","public":True}).status_code == 200
+    contact(a, "beta_friend", "pair")
+    assert not a_other.get(root).json()["member"]["partner"]
+    contact(b, "alpha_friend", "pair")
+    assert a_other.get(root).json()["member"]["partner"] == "beta_friend"
+    contact(a, "beta_friend", "unpair")
+    assert not a_other.get(root).json()["member"]["partner"]
+    assert a.put("/api/members/me", headers=origin, json=dict(settings, friends_only=True)).status_code == 200
+    for url in (root, "/alpha_friend", "/alpha_friend/watchlist", "/api/members/alpha_friend/collections/watchlist"):
+        assert a_other.get(url).status_code == 404
+        assert b.get(url).status_code == 200
+    contact(a, "beta_friend", "remove")
+    assert b.get(root).status_code == 404
+    assert a.put("/api/members/me", headers=origin, json=dict(settings, friends_only=False)).status_code == 200
+    contact(a, "beta_friend", "block")
+    assert b.get(root + "?view=guest").status_code == 404
+    contact(b, "alpha_friend", "request", 409)
+    contact(a, "beta_friend", "unblock")
+    assert b.get(root).json()["member"]["badges"] == []
+    assert b.put("/api/members/me", headers=origin, json={"display_name":"Beta","public":False}).status_code == 200
     public_page = b.get("/alpha_friend/watchlist")
     assert public_page.status_code == 200, public_page.text[:200]
     assert 'data-member="alpha_friend"' in public_page.text

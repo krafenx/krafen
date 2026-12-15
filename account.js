@@ -3,6 +3,7 @@
 const byId = id => document.getElementById(id);
 const messages = {
     invalid_appearance: 'Проверь размер и формат изображений и выбранный цвет.',
+    contact_unavailable: 'Действие недоступно. Проверь имя и обнови список заявок.',
     invalid_fields: 'Проверь имя и длину пароля или заполненные поля.',
     name_taken: 'Имя занято или зарезервировано. Выбери другое.',
     invalid_invite: 'Код неверный, уже использован или истёк.',
@@ -66,6 +67,7 @@ function activateDashboard(target) {
     for (const link of document.querySelectorAll('[data-dashboard-target]')) {
         link.classList.toggle('active', link.dataset.dashboardTarget === target);
     }
+    if (target === 'community') syncCommunity();
     if (target === 'builder') byId('builder').scrollIntoView({ block: 'start' });
     else if (target === 'edit') selected.scrollIntoView({ block: 'start' });
     history.replaceState(null, '', target === 'dashboard-overview-panel' ? '/dashboard' : '/dashboard#' + target);
@@ -103,6 +105,7 @@ byId('edit').onsubmit = event => {
     const body = Object.fromEntries(new FormData(form));
     body.layout = readLayout();
     body.public = form.elements.public.checked;
+    body.friends_only = form.elements.friends_only.checked;
     body.spotify_public = form.elements.spotify_public.checked;
     body.statsfm_public = form.elements.statsfm_public.checked;
     body.statsfm_user_id = form.elements.statsfm_user_id.value.trim();
@@ -116,7 +119,7 @@ byId('edit').onsubmit = event => {
     perform(form.querySelector('button[type="submit"]'), async () => {
         await api('me', 'PUT', body);
         updateOverview(body);
-        notice(body.public ? 'Профиль и выбранные разделы доступны по ссылке.' : 'Профиль и коллекции видны только тебе.');
+        notice(body.public && body.friends_only ? 'Профиль доступен только друзьям.' : body.public ? 'Профиль и выбранные разделы доступны по ссылке.' : 'Профиль и коллекции видны только тебе.');
     });
 };
 
@@ -703,7 +706,7 @@ function updateDraft() {
         .map(key => SECTION_LABELS[key]);
     byId('draft-name').textContent = fields.display_name.value.trim();
     byId('draft-bio').textContent = byId('show-bio').checked ? fields.bio.value.trim() : '';
-    byId('draft-visibility').textContent = fields.public.checked ? 'Открытый профиль' : 'Закрытый профиль · только для тебя';
+    byId('draft-visibility').textContent = fields.public.checked ? (fields.friends_only.checked ? 'Только друзья' : 'Открытый профиль') : 'Закрытый профиль · только для тебя';
     byId('draft-sections').textContent = fields.public.checked && byId('show-collections').checked && sections.length
         ? sections.join(' · ') : 'Гости не увидят коллекции';
 }
@@ -940,12 +943,159 @@ function setupAppearance(member) {
     reset();
 }
 
+const awards = {
+    author: ['✎ Автор', 'Заполни описание профиля'],
+    artist: ['◈ Художник', 'Добавь аватар, баннер и фон'],
+    designer: ['✦ Дизайнер', 'Настрой три виджета из библиотеки'],
+    friend: ['∞ На связи', 'Добавь первого друга'],
+    audience: ['★ В центре внимания', 'Собери 10 открытий за 30 дней']
+};
+const actions = {
+    request: 'Добавить в друзья', cancel: 'Отменить заявку', accept: 'Принять',
+    decline: 'Отклонить', remove: 'Удалить из друзей', block: 'Заблокировать',
+    unblock: 'Разблокировать', pair: 'Предложить пару', unpair: 'Отменить пару'
+};
+const states = { none: ['request'], outgoing: ['cancel'], incoming: ['accept','decline'], friend: ['remove'], blocked: ['unblock'] };
+const stateTitles = { outgoing: 'Заявка отправлена', incoming: 'Входящая заявка', friend: 'В друзьях', blocked: 'Заблокирован' };
+function part(parent, tag, text, cls) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    node.textContent = text;
+    parent.append(node);
+    return node;
+}
+
+let communityRevision = 0;
+async function syncCommunity(username, action) {
+    const revision = ++communityRevision;
+    const message = byId('contact-result');
+    message.textContent = 'Обновление…';
+    try {
+        const data = action ? await api('me/contacts/' + encodeURIComponent(username), 'POST', { action })
+            : await api('me/community');
+        if (revision !== communityRevision) return;
+        renderCommunity(data);
+        message.textContent = action === 'request' ? 'Заявка отправлена.' : '';
+    } catch (error) {
+        if (revision === communityRevision) message.textContent = error.message;
+    }
+}
+
+function contactButtons(parent, item, onProfile = false) {
+    const choices = [...states[item.state]];
+    if (item.state === 'friend' && !onProfile) choices.unshift(item.duo || item.partner ? 'unpair' : 'pair');
+    if (item.state === 'friend' && item.partner && !item.duo && !onProfile) choices.unshift('pair');
+    if (item.state !== 'blocked') choices.push('block');
+    for (const action of choices) {
+        const caption = action === 'pair' && item.partner ? 'Принять пару' : actions[action];
+        const button = part(parent, 'button', caption, 'btn-action');
+        button.type = 'button';
+        button.dataset.action = action;
+        button.onclick = () => {
+            if (['remove','block','pair'].includes(action) && !confirm(caption + ' · /' + item.username +
+                    (action === 'pair' ? '? Прежний выбор пары будет заменён.' : '?'))) return;
+            perform(button, async () => {
+                if (!onProfile) return syncCommunity(item.username, action);
+                await api('me/contacts/' + item.username, 'POST', { action });
+                if (action === 'block' || action === 'remove') location.replace('/dashboard#community');
+                else location.reload();
+            });
+        };
+    }
+}
+
+function renderCommunity(data) {
+    const totals = byId('view-totals');
+    totals.replaceChildren();
+    for (const [days, label] of [[1,'Сегодня'],[7,'7 дней'],[30,'30 дней']]) {
+        const tile = part(totals, 'div', label, 'social-tile');
+        part(tile, 'strong', data.views.slice(-days).reduce((a,b) => a + b, 0));
+    }
+    const chart = byId('visits-chart');
+    chart.replaceChildren();
+    const max = Math.max(1, ...data.views);
+    const captions = data.views.map((count, i) => {
+        const bar = part(chart, 'span', '');
+        bar.style.height = (count / max * 100) + '%';
+        bar.title = new Date(Date.now() - (29-i)*86400000).toISOString().slice(0,10) + ' · ' + count;
+        return bar.title;
+    });
+    chart.setAttribute('aria-label', captions.join(', '));
+    const badges = byId('badge-options');
+    badges.replaceChildren();
+    byId('badge-result').textContent = '';
+    for (const [key, [title, goal]] of Object.entries(awards)) {
+        const label = part(badges, 'label', '', 'social-tile');
+        const check = part(label, 'input', '');
+        check.type = 'checkbox';
+        check.value = key;
+        check.disabled = !data.earned.includes(key);
+        check.checked = !check.disabled && data.badges.includes(key);
+        label.append(' ' + title);
+        part(label, 'small', (check.disabled ? 'Цель · ' : 'Получено · ') + goal);
+    }
+    const list = byId('contacts');
+    list.replaceChildren();
+    if (!data.contacts.length) part(list, 'p', 'Здесь появятся друзья и заявки.', 'hint');
+    for (const item of data.contacts) {
+        const tile = part(list, 'div', '', 'social-tile');
+        if (!item.accessible) tile.append('/' + item.username);
+        else part(tile, 'a', '/' + item.username).href = '/' + item.username;
+        const pair = item.duo && item.partner ? 'В паре' : item.duo ? 'Предложение отправлено' : item.partner ? 'Предлагает пару' : '';
+        part(tile, 'small', pair || stateTitles[item.state]);
+        contactButtons(part(tile, 'div', '', 'actions'), item);
+    }
+}
+
+byId('friend-form').onsubmit = event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    perform(form.querySelector('button'), () => syncCommunity(form.elements.username.value.trim(), 'request'));
+};
+byId('refresh-contacts').onclick = () => syncCommunity();
+byId('badge-form').onsubmit = event => {
+    event.preventDefault();
+    const result = byId('badge-result');
+    const badges = [...byId('badge-options').querySelectorAll('input:checked')].map(input => input.value);
+    if (badges.length > 3) {
+        result.textContent = 'Можно выбрать до трёх значков.';
+        return;
+    }
+    perform(event.currentTarget.querySelector('button'), async () => {
+        try {
+            await api('me/badges', 'PUT', { badges });
+            result.textContent = 'Значки сохранены.';
+        } catch (error) { result.textContent = error.message; }
+    });
+};
+
+function publicCommunity(member, preview) {
+    const awardsBox = byId('public-awards');
+    for (const key of member.badges) part(awardsBox, 'span', awards[key][0]);
+    if (member.partner) part(awardsBox, 'a', 'В паре с /' + member.partner).href = '/' + member.partner;
+    awardsBox.hidden = !awardsBox.children.length;
+    if (member.relationship) {
+        const buttons = byId('profile-actions');
+        buttons.hidden = false;
+        contactButtons(buttons, { username: member.username, state: member.relationship }, true);
+    }
+    if (!preview) {
+        const record = () => {
+            if (document.hidden) return;
+            document.removeEventListener('visibilitychange', record);
+            api('profile/' + member.username + '/view', 'POST', {}).catch(() => {});
+        };
+        if (document.hidden) document.addEventListener('visibilitychange', record);
+        else record();
+    }
+}
+
 function updateOverview(member) {
     byId("sample-name").textContent = member.display_name;
     byId("sample-bio").textContent = member.bio;
     byId('dashboard-welcome').textContent = 'С возвращением, ' + member.display_name + '.';
     document.title = 'Панель · ' + member.display_name;
-    byId('dashboard-public-status').textContent = member.public ? 'Открыта' : 'Закрыта';
+    byId('dashboard-public-status').textContent = member.public ? (member.friends_only ? 'Для друзей' : 'Открыта') : 'Закрыта';
     byId('dashboard-sections-count').textContent = (member.public && !member.layout.hidden.includes('collections') ? member.public_sections.length : 0) + ' из 4';
     byId('dashboard-links-count').textContent = String(member.social_links.length);
     const username = member.username || byId('delete-account').dataset.username;
@@ -955,7 +1105,7 @@ function updateOverview(member) {
     url.href = '/' + username;
     url.textContent = location.host + '/' + username;
     byId('copy-url').hidden = !member.public;
-    byId('share-status').textContent = member.public
+    byId('share-status').textContent = member.public && member.friends_only ? 'По ссылке страницу увидят только друзья.' : member.public
         ? 'По ссылке видны только открытые разделы.' : 'Страница закрыта. Ссылка доступна только тебе.';
     const steps = [
         [member.display_name?.trim(), 'Укажи имя для профиля.'],
@@ -966,7 +1116,7 @@ function updateOverview(member) {
     byId('profile-progress').value = done;
     byId('profile-percent').textContent = Math.round(done / steps.length * 100) + '%';
     byId('profile-tip').textContent = steps.find(([filled]) => !filled)?.[1] || 'Профиль заполнен.';
-    byId('guest-view').hidden = !member.public;
+    byId('guest-view').hidden = !member.public || Boolean(member.friends_only);
     byId('guest-view').href = '/' + username + '?view=guest';
 }
 
@@ -987,6 +1137,7 @@ async function load() {
         byId('bio').textContent = member.bio;
         byId('bio').hidden = !member.bio;
         arrangeProfile(member);
+        publicCommunity(member, preview);
         renderSocialLinks(member.social_links);
         if (member.spotify_public) loadSpotifyWidget(slug);
         if (member.statsfm_public) loadStatsFmWidget(slug);
@@ -1011,6 +1162,7 @@ async function load() {
         form.elements.display_name.value = member.display_name;
         form.elements.bio.value = member.bio;
         form.elements.public.checked = Boolean(member.public);
+        form.elements.friends_only.checked = Boolean(member.friends_only);
         form.elements.spotify_public.checked = Boolean(member.spotify_public);
         form.elements.statsfm_user_id.value = member.statsfm_user_id || '';
         form.elements.statsfm_public.checked = Boolean(member.statsfm_public);

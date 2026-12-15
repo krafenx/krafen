@@ -41,6 +41,20 @@
         .look-card p { margin:12px 0; white-space:pre-wrap; }
         #swatches button { width:34px; height:34px; border-radius:50%; border:1px solid #ffffff50; cursor:pointer; }
         @media(max-width:980px) { .look-grid { grid-template-columns:minmax(0,1fr); } .look-card { position:static; grid-row:1; width:min(100%,375px); box-sizing:border-box; margin:auto; } }
+        .social-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr)); gap:12px; margin:16px 0; }
+        .social-tile { padding:16px; border:1px solid var(--line); border-radius:16px; background:#ffffff04; overflow-wrap:anywhere; }
+        .social-tile strong { display:block; font-size:clamp(22px,3vw,34px); }
+        .social-tile small { display:block; color:var(--silver); margin-top:6px; }
+        #badge-options label:has(:checked) { border-color:#be9aff; background:#ac7aff12; }
+        #badge-options label:has(:disabled) { opacity:.65; }
+        #visits-chart { display:flex; align-items:end; gap:4px; height:94px; margin:16px 0; }
+        #visits-chart span { flex:1; min-height:2px; background:#bcaaff; border-radius:4px; }
+        #contacts .actions { margin-top:10px; }
+        #community form { margin:18px 0; }
+        #community input[type=text] { min-width:0; flex:1 1 170px; }
+        #public-awards { margin:18px 0; }
+        #public-awards span { border:1px solid var(--accent); padding:7px 12px; border-radius:40px; }
+        [data-align=center] :is(#public-awards,#profile-actions) { justify-content:center; }
         #profile-guide { padding: 18px; margin-bottom: 20px; }
         #profile-url { overflow-wrap: anywhere; white-space: normal; max-width: 100%; }
         #profile-progress { display: block; width: 100%; height: 8px; margin: 10px 0; accent-color: var(--silver-bright); }
@@ -151,7 +165,7 @@
             .dashboard-stat { padding: 13px; min-height: 92px; }
         }
     </style>
-    <script defer nonce="__CSP_NONCE__" src="/account.js?v=31"></script>
+    <script defer nonce="__CSP_NONCE__" src="/account.js?v=32"></script>
 </head>
 <body>
     <div class="fog"></div><div class="vignette"></div><div class="grain"></div>
@@ -165,6 +179,7 @@
             <a class="dashboard-nav-link" href="#edit" data-dashboard-target="edit"><span class="dashboard-nav-icon">◉</span> Профиль и видимость</a>
             <a class="dashboard-nav-link" href="#builder" data-dashboard-target="builder"><span class="dashboard-nav-icon">☷</span> Конструктор</a>
             <a class="dashboard-nav-link" href="#appearance" data-dashboard-target="appearance"><span class="dashboard-nav-icon">◐</span> Оформление</a>
+            <a class="dashboard-nav-link" href="#community" data-dashboard-target="community"><span class="dashboard-nav-icon">◇</span> Друзья и достижения</a>
             <a class="dashboard-nav-link" href="#account-connections" data-dashboard-target="account-connections"><span class="dashboard-nav-icon">◈</span> Подключения</a>
         </div>
         <div class="dashboard-nav-group"><div class="dashboard-nav-label">Аккаунт</div>
@@ -180,6 +195,8 @@
         <img class="portrait" id="profile-avatar" alt="" hidden>
         <div class="sec-eyebrow" id="handle">Закрытая альфа</div>
         <h1 class="page-display" id="heading">Профиль</h1>
+        <div class="actions" id="public-awards" hidden></div>
+        <div class="actions" id="profile-actions" hidden></div>
         <p class="hint" id="dashboard-welcome" hidden>Управляй профилем, подключениями и приватностью в одном месте.</p>
         <div id="dashboard-overview-cards" hidden>
             <div class="dashboard-stat"><span class="dashboard-stat-label">Публичная страница</span><strong class="dashboard-stat-value" id="dashboard-public-status">Закрыта</strong></div>
@@ -254,6 +271,8 @@
             </label>
             <fieldset class="field" id="social-links-editor"><legend class="field-label">Соцсети и сервисы</legend><p class="hint">До 9 HTTPS-ссылок. Выбери подпись, компактную кнопку или карточку с доменом. Скрытые ссылки останутся в кабинете.</p><div id="social-link-rows"></div><button class="btn-action" id="add-social-link" type="button">Добавить ссылку</button></fieldset>
             <label class="field"><input id="public-profile" type="checkbox" name="public" aria-describedby="visibility-help"> Открыть профиль и выбранные разделы по ссылке</label>
+            <label class="field"><input type="checkbox" name="friends_only"> Только для друзей</label>
+            <p class="hint">Ограничение действует при открытом профиле. Закрытый профиль доступен только тебе.</p>
             <p class="hint" id="visibility-help">Пока профиль закрыт, его не видят другие участники и гости. После публикации гости увидят имя, оформление и выбранные блоки. Видимость каждого раздела коллекций можно настроить отдельно. Spotify и stats.fm включаются только с твоего согласия.</p>
             <fieldset class="field" id="builder">
                 <legend class="field-label">Конструктор профиля</legend>
@@ -358,6 +377,35 @@
                 </div>
             </div>
         </form>
+        <section id="community" hidden data-dashboard-panel>
+            <section class="glass no-lift">
+                <h2>Посещения профиля</h2>
+                <div id="view-totals" class="social-grid"></div>
+                <div id="visits-chart" role="img" aria-label="Открытия по дням за 30 дней"></div>
+                <p class="hint">Открытия за 30 дней по UTC, включая повторные. Свои просмотры и предпросмотр исключены. Личности посетителей не сохраняются в статистике.</p>
+            </section>
+            <section class="glass no-lift">
+                <h2>Достижения</h2>
+                <p class="hint">Выбери до трёх значков для страницы. Значок виден, пока выполняется условие. Публикация может раскрыть факт наличия скрытого контента или друзей.</p>
+                <form id="badge-form">
+                    <div class="social-grid" id="badge-options"></div>
+                    <button class="btn-primary">Сохранить значки</button>
+                    <span role="status" id="badge-result"></span>
+                </form>
+            </section>
+            <section class="glass no-lift">
+                <h2>Друзья</h2>
+                <form id="friend-form" class="actions">
+                    <input type="text" name="username" class="kf-input" required maxlength="24" pattern="[a-zA-Z0-9_]{3,24}" placeholder="Имя пользователя" aria-label="Имя пользователя">
+                    <button class="btn-primary">Отправить заявку</button>
+                </form>
+                <p class="hint">Заявка открывает получателю твоё имя пользователя. В паре можно быть с одним другом. После взаимного согласия ссылка появится у тех, кому доступны обе страницы.</p>
+                <p class="hint">Блокировка действует для аккаунта. Чтобы ограничить доступ без входа, выбери «Только для друзей».</p>
+                <button type="button" class="btn-action" id="refresh-contacts">Обновить</button>
+                <p id="contact-result" role="status"></p>
+                <div id="contacts"></div>
+            </section>
+        </section>
         <section class="glass no-lift" id="account-connections" hidden data-dashboard-panel>
             <h2>Подключённые сервисы</h2>
             <p class="hint">Личные подключения принадлежат только твоему аккаунту. Для Spotify запрашиваются только чтение текущего воспроизведения и недавно прослушанных треков.</p>

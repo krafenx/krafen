@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from krafen_app.repositories.collections_repository import ensure_columns
 
-MEMBER_FIELDS = "id, username, display_name, bio, public, layout, public_sections, section_order, social_links, spotify_public, statsfm_user_id, statsfm_public"
+MEMBER_FIELDS = "id, friends_only, badges, username, display_name, bio, public, layout, public_sections, section_order, social_links, spotify_public, statsfm_user_id, statsfm_public"
 
 
 def init_schema(conn) -> None:
@@ -18,6 +18,18 @@ def init_schema(conn) -> None:
             password_hash BLOB NOT NULL,
             suspended INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS member_edges (
+            src INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+            dst INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL CHECK(kind IN ('pending','friend','blocked')),
+            duo INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(src,dst), CHECK(src!=dst)
+        );
+        CREATE INDEX IF NOT EXISTS member_edges_dst ON member_edges(dst);
+        CREATE TABLE IF NOT EXISTS profile_views (
+            member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+            day INTEGER NOT NULL, views INTEGER NOT NULL, PRIMARY KEY(member_id,day)
+        );
+        CREATE INDEX IF NOT EXISTS profile_views_day ON profile_views(day);
         CREATE TABLE IF NOT EXISTS member_invites (
             digest BLOB PRIMARY KEY, expires INTEGER NOT NULL,
             created_at INTEGER NOT NULL DEFAULT 0, used_at INTEGER, revoked_at INTEGER
@@ -37,6 +49,7 @@ def init_schema(conn) -> None:
             provider TEXT NOT NULL, verifier TEXT NOT NULL, expires INTEGER NOT NULL
         );
     """)
+    ensure_columns(conn, "members", (("friends_only", "INTEGER NOT NULL DEFAULT 0"), ("badges", "TEXT NOT NULL DEFAULT '[]'")))
     ensure_columns(conn, "members", (("layout", "TEXT NOT NULL DEFAULT '{}'"),))
     ensure_columns(conn, "members", (("appearance", "TEXT NOT NULL DEFAULT '{}'"),))
     ensure_columns(conn, "members", (("collection_key", "TEXT"), ("suspended", "INTEGER NOT NULL DEFAULT 0"), ("public_sections", "TEXT NOT NULL DEFAULT '[\"watchlist\",\"gamelist\",\"wishlist\",\"setup\"]'"), ("section_order", "TEXT NOT NULL DEFAULT '[\"watchlist\",\"gamelist\",\"wishlist\",\"setup\"]'"), ("social_links", "TEXT NOT NULL DEFAULT '[]'"), ("spotify_public", "INTEGER NOT NULL DEFAULT 0"), ("statsfm_user_id", "TEXT NOT NULL DEFAULT ''"), ("statsfm_public", "INTEGER NOT NULL DEFAULT 0")))
@@ -101,11 +114,108 @@ def current_member(conn, session_digest: bytes, now: int):
     ).fetchone()
 
 
+def relationship(conn, actor, target):
+    rows = conn.execute(
+        "SELECT src,kind,duo FROM member_edges WHERE (src=? AND dst=?) OR (src=? AND dst=?)",
+        (actor, target, target, actor),
+    ).fetchall()
+    own = next((r for r in rows if r["src"] == actor), None)
+    other = next((r for r in rows if r["src"] == target), None)
+    if own and own["kind"] == "blocked":
+        return "blocked"
+    if other and other["kind"] == "blocked":
+        return "unavailable"
+    if own and own["kind"] == "friend":
+        return "friend"
+    return "outgoing" if own else "incoming" if other else "none"
+
+
+def contacts(conn, actor):
+    return [dict(row) for row in conn.execute("""
+        SELECT m.username, (m.public=1 AND (m.friends_only=0 OR e.kind='friend') AND e.kind!='blocked') AS accessible,
+            CASE WHEN e.src!=? THEN 'incoming'
+            WHEN e.kind='pending' THEN 'outgoing' ELSE e.kind END AS state,
+            e.duo, COALESCE(r.duo,0) AS partner
+        FROM member_edges e JOIN members m ON m.id=CASE WHEN e.src=? THEN e.dst ELSE e.src END
+        LEFT JOIN member_edges r ON r.src=e.dst AND r.dst=e.src
+        WHERE (e.src=? OR (e.dst=? AND e.kind='pending')) AND m.suspended=0
+        ORDER BY m.username
+    """, (actor, actor, actor, actor))]
+
+
+def friendship_summary(conn, actor):
+    return conn.execute("""
+        SELECT EXISTS(SELECT 1 FROM member_edges e JOIN members m ON m.id=e.dst
+                      WHERE e.src=? AND e.kind='friend' AND m.suspended=0) AS has_friend,
+               (SELECT m.username FROM member_edges e
+                JOIN member_edges r ON r.src=e.dst AND r.dst=e.src
+                JOIN members m ON m.id=e.dst
+                WHERE e.src=? AND e.kind='friend' AND e.duo=1 AND r.duo=1 AND m.suspended=0
+                LIMIT 1) AS partner
+    """, (actor, actor)).fetchone()
+
+
+def change_contact(conn, actor, username, action):
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        return _change_contact(conn, actor, username, action)
+
+
+def _change_contact(conn, actor, username, action):
+    target = conn.execute("SELECT id,public FROM members WHERE username=? AND suspended=0", (username,)).fetchone()
+    if not target or target["id"] == actor:
+        return False
+    other = target["id"]
+    state = relationship(conn, actor, other)
+    if action == "request" and state == "none" and target["public"]:
+        conn.execute("INSERT INTO member_edges(src,dst,kind) VALUES (?,?,'pending')", (actor, other))
+    elif action == "accept" and state == "incoming":
+        conn.execute("UPDATE member_edges SET kind='friend' WHERE src=? AND dst=?", (other, actor))
+        conn.execute("INSERT INTO member_edges(src,dst,kind) VALUES (?,?,'friend')", (actor, other))
+    elif action in ("pair", "unpair") and state == "friend":
+        if action == "pair":
+            conn.execute("UPDATE member_edges SET duo=0 WHERE src=? AND duo=1", (actor,))
+            conn.execute("UPDATE member_edges SET duo=1 WHERE src=? AND dst=?", (actor, other))
+        else:
+            conn.execute("UPDATE member_edges SET duo=0 WHERE (src=? AND dst=?) OR (src=? AND dst=?)",
+                         (actor, other, other, actor))
+    elif action == "unblock" and state == "blocked":
+        conn.execute("DELETE FROM member_edges WHERE src=? AND dst=?", (actor, other))
+    elif ((action == "block" and state not in ("blocked", "unavailable") and (state != "none" or target["public"]))
+          or (action, state) in {("cancel", "outgoing"), ("decline", "incoming"), ("remove", "friend")}):
+        conn.execute("DELETE FROM member_edges WHERE (src=? AND dst=?) OR (src=? AND dst=?)",
+                     (actor, other, other, actor))
+        if action == "block":
+            conn.execute("INSERT INTO member_edges(src,dst,kind) VALUES (?,?,'blocked')", (actor, other))
+    else:
+        return False
+    return True
+
+
+def set_badges(conn, actor, badges):
+    conn.execute("UPDATE members SET badges=? WHERE id=?", (badges, actor))
+
+
+def record_view(conn, target, day):
+    conn.execute("""INSERT INTO profile_views(member_id,day,views) VALUES (?,?,1)
+        ON CONFLICT(member_id,day) DO UPDATE SET views=views+1""", (target, day))
+    conn.execute("DELETE FROM profile_views WHERE day<?", (day-29,))
+
+
+def daily_views(conn, actor, day):
+    counts = dict(conn.execute("SELECT day,views FROM profile_views WHERE member_id=? AND day BETWEEN ? AND ?",
+                               (actor, day-29, day)))
+    return [counts.get(d, 0) for d in range(day-29, day+1)]
+
+
 def visible_profile(conn, viewer_id: int | None, username: str):
     return conn.execute(
-        "SELECT username, display_name, bio, layout, public_sections, section_order, social_links, spotify_public, statsfm_user_id, statsfm_public, collection_key, id IS ? AS editable "
-        "FROM members WHERE username=? AND suspended=0 AND (public=1 OR id=?)",
-        (viewer_id, username.lower(), viewer_id),
+        "SELECT id, badges, username, display_name, bio, layout, public_sections, section_order, social_links, spotify_public, statsfm_user_id, statsfm_public, collection_key, id IS ? AS editable "
+        "FROM members WHERE username=? AND suspended=0 AND (id=? OR (public=1 "
+        "AND (friends_only=0 OR EXISTS (SELECT 1 FROM member_edges WHERE src=members.id AND dst=? AND kind='friend')) "
+        "AND NOT EXISTS (SELECT 1 FROM member_edges WHERE kind='blocked' AND "
+        "((src=members.id AND dst=?) OR (dst=members.id AND src=?)))))",
+        (viewer_id, username.lower(), viewer_id, viewer_id, viewer_id, viewer_id),
     ).fetchone()
 
 
@@ -174,6 +284,8 @@ def delete_member(conn, member_id: int) -> None:
     conn.execute("DELETE FROM member_sessions WHERE member_id=?", (member_id,))
     conn.execute("DELETE FROM member_connections WHERE member_id=?", (member_id,))
     conn.execute("DELETE FROM member_oauth_states WHERE member_id=?", (member_id,))
+    conn.execute("DELETE FROM member_edges WHERE src=? OR dst=?", (member_id, member_id))
+    conn.execute("DELETE FROM profile_views WHERE member_id=?", (member_id,))
     conn.execute("DELETE FROM members WHERE id=?", (member_id,))
 
 
@@ -241,8 +353,8 @@ def save_appearance(conn, member_id, value):
     conn.execute("UPDATE members SET appearance=json_patch(appearance, ?) WHERE id=?", (value, member_id))
 
 
-def edit_member(conn, member_id: int, display_name: str, bio: str, is_public: bool, social_links: str = "[]", spotify_public: bool = False, statsfm_user_id: str = "", statsfm_public: bool = False, public_sections: str = "[]", section_order: str = "[]", layout: str | None = None) -> None:
+def edit_member(conn, member_id: int, display_name: str, bio: str, is_public: bool, social_links: str = "[]", spotify_public: bool = False, statsfm_user_id: str = "", statsfm_public: bool = False, public_sections: str = "[]", section_order: str = "[]", layout: str | None = None, friends_only: bool | None = None) -> None:
     conn.execute(
-        "UPDATE members SET display_name=?, bio=?, public=?, public_sections=?, section_order=?, social_links=?, spotify_public=?, statsfm_user_id=?, statsfm_public=?, layout=COALESCE(?, layout) WHERE id=?",
-        (display_name, bio, is_public, public_sections, section_order, social_links, spotify_public, statsfm_user_id, statsfm_public, layout, member_id),
+        "UPDATE members SET display_name=?, bio=?, public=?, public_sections=?, section_order=?, social_links=?, spotify_public=?, statsfm_user_id=?, statsfm_public=?, layout=COALESCE(?, layout), friends_only=COALESCE(?, friends_only) WHERE id=?",
+        (display_name, bio, is_public, public_sections, section_order, social_links, spotify_public, statsfm_user_id, statsfm_public, layout, friends_only, member_id),
     )

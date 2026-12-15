@@ -160,6 +160,25 @@ async function run() {
             assert.equal(await visitor.isVisible('#add-btn'), false);
             assert.equal((await visitor.request.get('/' + username + '/setup')).status(), 404);
         }
+        await other.member.goto('/' + username);
+        await other.member.click('#profile-actions [data-action=request]');
+        await other.member.waitForSelector('#profile-actions [data-action=cancel]');
+        await member.click('[data-dashboard-target=community]');
+        await member.click('#contacts [data-action=accept]');
+        await member.waitForSelector('#contacts [data-action=remove]');
+        assert.equal(await member.locator('#visits-chart span').count(), 30);
+        assert.ok(Number(await member.locator('#view-totals strong').first().textContent()) > 0);
+        await member.check('#badge-options [value=friend]');
+        await member.click('#badge-form button');
+        await member.getByText('Значки сохранены.', { exact: true }).waitFor();
+        await guest.goto('/' + username);
+        await guest.waitForSelector('#public-awards span');
+        assert.ok(await member.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'community overflow');
+        await member.click('.dashboard-nav-link[data-dashboard-target=edit]');
+        await member.check('[name=friends_only]');
+        await save();
+        assert.equal((await guest.request.get('/' + username)).status(), 404);
+        assert.equal((await other.member.request.get('/' + username)).status(), 200);
         await member.uncheck('#public-profile');
         await save();
         assert.equal((await guest.request.get('/' + username + '/watchlist')).status(), 404);
