@@ -24,8 +24,8 @@
     <meta name="apple-mobile-web-app-title" content="krafen">
     <link rel="preload" href="/fonts/manrope-cyrillic-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="preload" href="/fonts/manrope-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="stylesheet" href="/fonts.css?v=11">
-    <link rel="stylesheet" href="/style.css?v=11">
+    <link rel="stylesheet" href="/fonts.css?v=18">
+    <link rel="stylesheet" href="/style.css?v=18">
     <style nonce="__CSP_NONCE__">
         .stats-tabs { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 20px; }
         .toolbar-panel {
@@ -168,7 +168,7 @@
             .tag-row { gap: 4px; }
         }
     </style>
-    <script data-cfasync="false" nonce="__CSP_NONCE__" data-krafen-app src="/app.js?v=11" defer></script>
+    <script data-cfasync="false" nonce="__CSP_NONCE__" data-krafen-app src="/app.js?v=18" defer></script>
 </head>
 <body>
     <div id="glow"></div>
@@ -254,7 +254,7 @@
 
             <div id="empty-state" class="empty-box hidden">
                 <div class="big">gamelist</div>
-                <p>В этой выборке пока нет игр.</p>
+                <p id="empty-hint">Пока нет игр. Открой «+ Добавить игру», чтобы добавить первую.</p>
             </div>
         </section>
     </main>
@@ -383,6 +383,6 @@
         </div>
     </div>
 
-    <script data-cfasync="false" nonce="__CSP_NONCE__" src="/gamelist.js?v=11" defer></script>
+    <script data-cfasync="false" nonce="__CSP_NONCE__" src="/gamelist.js?v=18" defer></script>
 </body>
 </html>

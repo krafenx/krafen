@@ -1,0 +1,75 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DATA_DIR: ${{ runner.temp }}/krafen-data
+      RECORD_DIR: ${{ runner.temp }}/krafen-vods
+      ENV_SYNC: "0"
+      AUTO_UPDATE: "0"
+      KRAFEN_AUTO_UPDATE: "0"
+      TWITCH_PUSH_POLL: "0"
+      VOD_ENABLED: "0"
+      GDRIVE_FOLDER_ID: ""
+      IPINFO_TOKEN: ""
+      TELEGRAM_BOT_TOKEN: ""
+      OG_FETCH_REMOTE: "0"
+      ADMIN_PASSWORD: "ci-main-password"
+      ADMIN_PASSWORD_DANONSHA: "ci-danonsha-password"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install pinned Python dependencies
+        run: python -m pip install -r requirements-ci.txt
+      - name: Install pinned Node dependencies
+        run: npm ci
+      - name: Python test suite
+        run: python -m unittest discover -s tests -v
+      - name: JavaScript syntax checks
+        run: |
+          node --check tests/pages.test.js
+          node --check tests/ui-regression.cjs
+          node --check tests/pwa-regression.cjs
+      - name: Install Chromium for browser tests
+        run: npx playwright install --with-deps chromium
+      - name: UI and PWA browser regressions
+        run: npm run test:browser
+      - name: Start isolated app for pages and member-profile checks
+        run: |
+          mkdir -p "$DATA_DIR" "$RECORD_DIR"
+          uvicorn server:app --host 127.0.0.1 --port 8765 > "$RUNNER_TEMP/krafen-ci-server.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/krafen-ci-server.pid"
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:8765/api/health > /dev/null; then exit 0; fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/krafen-ci-server.log"
+          exit 1
+      - name: Page and account UI tests
+        env:
+          KF_BASE: http://127.0.0.1:8765
+          KF_PASSWORD: ci-main-password
+          KF_DANONSHA: ci-danonsha-password
+        run: npm run test:pages
+      - name: Stop isolated app
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/krafen-ci-server.pid" ]; then kill "$(cat "$RUNNER_TEMP/krafen-ci-server.pid")" || true; fi

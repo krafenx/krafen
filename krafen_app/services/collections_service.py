@@ -268,6 +268,12 @@ class CollectionsService:
         cleaned = self.normalize_items(name, raw_items)
         return self.update_list_atomic(name, expected_revision, cleaned, owner=owner)
 
+    def delete_owner(self, owner: str) -> int:
+        """Удаляет данные владельца и инвалидирует все его кэшированные коллекции."""
+        removed = self._repo.delete_owner(owner)
+        self.invalidate_cache(owner)
+        return removed
+
     def get_meta_map(self, owner: str = DEFAULT_PROFILE) -> dict[str, dict[str, int]]:
         """Возвращает метаданные ревизий и времени обновления коллекций профиля."""
         return self._repo.get_meta_map(owner)

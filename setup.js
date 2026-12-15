@@ -133,8 +133,11 @@
         const gear = sortedGroup('gear');
         document.getElementById('pc-count').textContent = countText(pc.length);
         document.getElementById('gear-count').textContent = countText(gear.length);
-        document.getElementById('pc-grid').innerHTML = pc.map(cardHTML).join('') || (document.getElementById('setup-warn').classList.contains('hidden') ? '<p>Здесь пока нет оборудования.</p>' : '');
-        document.getElementById('gear-grid').innerHTML = gear.map(cardHTML).join('') || (document.getElementById('setup-warn').classList.contains('hidden') ? '<p>Здесь пока нет оборудования.</p>' : '');
+        const empty = admin.isAdmin()
+            ? 'Пока здесь пусто. Нажми «+ Добавить позицию», чтобы внести первую вещь.'
+            : 'В этом разделе сетапа пока нет оборудования.';
+        document.getElementById('pc-grid').innerHTML = pc.map(cardHTML).join('') || (document.getElementById('setup-warn').classList.contains('hidden') ? `<p>${empty}</p>` : '');
+        document.getElementById('gear-grid').innerHTML = gear.map(cardHTML).join('') || (document.getElementById('setup-warn').classList.contains('hidden') ? `<p>${empty}</p>` : '');
     }
 
     function renderGroupChoices() {

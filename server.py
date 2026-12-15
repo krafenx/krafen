@@ -60,6 +60,7 @@ from krafen_app.integrations.geoip import COUNTRY_LABELS as _COUNTRY_LABELS
 from krafen_app.integrations.geoip import GeoIPService
 from krafen_app.repositories import collections_repository as _col_repo_mod
 from krafen_app.repositories import vod_repository as _vod_repo_mod
+from krafen_app.repositories import member_repository
 from krafen_app.repositories.analytics_repository import AnalyticsRepository
 from krafen_app.repositories.auth_repository import AuthRepository
 from krafen_app.repositories.collections_repository import CollectionsRepository
@@ -1416,7 +1417,7 @@ def init_auth_db() -> None:
     _kv_repo.init_schema_and_migrate(DATA_DIR)
     _auth_repo.init_schema()
     with auth_db_connect() as conn:
-        members.init_schema(conn)
+        member_repository.init_schema(conn)
 
 
 def resolve_secret_key() -> str:
@@ -4343,7 +4344,8 @@ STATIC_BLOCKED_ROOTS = {
 }
 
 # Явный список не затрагивает API, файлы и несуществующие адреса.
-_STATIC_PAGE_REDIRECTS = {"/index.html": "/", "/favicon.ico": "/favicon.png"}
+_STATIC_PAGE_REDIRECTS = {"/index.html": "/", "/favicon.ico": "/favicon.png",
+                          "/account": "/dashboard", "/account/": "/dashboard", "/account.html": "/dashboard"}
 for _page in ("watchlist", "gamelist", "setup", "wishlist", "danonsha", "wrapped", "suggest", "kino"):
     _STATIC_PAGE_REDIRECTS[f"/{_page}.html"] = f"/{_page}"
     _STATIC_PAGE_REDIRECTS[f"/{_page}/"] = f"/{_page}"
@@ -4420,13 +4422,22 @@ def resolve_static(full_path: str) -> Path | None:
     return path
 
 
-_MEMBER_RESERVED = {"api", "vods", "og", "recap", "danonshavods", *PROFILES}
+_MEMBER_RESERVED = {"api", "vods", "og", "recap", "dashboard", "danonshavods", *PROFILES}
 _MEMBER_RESERVED.update(path.stem.lower() for path in ROOT.glob("*.html"))
 _MEMBER_RESERVED.update(path.name.lower() for path in ROOT.iterdir() if path.is_dir())
 _MEMBER_RESERVED.update(path.strip("/").lower() for path in _STATIC_PAGE_REDIRECTS)
 
 app.include_router(members.create_router(
-    auth_db_connect, require_same_origin, require_admin, rate_limit, cookie_header, _MEMBER_RESERVED, _collections_service
+    auth_db_connect, require_same_origin, require_admin, rate_limit, cookie_header, _MEMBER_RESERVED, _collections_service,
+    data_dir_provider=lambda: DATA_DIR,
+    spotify_client_id=SPOTIFY_CLIENT_ID,
+    spotify_client_secret=SPOTIFY_CLIENT_SECRET,
+    spotify_auth_url=SPOTIFY_AUTH_URL,
+    spotify_token_url=SPOTIFY_TOKEN_URL,
+    spotify_api_base=SPOTIFY_API_BASE,
+    public_origin=PUBLIC_ORIGIN,
+    member_token_key=os.environ.get("MEMBER_TOKEN_ENCRYPTION_KEY", ""),
+    request_origin_provider=request_origin,
 ))
 
 
@@ -4444,13 +4455,15 @@ def static_file(full_path: str, request: Request) -> Response:
             dest += f"{sep}{query}"
         return RedirectResponse(dest, status_code=302 if is_external else 301)
 
-    path = resolve_static(full_path)
+    path = ROOT / "account.html" if full_path.strip("/").lower() == "dashboard" else resolve_static(full_path)
     member_collection = None
     username, separator, section = full_path.rstrip("/").lower().partition("/")
     member_route = not separator or section in LIST_SPECS
     if not path and member_route and members.HANDLE.fullmatch(username) and username not in _MEMBER_RESERVED:
         with auth_db_connect() as conn:
             profile = members.visible_profile(conn, request, username)
+        if profile and section and not members.profile_can_view_section(profile, section):
+            return Response("Not Found", status_code=404, media_type="text/plain; charset=utf-8")
         if profile:
             canonical = username + separator + section
             if full_path != canonical:
@@ -4479,7 +4492,7 @@ def static_file(full_path: str, request: Request) -> Response:
         if member_collection:
             editable = "true" if profile["editable"] else "false"
             body = body.replace("<html ", f'<html data-member="{username}" data-edit="{editable}" ', 1)
-            body = body.replace("/app.js?v=11", "/app.js?v=members1")
+            body = body.replace("/app.js?v=18", "/app.js?v=members1")
             body = body.replace("https://krafen.me/" + section, f"https://krafen.me/{username}/{section}")
             body = body.replace(" krafen —", f" {username} —")
         if path == ROOT / "index.html":

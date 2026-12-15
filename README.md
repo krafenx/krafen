@@ -101,6 +101,8 @@ flowchart LR
 
 ### 🛡️ Резервное копирование и аварийное восстановление (DR)
 
+Для multi-user данных используйте отдельную согласованную зашифрованную пару `auth.db` + `krafen.db`; инструкция: [MULTIUSER_BACKUP.md](MULTIUSER_BACKUP.md), инструмент снимка — `tools/backup_member_pair.py`. Процедура требует остановить сервис на время снимка и включает репетицию восстановления.
+
 Полный ZIP-архив (`GET /api/admin/backup/zip` и ежедневный бэкап в Telegram) намеренно **не включает `.env` и `data/auth.db`**, так как в `auth.db` хранятся `session_secret`, OAuth `refresh_token` Spotify, приватный ключ `vapid_keys` и подписки `push_subscriptions`.
 
 Для полного восстановления сервера после сбоя требуются **три компонента**:
