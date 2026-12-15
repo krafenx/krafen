@@ -293,7 +293,7 @@
     </style>
     <script defer nonce="__CSP_NONCE__" data-atmosphere-only src="/app.js?v=member-shell5"></script>
     <script defer nonce="__CSP_NONCE__" src="/home-builder.js?v=19"></script>
-    <script defer nonce="__CSP_NONCE__" src="/account.js?v=38"></script>
+    <script defer nonce="__CSP_NONCE__" src="/account.js?v=39"></script>
 </head>
 <body>
     <div id="glow" hidden></div><div id="flash" hidden></div>
@@ -436,6 +436,7 @@
             <label for="profile-progress">Заполнение профиля · <span id="profile-percent"></span></label>
             <progress id="profile-progress" max="3"></progress>
             <p class="hint" id="profile-tip"></p>
+            <p class="hint">Начни с коллекции ниже. Открой Watchlist, нажми «+ Добавить тайтл» и найди первый фильм. Публиковать профиль для этого не нужно.</p>
         </section>
         <noscript>Для работы с профилем включи JavaScript.</noscript>
         <nav class="actions" id="collections" aria-label="Коллекции" hidden>
@@ -577,6 +578,7 @@
             <div class="actions">
                 <button type="button" class="btn-action" id="toggle-draft" aria-expanded="false" aria-controls="draft-card">Предпросмотр черновика</button>
             </div>
+            <p class="hint" id="publication-summary" role="status"></p>
             <section id="draft-card" hidden aria-label="Черновик профиля">
                 <p class="hint" id="draft-visibility"></p>
                 <strong id="draft-name"></strong>

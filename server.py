@@ -356,6 +356,8 @@ def _is_pterodactyl_env() -> bool:
 
 
 def is_auto_update_enabled() -> bool:
+    if os.environ.get("KRAFEN_STAGE") == "alpha":
+        return False
     return config.is_auto_update_enabled(
         dotenv_values=_DOTENV_VALUES,
         auto_update_mode=AUTO_UPDATE_MODE,
@@ -382,8 +384,8 @@ def _is_protected_update_path(rel_posix: str, target: Path) -> bool:
             or ".db-" in name_lower
             or ".sqlite" in name_lower
         )
-        # Сохраняем живую БД и пользовательские JSON, если они уже созданы на диске
-        if is_user_db_or_json and target.exists():
+        # Базы никогда не берём из релиза. Существующие пользовательские JSON сохраняем.
+        if is_user_db_or_json and (not name_lower.endswith(".json") or target.exists()):
             return True
     return False
 
@@ -498,6 +500,8 @@ def _download_github_zip(sha=None) -> bytes:
 
 
 def perform_github_update(*, force: bool = False, allow_zip_fallback_on_api_error: bool = True) -> dict[str, Any]:
+    if os.environ.get("KRAFEN_STAGE") == "alpha":
+        return {"ok": False, "error": "alpha_pinned_release", "updated": [], "server_changed": False}
     with _UPDATE_LOCK:
         saved_sha = ""
         try:
@@ -1139,7 +1143,7 @@ def init_infrastructure(*, sync_env: bool = True) -> None:
     """Явная инициализация инфраструктуры перед стартом приложения."""
     global _env_sync_done
     with _storage_init_lock:
-        if sync_env and not _env_sync_done:
+        if sync_env and not _env_sync_done and os.environ.get("KRAFEN_STAGE") != "alpha":
             _env_sync_done = True
             if sync_env_file():
                 reload_runtime_settings()

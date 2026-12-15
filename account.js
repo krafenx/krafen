@@ -336,7 +336,7 @@ function addSocialLink(link = {}) {
     if (SOCIAL_SERVICES.includes(link.service)) select.value = link.service;
     const input = document.createElement('input'); input.className = 'kf-input'; input.type = 'url'; input.placeholder = 'https://…'; input.maxLength = 500; input.value = link.url || '';
     const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'btn-action'; remove.textContent = 'Убрать';
-    remove.onclick = () => { row.remove(); renumberLinks(); };
+    remove.onclick = () => { row.remove(); renumberLinks(); updateDraft(); };
     select.setAttribute('aria-label', 'Сервис');
     input.setAttribute('aria-label', 'Адрес ссылки');
     input.pattern = 'https://.+';
@@ -814,12 +814,35 @@ function arrangeProfile(member) {
 
 const SECTION_LABELS = { watchlist: 'Watchlist', gamelist: 'Gamelist', wishlist: 'Wishlist', setup: 'Setup' };
 function updateDraft() {
-    if (byId('draft-card').hidden) return;
     const fields = byId('edit').elements;
     const sections = [...byId('section-order-list').children]
         .map(row => row.dataset.section)
         .filter(key => fields['section_' + key].checked)
         .map(key => SECTION_LABELS[key]);
+    const summary = byId('publication-summary');
+    if (!fields.public.checked) {
+        summary.textContent = 'После сохранения профиль и его коллекции будут видны только тебе.';
+    } else {
+        const visible = ['имя и оформление'];
+        if (byId('show-bio').checked && fields.bio.value.trim()) visible.push('описание');
+        if (byId('show-collections').checked) visible.push(...sections);
+        if (byId('show-links').checked) {
+            const count = [...byId('social-link-rows').children].filter(row =>
+                row.querySelector('input[type=checkbox]').checked && row.querySelector('input[type=url]').value.trim()).length;
+            if (count) visible.push('ссылки (' + count + ')');
+        }
+        for (const key of editors.keys()) {
+            if (byId('show-' + key).checked) visible.push(library[key][0]);
+        }
+        if (fields.spotify_public.checked) visible.push('Spotify');
+        if (fields.statsfm_public.checked) visible.push('stats.fm');
+        if (byId('home-enabled').checked) {
+            visible.push('заполненные поля шаблона главной, включая дату рождения и реквизиты, если они указаны');
+        }
+        summary.textContent = (fields.friends_only.checked ? 'Только друзья увидят ' : 'Все посетители увидят ')
+            + visible.join(', ') + '. Также видны выбранные значки и подтверждённая пара.';
+    }
+    if (byId('draft-card').hidden) return;
     byId('draft-name').textContent = fields.display_name.value.trim();
     byId('draft-bio').textContent = byId('show-bio').checked ? fields.bio.value.trim() : '';
     byId('draft-visibility').textContent = fields.public.checked ? (fields.friends_only.checked ? 'Только друзья' : 'Открытый профиль') : 'Закрытый профиль · только для тебя';
@@ -1531,6 +1554,7 @@ async function load() {
         renderSectionOrder(member.section_order || ['watchlist', 'gamelist', 'wishlist', 'setup']);
         byId('social-link-rows').replaceChildren();
         for (const link of member.social_links || []) addSocialLink(link);
+        updateDraft();
         const connections = await api('me/connections');
         const spotifyConnection = connections.connections.find(item => item.provider === 'spotify');
         byId('connection-status').textContent = spotifyConnection ? `Spotify подключён: ${spotifyConnection.account_name}` : 'Spotify не подключён.';

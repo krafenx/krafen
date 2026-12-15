@@ -267,11 +267,46 @@ class Settings:
     vod_enabled: bool = False
 
 
+def validate_alpha(root: Path) -> tuple[Path, Path]:
+    """Validate the isolated alpha instance before opening databases or updating code."""
+    env = os.environ
+    if env.get("KRAFEN_STAGE") != "alpha" or env.get("AUTO_UPDATE_BRANCH") != "feature/multiuser":
+        raise ValueError("Alpha requires KRAFEN_STAGE=alpha and AUTO_UPDATE_BRANCH=feature/multiuser")
+    for key in ("KRAFEN_AUTO_UPDATE", "AUTO_UPDATE", "ENV_SYNC", "VOD_ENABLED", "RECORDER",
+                "TWITCH_PUSH_POLL", "TG_BACKUP_DAILY"):
+        if env.get(key) != "0":
+            raise ValueError(f"Alpha requires {key}=0")
+    paths = [root.resolve()]
+    for key in ("PRODUCTION_DATA_DIR", "DATA_DIR", "BACKUP_DIR"):
+        path = Path(env.get(key, ""))
+        if not path.is_absolute():
+            raise ValueError(f"Alpha requires absolute {key}")
+        path = path.resolve()
+        if any(path == other or path in other.parents or other in path.parents for other in paths):
+            raise ValueError(f"Overlapping alpha paths: {key}")
+        if key != "PRODUCTION_DATA_DIR" and not path.is_dir():
+            raise ValueError(f"Missing alpha directory: {key}")
+        paths.append(path)
+    data, backup = paths[-2:]
+    if not (data / ".krafen-alpha").is_file():
+        raise ValueError("Missing .krafen-alpha marker in DATA_DIR")
+    for name in ("auth.db", "krafen.db", "analytics.db"):
+        if (data / name).is_symlink():
+            raise ValueError(f"Unexpected alpha database link: {name}")
+    if (data / "auth.db").exists() != (data / "krafen.db").exists():
+        raise ValueError("Incomplete alpha database pair")
+    return data, backup
+
+
 def load_settings(root: Path = ROOT, env_file_path: Path | None = None) -> Settings:
     """Читает `.env` и `os.environ` и возвращает конфигурацию приложения без I/O-мутаций."""
     resolved_root = root.resolve()
     env_path = env_file_path or (resolved_root / ".env")
-    dotenv_values = load_dotenv(env_path)
+    if os.environ.get("KRAFEN_STAGE") == "alpha":
+        validate_alpha(resolved_root)
+        dotenv_values = {}
+    else:
+        dotenv_values = load_dotenv(env_path)
 
     data_dir = resolve_root_path(os.environ.get("DATA_DIR", resolved_root / "data"), resolved_root)
     record_dir = resolve_root_path(os.environ.get("RECORD_DIR", resolved_root / "vods"), resolved_root)

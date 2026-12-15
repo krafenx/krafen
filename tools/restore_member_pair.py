@@ -15,6 +15,13 @@ from pathlib import Path
 DATABASES = ("auth.db", "krafen.db")
 
 
+def _sha256(stream):
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _verify_database(path: Path) -> None:
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
         result = db.execute("PRAGMA integrity_check").fetchone()[0]
@@ -40,7 +47,11 @@ def restore_snapshot(snapshot_dir: Path, target_data_dir: Path, project_root: Pa
         raise ValueError("Snapshot and restore target must not overlap")
 
     manifest_path = source / "manifest.json"
+    if manifest_path.is_symlink():
+        raise ValueError("Unsafe snapshot manifest")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("Invalid manifest")
     listed = manifest.get("files")
     if not isinstance(listed, dict) or set(listed) != set(DATABASES):
         raise ValueError("Snapshot manifest must list exactly auth.db and krafen.db")
@@ -49,9 +60,11 @@ def restore_snapshot(snapshot_dir: Path, target_data_dir: Path, project_root: Pa
         if not path.is_file() or path.is_symlink():
             raise ValueError(f"Missing or unsafe database file: {name}")
         item = listed[name]
-        if path.stat().st_size != item.get("bytes"):
+        if not isinstance(item, dict) or path.stat().st_size != item.get("bytes"):
             raise ValueError(f"Size mismatch for {name}")
-        if hashlib.sha256(path.read_bytes()).hexdigest() != item.get("sha256"):
+        with path.open("rb") as stream:
+            digest = _sha256(stream)
+        if digest != item.get("sha256"):
             raise ValueError(f"SHA-256 mismatch for {name}")
         _verify_database(path)
 
@@ -62,6 +75,9 @@ def restore_snapshot(snapshot_dir: Path, target_data_dir: Path, project_root: Pa
             out = stage / name
             shutil.copyfile(source / name, out)
             os.chmod(out, 0o600)
+            with out.open("rb") as stream:
+                if _sha256(stream) != listed[name]["sha256"]:
+                    raise ValueError(f"Restored hash mismatch for {name}")
             _verify_database(out)
         os.replace(stage, target)
         return target

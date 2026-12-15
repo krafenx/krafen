@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Create a verified, permission-restricted snapshot of auth.db + krafen.db.
 
-The operator must stop the application first and choose an encrypted destination
-outside the repository and DATA_DIR. This tool does not encrypt the snapshot.
+Choose an encrypted destination outside the repository and DATA_DIR. This tool does not encrypt the snapshot.
 """
 from __future__ import annotations
 
@@ -12,12 +11,37 @@ import json
 import os
 import shutil
 import sqlite3
-from contextlib import closing
+from contextlib import ExitStack, closing
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 DATABASES = ("auth.db", "krafen.db")
+
+
+def _sha256(stream):
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _pin_pair(source: Path, readers: ExitStack) -> dict[str, sqlite3.Connection]:
+    """Hold writer reservations only until both read transactions have started."""
+    pinned = {}
+    with ExitStack() as writers:
+        for name in DATABASES:
+            path = source / name
+            if path.is_symlink() or not path.is_file():
+                raise FileNotFoundError(f"Missing or unsafe database: {path}")
+            uri = path.as_uri()
+            writer = writers.enter_context(closing(sqlite3.connect(uri + "?mode=rw", uri=True, timeout=2)))
+            writer.execute("BEGIN IMMEDIATE")
+            reader = readers.enter_context(closing(sqlite3.connect(uri + "?mode=ro", uri=True, timeout=2)))
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+            pinned[name] = reader
+    return pinned
 
 
 def create_snapshot(data_dir: Path, backup_root: Path, project_root: Path) -> Path:
@@ -40,24 +64,19 @@ def create_snapshot(data_dir: Path, backup_root: Path, project_root: Path) -> Pa
     try:
         manifest: dict[str, object] = {"created_utc": stamp, "files": {}}
         files: dict[str, dict[str, object]] = {}
-        for name in DATABASES:
-            src = source / name
-            if not src.is_file():
-                raise FileNotFoundError(f"Missing database: {src}")
-            dst = temp / name
-            with (
-                closing(sqlite3.connect(src.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)) as db_in,
-                closing(sqlite3.connect(dst)) as db_out,
-            ):
-                check = db_in.execute("PRAGMA integrity_check").fetchone()[0]
-                if check != "ok":
-                    raise sqlite3.DatabaseError(f"Integrity check failed for {name}: {check}")
-                db_in.backup(db_out)
-                check = db_out.execute("PRAGMA integrity_check").fetchone()[0]
-                if check != "ok":
-                    raise sqlite3.DatabaseError(f"Snapshot integrity check failed for {name}: {check}")
-            os.chmod(dst, 0o600)
-            files[name] = {"bytes": dst.stat().st_size, "sha256": hashlib.sha256(dst.read_bytes()).hexdigest()}
+        with ExitStack() as readers:
+            pinned = _pin_pair(source, readers)
+            for name, db_in in pinned.items():
+                dst = temp / name
+                with closing(sqlite3.connect(dst)) as db_out:
+                    db_in.backup(db_out)
+                    db_out.execute("PRAGMA journal_mode=DELETE")
+                    check = db_out.execute("PRAGMA integrity_check").fetchone()[0]
+                    if check != "ok":
+                        raise sqlite3.DatabaseError(f"Snapshot integrity check failed for {name}: {check}")
+                os.chmod(dst, 0o600)
+                with dst.open("rb") as stream:
+                    files[name] = {"bytes": dst.stat().st_size, "sha256": _sha256(stream)}
         manifest["files"] = files
         info = temp / "manifest.json"
         info.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

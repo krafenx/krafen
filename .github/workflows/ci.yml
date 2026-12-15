@@ -73,6 +73,7 @@ jobs:
         run: |
           npm run test:pages
           node tests/member-ui.cjs
+          node tests/home-builder.cjs
       - name: Stop isolated app
         if: always()
         run: |

@@ -1,0 +1,23 @@
+[Unit]
+Description=Krafen closed alpha
+After=network.target
+
+[Service]
+User=krafen-alpha
+Group=krafen-alpha
+WorkingDirectory=/opt/krafen-alpha
+EnvironmentFile=/etc/krafen-alpha.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/krafen-alpha
+ExecStartPre=/opt/krafen-alpha/.venv/bin/python -m tools.alpha_ops check
+ExecStart=/opt/krafen-alpha/.venv/bin/python -m uvicorn server:app --host 127.0.0.1 --port 8766 --workers 1
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

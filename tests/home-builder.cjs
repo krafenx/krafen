@@ -57,6 +57,11 @@ async function run() {
             await member.click('#edit button[type=submit]');
             assert.equal((await result).status(),200);
         }
+        const summary = member.locator('#publication-summary');
+        assert.match(await summary.textContent(), /Все посетители.*Watchlist.*Spotify.*реквизиты/);
+        await member.uncheck('#public-profile');
+        assert.match(await summary.textContent(), /только тебе/);
+        await member.check('#public-profile');
         await save();
         await member.reload();
         await member.waitForSelector('#home-twitch');

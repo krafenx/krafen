@@ -1,0 +1,19 @@
+[Unit]
+Description=Krafen alpha SQLite snapshot and restore rehearsal
+RequiresMountsFor=/mnt/encrypted/krafen-alpha
+
+[Service]
+User=krafen-alpha
+Group=krafen-alpha
+WorkingDirectory=/opt/krafen-alpha
+EnvironmentFile=/etc/krafen-alpha.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+Type=oneshot
+ReadWritePaths=/var/lib/krafen-alpha /mnt/encrypted/krafen-alpha
+ExecStart=/opt/krafen-alpha/.venv/bin/python -m tools.alpha_ops backup
+TimeoutStartSec=15min
