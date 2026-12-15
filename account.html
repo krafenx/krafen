@@ -57,6 +57,19 @@
         #statsfm-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 14px 0; }
         #statsfm-top-tracks { list-style: none; margin: 0; padding: 0; }
         #statsfm-top-tracks li { padding: 8px 4px; border-top: 1px solid #ffffff18; }
+        #block-list { list-style:none; padding:0; margin:16px 0; }
+        #block-list li { display:flex; align-items:center; gap:6px; padding:6px; margin:6px 0; border:1px solid var(--line); border-radius:14px; background:#ffffff05; }
+        #block-list .grip { touch-action:none; cursor:grab; user-select:none; font-size:22px; padding:6px; color:var(--silver); }
+        #block-list li.moving { border-color:var(--silver-bright); background:#26262e; }
+        #block-list label { flex:1; min-width:0; overflow-wrap:anywhere; cursor:pointer; padding:10px 0; }
+        #block-list input { accent-color:var(--silver-bright); }
+        #block-list button { width:38px; height:40px; background:#ffffff08; border:1px solid var(--line); border-radius:10px; color:inherit; cursor:pointer; }
+        #block-list button:disabled { opacity:.25; cursor:default; }
+        #builder { min-width:0; scroll-margin-top:94px; }
+        #block-summary { overflow-wrap:anywhere; line-height:1.6; }
+        #profile-blocks { display:grid; gap:18px; grid-template-columns:minmax(0,1fr); margin-top:22px; }
+        #profile-blocks:empty { display:none; }
+        #profile-blocks > * { margin:0; }
         #section-order-list { list-style: none; margin: 8px 0; padding: 0; max-width: 520px; }
         #section-order-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 12px; border-top: 1px solid var(--line); color: var(--silver-bright); }
         #section-order-list .order-buttons { display: flex; gap: 6px; }
@@ -108,7 +121,7 @@
             .dashboard-stat { padding: 13px; min-height: 92px; }
         }
     </style>
-    <script defer nonce="__CSP_NONCE__" src="/account.js?v=29"></script>
+    <script defer nonce="__CSP_NONCE__" src="/account.js?v=30"></script>
 </head>
 <body>
     <div class="fog"></div><div class="vignette"></div><div class="grain"></div>
@@ -120,6 +133,7 @@
         <div class="dashboard-nav-group"><div class="dashboard-nav-label">Общее</div>
             <a class="dashboard-nav-link active" href="#dashboard-overview-panel" data-dashboard-target="dashboard-overview-panel"><span class="dashboard-nav-icon">⌂</span> Панель</a>
             <a class="dashboard-nav-link" href="#edit" data-dashboard-target="edit"><span class="dashboard-nav-icon">◉</span> Профиль и видимость</a>
+            <a class="dashboard-nav-link" href="#builder" data-dashboard-target="builder"><span class="dashboard-nav-icon">☷</span> Конструктор</a>
             <a class="dashboard-nav-link" href="#appearance" data-dashboard-target="appearance"><span class="dashboard-nav-icon">◐</span> Оформление</a>
             <a class="dashboard-nav-link" href="#account-connections" data-dashboard-target="account-connections"><span class="dashboard-nav-icon">◈</span> Подключения</a>
         </div>
@@ -168,6 +182,7 @@
             <a class="btn-action" data-section="setup">Setup</a>
         </nav>
         </div>
+        <div id="profile-blocks"></div>
         <p id="bio" class="glass no-lift" hidden></p>
         <nav id="profile-social-links" class="actions" aria-label="Соцсети" hidden></nav>
         <section id="statsfm-widget" class="glass no-lift" hidden aria-label="stats.fm">
@@ -209,7 +224,46 @@
             </label>
             <fieldset class="field" id="social-links-editor"><legend class="field-label">Соцсети и сервисы</legend><p class="hint">Добавь до 9 публичных ссылок на свои профили. OAuth-подключения появятся отдельно.</p><div id="social-link-rows"></div><button class="btn-action" id="add-social-link" type="button">Добавить ссылку</button></fieldset>
             <label class="field"><input id="public-profile" type="checkbox" name="public" aria-describedby="visibility-help"> Открыть профиль и выбранные разделы по ссылке</label>
-            <p class="hint" id="visibility-help">Пока профиль закрыт, его не видят другие участники и гости. При публикации по ссылке видны имя, описание и ссылки. Для каждого раздела коллекций можно отдельно выбрать доступность; Spotify и stats.fm требуют отдельного согласия.</p>
+            <p class="hint" id="visibility-help">Пока профиль закрыт, его не видят другие участники и гости. После публикации гости увидят имя, оформление и выбранные блоки. Видимость каждого раздела коллекций можно настроить отдельно. Spotify и stats.fm включаются только с твоего согласия.</p>
+            <fieldset class="field" id="builder">
+                <legend class="field-label">Конструктор профиля</legend>
+                <p class="hint">Перетаскивай блоки за ⠿ или используй стрелки. Галочка разрешает показ гостям. Скрытие коллекций закроет и прямые ссылки на них.</p>
+                <ol id="block-list">
+                    <li data-block="collections">
+                        <span class="grip" aria-hidden="true">⠿</span>
+                        <label><input type="checkbox" id="show-collections" checked> Коллекции</label>
+                        <button type="button" data-step="-1" aria-label="Коллекции выше">↑</button>
+                        <button type="button" data-step="1" aria-label="Коллекции ниже">↓</button>
+                    </li>
+                    <li data-block="bio">
+                        <span class="grip" aria-hidden="true">⠿</span>
+                        <label><input type="checkbox" id="show-bio" checked> Описание</label>
+                        <button type="button" data-step="-1" aria-label="Описание выше">↑</button>
+                        <button type="button" data-step="1" aria-label="Описание ниже">↓</button>
+                    </li>
+                    <li data-block="links">
+                        <span class="grip" aria-hidden="true">⠿</span>
+                        <label><input type="checkbox" id="show-links" checked> Ссылки</label>
+                        <button type="button" data-step="-1" aria-label="Ссылки выше">↑</button>
+                        <button type="button" data-step="1" aria-label="Ссылки ниже">↓</button>
+                    </li>
+                    <li data-block="statsfm">
+                        <span class="grip" aria-hidden="true">⠿</span>
+                        <label><input type="checkbox" id="statsfm-public" name="statsfm_public"> stats.fm</label>
+                        <button type="button" data-step="-1" aria-label="stats.fm выше">↑</button>
+                        <button type="button" data-step="1" aria-label="stats.fm ниже">↓</button>
+                    </li>
+                    <li data-block="spotify">
+                        <span class="grip" aria-hidden="true">⠿</span>
+                        <label><input type="checkbox" id="spotify-public" name="spotify_public"> Spotify</label>
+                        <button type="button" data-step="-1" aria-label="Spotify выше">↑</button>
+                        <button type="button" data-step="1" aria-label="Spotify ниже">↓</button>
+                    </li>
+                </ol>
+                <p class="hint">Для Spotify нужно подключение, для stats.fm — открытый профиль. Пустые блоки не отображаются.</p>
+                <button type="button" class="btn-action" id="reset-order">Вернуть исходный порядок</button>
+                <p id="block-summary" class="hint" role="status"></p>
+            </fieldset>
             <fieldset class="field"><legend class="field-label">Разделы, доступные по ссылке</legend>
                 <button class="btn-action" type="button" id="hide-sections">Скрыть все коллекции</button>
                 <label class="field"><input type="checkbox" name="section_watchlist" checked> Watchlist</label>
@@ -218,9 +272,9 @@
                 <label class="field"><input type="checkbox" name="section_setup" checked> Setup</label>
             </fieldset>
             <fieldset class="field"><legend class="field-label">Порядок разделов</legend><p class="hint">Этот порядок будет виден на странице профиля и в панели.</p><ol id="section-order-list"></ol></fieldset>
-            <label class="field"><input type="checkbox" name="spotify_public" id="spotify-public"> Показывать Spotify-виджет на публичной странице</label>
+
             <label class="field"><span class="field-label">Профиль stats.fm</span><input class="kf-input" name="statsfm_user_id" id="statsfm-user-id" maxlength="300" placeholder="Имя, ID или https://stats.fm/user/…"><small class="hint">Профиль и статистика должны быть открыты в настройках приватности stats.fm.</small></label>
-            <label class="field"><input type="checkbox" name="statsfm_public" id="statsfm-public"> Показывать stats.fm-виджет на публичной странице</label>
+
             <div class="actions">
                 <button type="button" class="btn-action" id="toggle-draft" aria-expanded="false" aria-controls="draft-card">Предпросмотр черновика</button>
             </div>

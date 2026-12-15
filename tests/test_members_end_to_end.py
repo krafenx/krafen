@@ -181,6 +181,25 @@ try:
     assert a.put("/api/members/me", headers=origin,
                  json={"display_name": "Alpha Friend", "bio": "", "public": True,
                        "social_links": nine_links + [nine_links[0]], "public_sections": ["watchlist"]}).status_code == 422
+    order = ["links", "bio", "collections", "spotify", "statsfm"]
+    layout = {"order": order, "hidden": ["collections", "links", "bio"]}
+    settings = {"display_name": "Alpha", "public": True, "bio": "private bio",
+                "social_links": nine_links, "public_sections": ["watchlist"], "layout": layout}
+    for invalid in ({"order": ["bio"] * 5, "hidden": []}, {"order": order, "hidden": ["spotify"]}):
+        assert a.put("/api/members/me", headers=origin, json=dict(settings, layout=invalid)).status_code == 422
+    assert a.put("/api/members/me", headers=origin, json=settings).status_code == 200
+    assert a.get("/api/members/me/export").json()["export"]["profile"]["layout"] == layout
+    assert a.get("/alpha_friend/watchlist").status_code == 200
+    for visitor in (b, a_other):
+        data = visitor.get("/api/members/profile/alpha_friend").json()["member"]
+        assert not any(data[k] for k in ("block_order", "bio", "social_links", "visible_sections"))
+        for path in ("/alpha_friend/watchlist", "/api/members/alpha_friend/collections/watchlist",
+                     "/api/members/alpha_friend/spotify", "/api/members/alpha_friend/statsfm"):
+            assert visitor.get(path).status_code == 404
+    layout["hidden"] = []
+    assert a.put("/api/members/me", headers=origin, json=settings).status_code == 200
+    data = b.get("/api/members/profile/alpha_friend").json()["member"]
+    assert data["block_order"] == order[:3] and data["bio"] == "private bio"
     public_page = b.get("/alpha_friend/watchlist")
     assert public_page.status_code == 200, public_page.text[:200]
     assert 'data-member="alpha_friend"' in public_page.text

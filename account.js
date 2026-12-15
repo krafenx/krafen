@@ -57,7 +57,7 @@ function mode(register) {
 
 let dashboardAdminEnabled = false;
 function activateDashboard(target) {
-    const selected = document.getElementById(target);
+    const selected = document.getElementById(target === 'builder' ? 'edit' : target);
     if (!selected || !selected.hasAttribute('data-dashboard-panel')) return;
     if (selected.id === 'invites' && !dashboardAdminEnabled) return;
     for (const panel of document.querySelectorAll('[data-dashboard-panel]')) {
@@ -66,6 +66,8 @@ function activateDashboard(target) {
     for (const link of document.querySelectorAll('[data-dashboard-target]')) {
         link.classList.toggle('active', link.dataset.dashboardTarget === target);
     }
+    if (target === 'builder') byId('builder').scrollIntoView({ block: 'start' });
+    else if (target === 'edit') selected.scrollIntoView({ block: 'start' });
     history.replaceState(null, '', target === 'dashboard-overview-panel' ? '/dashboard' : '/dashboard#' + target);
 }
 for (const link of document.querySelectorAll('[data-dashboard-target]')) {
@@ -99,6 +101,7 @@ byId('edit').onsubmit = event => {
     event.preventDefault();
     const form = event.currentTarget;
     const body = Object.fromEntries(new FormData(form));
+    body.layout = readLayout();
     body.public = form.elements.public.checked;
     body.spotify_public = form.elements.spotify_public.checked;
     body.statsfm_public = form.elements.statsfm_public.checked;
@@ -292,7 +295,7 @@ byId('add-social-link').onclick = () => {
 async function loadStatsFmWidget(username) {
     const box = byId('statsfm-widget');
     try {
-        const response = await fetch(`/api/members/${encodeURIComponent(username)}/statsfm`, { cache: 'no-store' });
+        const response = await fetch(`/api/members/${encodeURIComponent(username)}/statsfm${new URLSearchParams(location.search).get('view') === 'guest' ? '?view=guest' : ''}`, { cache: 'no-store' });
         if (!response.ok) return;
         const data = await response.json();
         if (!data.connected) return;
@@ -330,7 +333,7 @@ async function loadStatsFmWidget(username) {
 async function loadSpotifyWidget(username) {
     const box = byId('spotify-widget');
     try {
-        const response = await fetch(`/api/members/${encodeURIComponent(username)}/spotify`, { cache: 'no-store' });
+        const response = await fetch(`/api/members/${encodeURIComponent(username)}/spotify${new URLSearchParams(location.search).get('view') === 'guest' ? '?view=guest' : ''}`, { cache: 'no-store' });
         if (!response.ok) return;
         const data = await response.json();
         if (!data.connected || !data.track) return;
@@ -366,6 +369,88 @@ function renderSocialLinks(links) {
     nav.hidden = !nav.children.length;
 }
 
+const blockList = byId('block-list');
+const defaultBlocks = [...blockList.children];
+const blockRows = new Map(defaultBlocks.map(row => [row.dataset.block, row]));
+
+function readLayout() {
+    return {
+        order: [...blockList.children].map(row => row.dataset.block),
+        hidden: ['collections', 'bio', 'links'].filter(key => !byId('show-' + key).checked)
+    };
+}
+
+function refreshBlocks() {
+    const labels = [];
+    for (const row of blockList.children) {
+        row.querySelector('[data-step="-1"]').disabled = !row.previousElementSibling;
+        row.querySelector('[data-step="1"]').disabled = !row.nextElementSibling;
+        if (row.querySelector('input').checked) labels.push(row.querySelector('label').textContent.trim());
+    }
+    byId('block-summary').textContent = (byId('public-profile').checked ? 'Порядок показа' : 'После публикации')
+        + ' · ' + (labels.join(' → ') || 'Все блоки скрыты');
+    byId('statsfm-user-id').required = byId('statsfm-public').checked;
+    updateDraft();
+}
+
+function loadLayout(layout) {
+    for (const key of layout.order) blockList.append(blockRows.get(key));
+    for (const key of ['collections', 'bio', 'links']) byId('show-' + key).checked = !layout.hidden.includes(key);
+    refreshBlocks();
+}
+
+byId('reset-order').onclick = () => {
+    blockList.append(...defaultBlocks);
+    refreshBlocks();
+};
+byId('public-profile').addEventListener('change', refreshBlocks);
+blockList.addEventListener('change', refreshBlocks);
+blockList.onclick = event => {
+    const button = event.target.closest('[data-step]');
+    if (!button) return;
+    const row = button.closest('li');
+    if (button.dataset.step === '-1') blockList.insertBefore(row, row.previousElementSibling);
+    else blockList.insertBefore(row.nextElementSibling, row);
+    refreshBlocks();
+    (button.disabled ? row.querySelector('button:enabled') : button).focus();
+};
+
+let drag;
+blockList.onpointerdown = event => {
+    if (!event.target.closest('.grip') || event.button !== 0 || drag) return;
+    const row = event.target.closest('li');
+    drag = { row, id: event.pointerId, before: row.nextElementSibling };
+    blockList.setPointerCapture(event.pointerId);
+    row.classList.add('moving');
+};
+blockList.onpointermove = event => {
+    if (event.pointerId !== drag?.id) return;
+    const { row } = drag;
+    const other = document.elementFromPoint(event.clientX, event.clientY)?.closest('[data-block]');
+    if (!other || other === row || other.parentElement !== blockList) return;
+    const bounds = other.getBoundingClientRect();
+    const down = row.offsetTop < other.offsetTop;
+    if ((event.clientY >= bounds.top + bounds.height / 2) !== down) return;
+    blockList.insertBefore(row, down ? other.nextElementSibling : other);
+    refreshBlocks();
+};
+function finishMove(event) {
+    if (event.pointerId !== drag?.id) return;
+    if (event.type === 'pointercancel') blockList.insertBefore(drag.row, drag.before);
+    drag.row.classList.remove('moving');
+    drag = null;
+    refreshBlocks();
+}
+blockList.onpointerup = blockList.onpointercancel = blockList.onlostpointercapture = finishMove;
+
+function arrangeProfile(member) {
+    const blocks = { collections: 'collections', bio: 'bio', links: 'profile-social-links',
+        spotify: 'spotify-widget', statsfm: 'statsfm-widget' };
+    const container = byId('profile-blocks');
+    for (const key of member.block_order) container.append(byId(blocks[key]));
+    if (!member.block_order.includes('collections')) byId('collections').hidden = true;
+}
+
 const SECTION_LABELS = { watchlist: 'Watchlist', gamelist: 'Gamelist', wishlist: 'Wishlist', setup: 'Setup' };
 function updateDraft() {
     if (byId('draft-card').hidden) return;
@@ -375,9 +460,9 @@ function updateDraft() {
         .filter(key => fields['section_' + key].checked)
         .map(key => SECTION_LABELS[key]);
     byId('draft-name').textContent = fields.display_name.value.trim();
-    byId('draft-bio').textContent = fields.bio.value.trim();
+    byId('draft-bio').textContent = byId('show-bio').checked ? fields.bio.value.trim() : '';
     byId('draft-visibility').textContent = fields.public.checked ? 'Открытый профиль' : 'Закрытый профиль · только для тебя';
-    byId('draft-sections').textContent = fields.public.checked && sections.length
+    byId('draft-sections').textContent = fields.public.checked && byId('show-collections').checked && sections.length
         ? sections.join(' · ') : 'Гости не увидят коллекции';
 }
 
@@ -610,7 +695,7 @@ function updateOverview(member) {
     byId('dashboard-welcome').textContent = 'С возвращением, ' + member.display_name + '.';
     document.title = 'Панель · ' + member.display_name;
     byId('dashboard-public-status').textContent = member.public ? 'Открыта' : 'Закрыта';
-    byId('dashboard-sections-count').textContent = (member.public ? member.public_sections.length : 0) + ' из 4';
+    byId('dashboard-sections-count').textContent = (member.public && !member.layout.hidden.includes('collections') ? member.public_sections.length : 0) + ' из 4';
     byId('dashboard-links-count').textContent = String(member.social_links.length);
     const username = member.username || byId('delete-account').dataset.username;
     showCollections(username, member.section_order, member.section_order);
@@ -650,6 +735,7 @@ async function load() {
         byId('handle').textContent = '/' + member.username;
         byId('bio').textContent = member.bio;
         byId('bio').hidden = !member.bio;
+        arrangeProfile(member);
         renderSocialLinks(member.social_links);
         if (member.spotify_public) loadSpotifyWidget(slug);
         if (member.statsfm_public) loadStatsFmWidget(slug);
@@ -680,6 +766,7 @@ async function load() {
         for (const section of ['watchlist', 'gamelist', 'wishlist', 'setup']) {
             form.elements['section_' + section].checked = (member.public_sections || []).includes(section);
         }
+        loadLayout(member.layout);
         renderSectionOrder(member.section_order || ['watchlist', 'gamelist', 'wishlist', 'setup']);
         byId('social-link-rows').replaceChildren();
         for (const link of member.social_links || []) addSocialLink(link);
@@ -692,7 +779,7 @@ async function load() {
         byId('preview').href = '/' + member.username;
         const requested = location.hash.slice(1);
         const panel = document.getElementById(requested);
-        activateDashboard(panel?.hasAttribute('data-dashboard-panel') && requested !== 'invites'
+        activateDashboard(requested === 'builder' || (panel?.hasAttribute('data-dashboard-panel') && requested !== 'invites')
             ? requested : 'dashboard-overview-panel');
         notice('');
     } else {

@@ -170,7 +170,28 @@ def profile_saved_sections(profile):
     return [name for name in order if name in stored]
 
 
+BLOCKS = ("collections", "bio", "links", "statsfm", "spotify")
+
+
+def normalize_layout(value):
+    if not isinstance(value, dict) or set(value) != {"order", "hidden"}:
+        raise HTTPException(422, "invalid_fields")
+    order, hidden = value["order"], value["hidden"]
+    if (not isinstance(order, list) or not isinstance(hidden, list)
+            or any(not isinstance(key, str) for key in order + hidden)
+            or len(order) != len(BLOCKS) or set(order) != set(BLOCKS)
+            or len(set(hidden)) != len(hidden) or not set(hidden) <= {"collections", "bio", "links"}):
+        raise HTTPException(422, "invalid_fields")
+    return value
+
+
+def saved_layout(row):
+    return json.loads(row["layout"]) or {"order": list(BLOCKS), "hidden": []}
+
+
 def profile_visible_sections(profile):
+    if not profile["editable"] and "collections" in saved_layout(profile)["hidden"]:
+        return []
     return profile_section_order(profile) if profile["editable"] else profile_saved_sections(profile)
 
 
@@ -442,6 +463,7 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
         member["social_links"] = json.loads(member.get("social_links") or "[]")
         member["public_sections"] = profile_saved_sections({"public_sections": member.get("public_sections"), "section_order": member.get("section_order")})
         member["section_order"] = profile_section_order(member)
+        member["layout"] = saved_layout(row)
         member["appearance"] = appearance
         return reply(member=member)
 
@@ -470,6 +492,7 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
         raw_links = body.get("social_links", [])
         spotify_public = body.get("spotify_public", False)
         statsfm_public = body.get("statsfm_public", False)
+        layout = json.dumps(normalize_layout(body["layout"])) if "layout" in body else None
         raw_sections = body.get("public_sections", list(SECTION_ORDER_DEFAULT))
         public_sections = _normalize_public_sections(raw_sections)
         section_order = _normalize_section_order(body.get("section_order", list(SECTION_ORDER_DEFAULT)))
@@ -493,7 +516,7 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
             row = current(conn, request)
             if not row:
                 raise HTTPException(401, "signed_out")
-            member_repository.edit_member(conn, row["id"], name, bio, body["public"], links_json, spotify_public, statsfm_user_id, statsfm_public, json.dumps(public_sections, separators=(",", ":")), json.dumps(section_order, separators=(",", ":")))
+            member_repository.edit_member(conn, row["id"], name, bio, body["public"], links_json, spotify_public, statsfm_user_id, statsfm_public, json.dumps(public_sections, separators=(",", ":")), json.dumps(section_order, separators=(",", ":")), layout)
         return reply(ok=True)
 
     @router.post("/me/password")
@@ -553,6 +576,7 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
             "schema_version": 1,
             "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "profile": {
+                "layout": saved_layout(member),
                 "appearance": appearance,
                 "username": member["username"],
                 "display_name": member["display_name"],
@@ -686,8 +710,19 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
                 appearance = json.loads(member_repository.appearance(conn, row["username"]))
         if not row:
             raise HTTPException(404, "missing")
-        return reply(member={"appearance": appearance, "username": row["username"], "display_name": row["display_name"], "bio": row["bio"],
-                             "social_links": json.loads(row["social_links"] or "[]"), "spotify_public": bool(row["spotify_public"]), "statsfm_public": bool(row["statsfm_public"]), "visible_sections": profile_visible_sections(row)})
+        layout = saved_layout(row)
+        hidden = set(layout["hidden"])
+        for provider in ("statsfm", "spotify"):
+            if not row[provider + "_public"]:
+                hidden.add(provider)
+        return reply(member={
+            "appearance": appearance, "username": row["username"], "display_name": row["display_name"],
+            "block_order": [key for key in layout["order"] if key not in hidden],
+            "bio": "" if "bio" in hidden else row["bio"],
+            "social_links": [] if "links" in hidden else json.loads(row["social_links"] or "[]"),
+            "spotify_public": bool(row["spotify_public"]), "statsfm_public": bool(row["statsfm_public"]),
+            "visible_sections": profile_visible_sections(row),
+        })
 
     @router.get("/{username}/collections/{name}")
     def read_collection(username: str, name: str, request: Request):

@@ -84,8 +84,28 @@ async function run() {
             await member.click('#edit button[type=submit]');
             assert.equal((await response).status(), 200);
         }
+        await member.click('[data-dashboard-target=builder]');
+        await member.locator('#block-list').scrollIntoViewIfNeeded();
+        const grip = await member.locator('[data-block=bio] .grip').boundingBox();
+        const first = await member.locator('[data-block=collections]').boundingBox();
+        await member.mouse.move(grip.x + 8, grip.y + 10);
+        await member.mouse.down();
+        await member.mouse.move(grip.x + 8, first.y + 10, { steps: 8 });
+        await member.mouse.up();
+        assert.equal(await member.locator('#block-list li').first().getAttribute('data-block'), 'bio');
+        await member.click('#reset-order');
+        await member.locator('[aria-label="Описание выше"]').press('Enter');
+        await member.uncheck('#show-links');
+        await member.uncheck('#show-collections');
+        await save();
+        assert.equal((await guest.request.get('/' + username + '/watchlist')).status(), 404);
+        await member.check('#show-collections');
         await save();
         await member.reload();
+        await member.waitForSelector('#block-list');
+        assert.equal(await member.isChecked('#show-links'), false);
+        assert.equal(await member.locator('#block-list li').first().getAttribute('data-block'), 'bio');
+        assert.ok(await member.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
         await member.waitForSelector('#edit');
         assert.equal(await member.inputValue('[name=display_name]'), 'Первый участник');
         assert.equal(await member.locator('#collections a:not([hidden])').count(), 4);
@@ -94,6 +114,7 @@ async function run() {
         await member.click('#guest-view');
         await member.waitForSelector('#collections a[data-section=watchlist]');
         assert.equal(await member.locator('#collections a:visible').count(), 1);
+        assert.equal(await member.locator('#profile-blocks > :visible').first().getAttribute('id'), 'bio');
         await member.waitForSelector('#profile-avatar');
         await member.waitForSelector('#profile-banner');
         assert.equal(await member.evaluate(() => getComputedStyle(document.body).backgroundImage.includes('data:image/jpeg')), true);

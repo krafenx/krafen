@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from krafen_app.repositories.collections_repository import ensure_columns
 
-MEMBER_FIELDS = "id, username, display_name, bio, public, public_sections, section_order, social_links, spotify_public, statsfm_user_id, statsfm_public"
+MEMBER_FIELDS = "id, username, display_name, bio, public, layout, public_sections, section_order, social_links, spotify_public, statsfm_user_id, statsfm_public"
 
 
 def init_schema(conn) -> None:
@@ -37,6 +37,7 @@ def init_schema(conn) -> None:
             provider TEXT NOT NULL, verifier TEXT NOT NULL, expires INTEGER NOT NULL
         );
     """)
+    ensure_columns(conn, "members", (("layout", "TEXT NOT NULL DEFAULT '{}'"),))
     ensure_columns(conn, "members", (("appearance", "TEXT NOT NULL DEFAULT '{}'"),))
     ensure_columns(conn, "members", (("collection_key", "TEXT"), ("suspended", "INTEGER NOT NULL DEFAULT 0"), ("public_sections", "TEXT NOT NULL DEFAULT '[\"watchlist\",\"gamelist\",\"wishlist\",\"setup\"]'"), ("section_order", "TEXT NOT NULL DEFAULT '[\"watchlist\",\"gamelist\",\"wishlist\",\"setup\"]'"), ("social_links", "TEXT NOT NULL DEFAULT '[]'"), ("spotify_public", "INTEGER NOT NULL DEFAULT 0"), ("statsfm_user_id", "TEXT NOT NULL DEFAULT ''"), ("statsfm_public", "INTEGER NOT NULL DEFAULT 0")))
     ensure_columns(conn, "member_invites", (
@@ -102,7 +103,7 @@ def current_member(conn, session_digest: bytes, now: int):
 
 def visible_profile(conn, viewer_id: int | None, username: str):
     return conn.execute(
-        "SELECT username, display_name, bio, public_sections, section_order, social_links, spotify_public, statsfm_user_id, statsfm_public, collection_key, id IS ? AS editable "
+        "SELECT username, display_name, bio, layout, public_sections, section_order, social_links, spotify_public, statsfm_user_id, statsfm_public, collection_key, id IS ? AS editable "
         "FROM members WHERE username=? AND suspended=0 AND (public=1 OR id=?)",
         (viewer_id, username.lower(), viewer_id),
     ).fetchone()
@@ -240,8 +241,8 @@ def save_appearance(conn, member_id, value):
     conn.execute("UPDATE members SET appearance=json_patch(appearance, ?) WHERE id=?", (value, member_id))
 
 
-def edit_member(conn, member_id: int, display_name: str, bio: str, is_public: bool, social_links: str = "[]", spotify_public: bool = False, statsfm_user_id: str = "", statsfm_public: bool = False, public_sections: str = "[]", section_order: str = "[]") -> None:
+def edit_member(conn, member_id: int, display_name: str, bio: str, is_public: bool, social_links: str = "[]", spotify_public: bool = False, statsfm_user_id: str = "", statsfm_public: bool = False, public_sections: str = "[]", section_order: str = "[]", layout: str | None = None) -> None:
     conn.execute(
-        "UPDATE members SET display_name=?, bio=?, public=?, public_sections=?, section_order=?, social_links=?, spotify_public=?, statsfm_user_id=?, statsfm_public=? WHERE id=?",
-        (display_name, bio, is_public, public_sections, section_order, social_links, spotify_public, statsfm_user_id, statsfm_public, member_id),
+        "UPDATE members SET display_name=?, bio=?, public=?, public_sections=?, section_order=?, social_links=?, spotify_public=?, statsfm_user_id=?, statsfm_public=?, layout=COALESCE(?, layout) WHERE id=?",
+        (display_name, bio, is_public, public_sections, section_order, social_links, spotify_public, statsfm_user_id, statsfm_public, layout, member_id),
     )
