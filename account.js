@@ -315,7 +315,15 @@ async function renderMembers() {
     }
 }
 
-const SOCIAL_SERVICES = ['Website', 'Discord', 'YouTube', 'GitHub', 'X', 'TikTok', 'Pinterest', 'Telegram', 'Bluesky', 'Kick', 'Spotify', 'Apple Music', 'SoundCloud', 'stats.fm', 'Last.fm'];
+const SOCIAL_SERVICES = ['Website', 'Discord', 'YouTube', 'GitHub', 'X', 'TikTok', 'Instagram', 'Steam', 'Pinterest', 'Telegram', 'Bluesky', 'Kick', 'Spotify', 'Apple Music', 'SoundCloud', 'stats.fm', 'Last.fm'];
+function renumberLinks() {
+    let count = 0;
+    for (const row of byId('social-link-rows').children) {
+        const num = row.querySelector('.link-preview .num');
+        if (num) num.textContent = row.querySelector('input[type=checkbox]').checked ? String(++count).padStart(2, '0') : '';
+    }
+}
+
 function addSocialLink(link = {}) {
     const row = document.createElement('div');
     row.className = 'social-link-row actions';
@@ -328,7 +336,7 @@ function addSocialLink(link = {}) {
     if (SOCIAL_SERVICES.includes(link.service)) select.value = link.service;
     const input = document.createElement('input'); input.className = 'kf-input'; input.type = 'url'; input.placeholder = 'https://…'; input.maxLength = 500; input.value = link.url || '';
     const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'btn-action'; remove.textContent = 'Убрать';
-    remove.onclick = () => row.remove();
+    remove.onclick = () => { row.remove(); renumberLinks(); };
     select.setAttribute('aria-label', 'Сервис');
     input.setAttribute('aria-label', 'Адрес ссылки');
     input.pattern = 'https://.+';
@@ -344,7 +352,7 @@ function addSocialLink(link = {}) {
     mode.className = 'kf-input';
     mode.dataset.mode = '';
     mode.setAttribute('aria-label', 'Вид ссылки');
-    mode.add(new Option('Кнопка', 'compact'));
+    mode.add(new Option('Карточка с краткой подписью', 'compact'));
     mode.add(new Option('Карточка с доменом', 'card'));
     mode.value = link.mode || 'compact';
     const visible = document.createElement('label');
@@ -361,6 +369,7 @@ function addSocialLink(link = {}) {
         move.onclick = () => {
             const neighbor = direction === -1 ? row.previousElementSibling : row.nextElementSibling;
             if (neighbor) row.parentNode.insertBefore(direction === -1 ? row : neighbor, direction === -1 ? neighbor : row);
+            renumberLinks();
             move.focus();
         };
         row.append(move);
@@ -375,13 +384,13 @@ function addSocialLink(link = {}) {
             const url = new URL(input.value);
             if (url.protocol !== 'https:' || !url.hostname) return;
             preview.hidden = false;
-            decorateLink(preview, { label: label.value.trim(), service: select.value, mode: mode.value }, url.hostname);
+            decorateLink(preview, { label: label.value.trim(), service: select.value, mode: mode.value }, url, 1);
         } catch { /* The browser reports invalid URLs on submit. */ }
     }
-    row.oninput = previewLink;
-    previewLink();
+    row.oninput = () => { previewLink(); renumberLinks(); };
     row.append(remove, preview);
     byId('social-link-rows').append(row);
+    row.oninput();
 }
 byId('add-social-link').onclick = () => {
     if (byId('social-link-rows').children.length >= 9) return notice('Можно добавить до 9 ссылок.', true);
@@ -453,24 +462,41 @@ async function loadSpotifyWidget(username) {
     } catch { /* profile is still usable if the music provider is unavailable */ }
 }
 
-function decorateLink(element, link, hostname) {
-    element.textContent = link.label || (link.service === 'Website' ? hostname : link.service);
-    element.title = hostname;
-    element.classList.toggle('link-card', link.mode === 'card');
-    if (link.mode === 'card') {
-        const domain = document.createElement('small');
-        domain.textContent = hostname + ' ↗';
-        element.append(domain);
-    }
+function decorateLink(anchor, link, url, number) {
+    anchor.replaceChildren();
+    anchor.classList.add('social-card');
+    anchor.title = url.hostname;
+    const host = url.hostname.replace(/^www[.]/, '');
+    const services = {
+        't.me':'Telegram', 'telegram.me':'Telegram', 'discord.com':'Discord', 'discord.gg':'Discord',
+        'youtube.com':'YouTube', 'youtu.be':'YouTube', 'instagram.com':'Instagram',
+        'tiktok.com':'TikTok', 'x.com':'X', 'twitter.com':'X', 'steamcommunity.com':'Steam'
+    };
+    const service = Object.hasOwn(services, host) ? services[host] : link.service;
+    const icons = byId('contact-icons').content;
+    const icon = icons.querySelector('[data-service="' + service + '"]') || icons.querySelector('[data-service="Website"]');
+    const title = link.label || (service === 'Website' ? host : service);
+    const descriptions = { Discord:'Личный профиль и чат', YouTube:'Видео и записи',
+        Instagram:'Фотографии и истории', TikTok:'Короткие видео', X:'Заметки и новости', Steam:'Игровой профиль' };
+    const handle = service === 'Telegram' && url.pathname.match(/^[/]([a-zA-Z0-9_]+)[/]?$/);
+    const caption = handle ? (/канал/i.test(title) ? 'Telegram-канал @' : 'Личные сообщения — @') + handle[1] : descriptions[service];
+    part(anchor, 'span', String(number).padStart(2, '0'), 'num');
+    anchor.append(icon.cloneNode(true));
+    part(anchor, 'div', title, 'name');
+    part(anchor, 'div', link.mode === 'card' || !services[host] ? host : caption || host, 'desc');
+    part(anchor, 'span', '›', 'chev');
 }
 
 function renderSocialLinks(links) {
     const nav = byId('profile-social-links'); nav.replaceChildren();
     for (const link of links || []) {
         if (!SOCIAL_SERVICES.includes(link.service) || !/^https:\/\//i.test(link.url)) continue;
-        const anchor = document.createElement('a'); anchor.className = 'btn-action'; anchor.href = link.url;
-        anchor.target = '_blank'; anchor.rel = 'noopener noreferrer';
-        decorateLink(anchor, link, anchor.hostname);
+        const anchor = document.createElement('a');
+        anchor.href = link.url;
+        anchor.className = 'social-card';
+        anchor.target = '_blank';
+        anchor.rel = 'noopener noreferrer';
+        decorateLink(anchor, link, anchor, nav.children.length + 1);
         nav.append(anchor);
     }
     nav.hidden = !nav.children.length;
@@ -1182,17 +1208,6 @@ function profileHome(member, preview) {
         link(actions, 'Коллекции', '#library', 'btn-primary');
     }
     if (!socials.hidden) {
-        for (const [i, anchor] of [...socials.children].entries()) {
-            if (!anchor.classList.contains('link-card')) continue;
-            const label = anchor.firstChild.textContent;
-            anchor.replaceChildren();
-            anchor.className = 'social-card';
-            part(anchor, 'span', String(i+1).padStart(2,'0'), 'num');
-            part(anchor, 'span', '↗', 'mono');
-            part(anchor, 'div', label, 'name');
-            part(anchor, 'div', anchor.hostname, 'desc');
-            part(anchor, 'span', '›', 'chev');
-        }
         link(actions, 'Контакты', '#socials', actions.children.length ? 'btn-ghost' : 'btn-primary');
     }
     const back = byId('back');
@@ -1207,8 +1222,17 @@ function profileHome(member, preview) {
         node.id = id;
         const ghost = part(node, 'div', '', 'ghost');
         ghost.setAttribute('aria-hidden', 'true');
-        const eyebrow = part(node, 'div', '', 'sec-eyebrow');
-        part(node, 'h2', title);
+        const header = part(node, 'div', '', 'reveal');
+        const eyebrow = part(header, 'div', '', 'sec-eyebrow');
+        part(header, 'h2', title);
+        if (id === 'socials') {
+            const telegram = [...socials.children].filter(a => a.querySelector('[data-service="Telegram"]'));
+            part(header, 'p', telegram.length >= 2 && telegram.some(a => /канал/i.test(a.textContent))
+                ? 'Личные сообщения, основной Telegram-канал и профили на площадках.'
+                : 'Ссылки на профили и способы связаться со мной.', 'sub');
+        } else if (id === 'library') {
+            part(header, 'p', 'Мои открытые списки и подборки.', 'sub');
+        }
         const grid = part(node, 'div', '', gridClass);
         sections.push({ node, label, ghost, eyebrow, grid });
         return grid;
@@ -1220,7 +1244,7 @@ function profileHome(member, preview) {
             const grid = block === collections
                 ? section('library', 'личные списки', 'Коллекции и разделы', 'social-grid')
                 : section('socials', 'на связи', 'Соцсети и контакты', 'social-grid');
-            block.className = 'social-grid';
+            block.className = block === socials ? 'social-grid-4 reveal' : 'social-grid reveal';
             grid.replaceWith(block);
             sections.at(-1).grid = block;
         } else {
@@ -1246,7 +1270,7 @@ function profileHome(member, preview) {
             if (node.hidden) continue;
             eyebrow.textContent = String(stops.length).padStart(2, '0') + ' / ' + label;
             ghost.textContent = String(stops.length + 1).padStart(2, '0');
-            stops.push([node, label]);
+            stops.push([node, node.id === 'socials' ? 'сети' : node.id === 'library' ? 'списки' : label]);
         }
         rail.hidden = cue.hidden = stops.length === 1;
         for (const [node, label] of stops) {
@@ -1257,6 +1281,8 @@ function profileHome(member, preview) {
         }
     }
     updateRail();
+    if (window.KrafenUI?.observeReveals) window.KrafenUI.observeReveals(container);
+    else container.querySelectorAll('.reveal').forEach(el => el.classList.add('visible'));
     const observerMusic = new MutationObserver(updateRail);
     for (const key of ['spotify-widget', 'statsfm-widget']) {
         observerMusic.observe(byId(key), { attributes:true, attributeFilter:['hidden'] });

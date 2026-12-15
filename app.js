@@ -1145,6 +1145,7 @@
 
     // Member pages share the visual layer without collection or admin handlers.
     if (document.currentScript?.hasAttribute('data-atmosphere-only')) {
+        window.KrafenUI = { observeReveals };
         onReady(() => {
             initDock();
             initMobileNav();

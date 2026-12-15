@@ -572,7 +572,7 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
                 raise HTTPException(422, "invalid_fields")
             service = link.get("service")
             url = link.get("url")
-            if not isinstance(service, str) or service not in {"Website", "Discord", "YouTube", "GitHub", "X", "TikTok", "Pinterest", "Telegram", "Bluesky", "Kick", "Spotify", "Apple Music", "SoundCloud", "stats.fm", "Last.fm"}:
+            if not isinstance(service, str) or service not in {"Website", "Discord", "YouTube", "GitHub", "X", "TikTok", "Instagram", "Steam", "Pinterest", "Telegram", "Bluesky", "Kick", "Spotify", "Apple Music", "SoundCloud", "stats.fm", "Last.fm"}:
                 raise HTTPException(422, "invalid_fields")
             label = link.get("label", "")
             if (not isinstance(label, str) or len(label) > 48 or link.get("mode", "compact") not in ("compact", "card")

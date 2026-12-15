@@ -246,6 +246,15 @@ async function run() {
         await member.fill('[data-label]', 'Моя музыка');
         await member.selectOption('[data-mode]', 'card');
         assert.match(await member.textContent('.link-preview'), /Моя музыка.*example.org/);
+        for (const [service, path] of [['Telegram','t.me/testuser'], ['Telegram','t.me/channel'],
+            ['Discord','discord.com/users/test'], ['YouTube','youtube.com/@test'],
+            ['Instagram','instagram.com/test'], ['TikTok','tiktok.com/@test'], ['X','x.com/test'], ['Steam','steamcommunity.com/id/test']]) {
+            await member.click('#add-social-link');
+            const row = member.locator('.social-link-row').last();
+            await row.locator('[aria-label="Сервис"]').selectOption(service);
+            await row.locator('input[type=url]').fill('https://' + path);
+            if (path === 't.me/channel') await row.locator('[data-label]').fill('Канал');
+        }
         await member.setViewportSize({ width: 320, height: 900 });
         assert.ok(await member.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'editor overflow');
         await save();
@@ -264,6 +273,34 @@ async function run() {
         assert.equal(await member.locator('.tag-list span').count(), 2);
         assert.equal(await member.locator('[data-widget=quote]').count(), 0);
         assert.match(await member.textContent('#socials .social-card'), /Моя музыка.*example.org/);
+        const contacts = member.locator('#socials .social-card');
+        assert.equal(await contacts.count(), 9);
+        assert.equal(await member.locator('#socials svg.ico').count(), 8);
+        assert.match(await contacts.nth(2).textContent(), /Канал.*@channel/);
+        const home = await member.context().newPage();
+        await home.goto('/', { waitUntil: 'domcontentloaded' });
+        await home.waitForSelector('#socials .social-card', { state:'attached', timeout:8000 });
+        const measure = page => page.evaluate(async () => {
+            await document.fonts.ready;
+            const metrics = {};
+            for (const selector of ['#socials', '#socials h2', '#socials .sub', '#socials .social-card', '#socials .name', '#socials .ico']) {
+                const style = getComputedStyle(document.querySelector(selector));
+                metrics[selector] = [style.fontFamily, style.fontSize, style.padding, style.width, style.borderRadius, style.minHeight];
+            }
+            return metrics;
+        });
+        for (const [width, columns] of [[1440,4], [981,4], [768,2], [390,1], [320,1]]) {
+            await member.setViewportSize({ width, height: 900 });
+            await home.setViewportSize({ width, height: 900 });
+            assert.deepEqual(await measure(member), await measure(home), 'homepage styles at ' + width);
+            const grid = await member.locator('#profile-social-links').evaluate(el => ({
+                columns: getComputedStyle(el).gridTemplateColumns.split(' ').length,
+                gap: getComputedStyle(el).gap,
+                overflow: document.documentElement.scrollWidth > innerWidth
+            }));
+            assert.deepEqual(grid, { columns, gap:'18px', overflow:false }, 'social grid at ' + width);
+        }
+        await home.close();
         assert.equal(await member.getAttribute('body', 'data-shape'), 'rounded');
         assert.equal(await member.getAttribute('body', 'data-font'), 'mono');
         assert.ok(await member.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'profile overflow');
