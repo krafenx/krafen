@@ -901,6 +901,7 @@ function paintStyle(root, prefix, style) {
     }
     for (const key of ['shape', 'font', 'align', 'density']) root.dataset[key] = style[key] || '';
     const shade = { dark: '#050509ce,#050509ef', light: '#05050980,#050509bb' }[style.shade] || '#05050999,#050509db';
+    root.classList.toggle('has-cover-background', !!style.background);
     root.style.backgroundImage = style.background
         ? 'linear-gradient(' + shade + '),url("' + style.background + '")' : '';
     for (const key of ['avatar', 'banner']) {
@@ -1200,7 +1201,7 @@ function profileHome(member, preview) {
     byId('member-dock').hidden = false;
     const status = inHero && document.querySelector('[data-widget=status]');
     if (status) {
-        const pill = part(inner, 'div', '', 'hero-status');
+        const pill = part(inner, 'span', '', 'hero-status');
         pill.dataset.widget = 'status';
         part(pill, 'span', '', 'dot');
         pill.append(member.widgets.status);
@@ -1222,6 +1223,14 @@ function profileHome(member, preview) {
     const bio = byId('bio');
     if (inHero && !bio.hidden) {
         bio.className = 'hero-tagline';
+        const words = bio.textContent.matchAll(/[\p{L}\p{N}_-]+/gu);
+        const match = Array.from(words).find(word => word[0].toLowerCase() === member.username);
+        if (match) {
+            const text = bio.textContent;
+            bio.textContent = text.slice(0, match.index);
+            part(bio, 'em', match[0]);
+            bio.append(text.slice(match.index + match[0].length));
+        }
         inner.append(bio);
     }
     inner.append(byId('public-awards'));
@@ -1278,7 +1287,8 @@ function profileHome(member, preview) {
         } else link(actions, 'Контакты', '#socials', actions.children.length ? 'btn-ghost' : 'btn-primary');
     }
     const back = byId('back');
-    nav(preview ? 'В кабинет' : 'Мой профиль', '/dashboard');
+    if (member.partner) nav(member.partner, '/' + member.partner);
+    nav(preview ? 'В кабинет' : 'Профиль', '/dashboard');
     back.hidden = true;
     const container = byId('profile-blocks');
     const parts = [...container.children];
@@ -1381,7 +1391,6 @@ function profileHome(member, preview) {
 function publicCommunity(member, preview) {
     const awardsBox = byId('public-awards');
     for (const key of member.badges) part(awardsBox, 'span', awards[key][0]);
-    if (member.partner) part(awardsBox, 'a', 'В паре с /' + member.partner).href = '/' + member.partner;
     awardsBox.hidden = !awardsBox.children.length;
     if (member.relationship) {
         const buttons = byId('profile-actions');

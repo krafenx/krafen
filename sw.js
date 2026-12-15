@@ -23,7 +23,7 @@ const LAZY_ASSETS = [
 ];
 const PRECACHE_ASSETS = [
     '/',
-    '/fonts.css?v=19',
+    '/fonts.css?v=19.1',
     '/style.css?v=19',
     '/home.css?v=1',
     '/app.js?v=19',
