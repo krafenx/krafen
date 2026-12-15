@@ -41,7 +41,34 @@ async function perform(button, action) {
     }
 }
 
+const pageTitles = {
+    login: ['00', 'Вход в кабинет', 'log', 'in'],
+    register: ['00', 'Регистрация по приглашению', 'sign', 'up'],
+    'dashboard-overview-panel': ['01', 'Личный кабинет', 'dash', 'board'],
+    edit: ['02', 'Профиль и видимость', 'pro', 'file'],
+    builder: ['03', 'Конструктор профиля', 'buil', 'der'],
+    appearance: ['04', 'Оформление страницы', 'sty', 'ling'],
+    community: ['05', 'Друзья и достижения', 'comm', 'unity'],
+    'account-connections': ['06', 'Подключения', 'connect', 'ions'],
+    'account-security': ['07', 'Безопасность и данные', 'secu', 'rity'],
+    invites: ['08', 'Участники и приглашения', 'mem', 'bers']
+};
+
+function showTitle(target) {
+    const [number, label, start, end] = pageTitles[target];
+    byId('page-number').textContent = number;
+    byId('handle').textContent = number + ' / ' + label;
+    const accent = document.createElement('span');
+    accent.className = 'grad';
+    accent.textContent = end;
+    byId('heading').replaceChildren(start, accent);
+    byId('dashboard-welcome').hidden = target !== 'dashboard-overview-panel';
+    document.title = label + ' · krafen';
+}
+
 function mode(register) {
+    document.body.classList.add('auth-mode');
+    showTitle(register ? 'register' : 'login');
     byId('invitation').hidden = byId('rules').hidden = !register;
     const fields = byId('auth').elements;
     fields.code.disabled = !register;
@@ -67,9 +94,18 @@ function activateDashboard(target) {
     for (const link of document.querySelectorAll('[data-dashboard-target]')) {
         link.classList.toggle('active', link.dataset.dashboardTarget === target);
     }
+    if (document.body.classList.contains('auth-mode')) byId('auth').hidden = target === 'invites';
+    showTitle(target);
+    const active = byId('dashboard-sidebar').querySelector('.active');
+    for (const link of byId('dashboard-sidebar').querySelectorAll('a')) {
+        if (link === active) link.setAttribute('aria-current', 'page');
+        else link.removeAttribute('aria-current');
+    }
+    active?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
     if (target === 'community') syncCommunity();
-    if (target === 'builder') byId('builder').scrollIntoView({ block: 'start' });
-    else if (target === 'edit') selected.scrollIntoView({ block: 'start' });
+    if (target === 'builder') selected.prepend(byId('builder'));
+    else if (target === 'edit') byId('visibility-help').after(byId('builder'));
+    window.scrollTo(0, 0);
     history.replaceState(null, '', target === 'dashboard-overview-panel' ? '/dashboard' : '/dashboard#' + target);
 }
 for (const link of document.querySelectorAll('[data-dashboard-target]')) {
@@ -83,7 +119,9 @@ window.addEventListener('hashchange', () => {
     const target = location.hash.slice(1);
     if (document.body.classList.contains('dashboard-mode') || (target === 'invites' && dashboardAdminEnabled)) {
         activateDashboard(target || 'dashboard-overview-panel');
-    } else if (!byId('auth').hidden) {
+    } else if (document.body.classList.contains('auth-mode')) {
+        byId('invites').hidden = true;
+        byId('auth').hidden = false;
         mode(target === 'register');
     }
 });
@@ -776,7 +814,7 @@ byId('copy-url').onclick = async () => {
     }
 };
 
-const defaultAccent = '#bcaaff';
+const defaultAccent = '#a31313';
 
 function paintStyle(root, prefix, style) {
     root.classList.add('styled-profile');
@@ -827,7 +865,7 @@ function setupAppearance(member) {
         status.textContent = '';
         preview();
     };
-    for (const color of [defaultAccent, '#79e0cb', '#ff96ae', '#ffbc68', '#8dc9ff', '#dedede']) {
+    for (const color of [defaultAccent, '#bcaaff', '#79e0cb', '#ff96ae', '#ffbc68', '#8dc9ff', '#dedede']) {
         const button = document.createElement('button');
         button.type = 'button';
         button.style.backgroundColor = color;
@@ -1094,7 +1132,7 @@ function updateOverview(member) {
     byId("sample-name").textContent = member.display_name;
     byId("sample-bio").textContent = member.bio;
     byId('dashboard-welcome').textContent = 'С возвращением, ' + member.display_name + '.';
-    document.title = 'Панель · ' + member.display_name;
+
     byId('dashboard-public-status').textContent = member.public ? (member.friends_only ? 'Для друзей' : 'Открыта') : 'Закрыта';
     byId('dashboard-sections-count').textContent = (member.public && !member.layout.hidden.includes('collections') ? member.public_sections.length : 0) + ' из 4';
     byId('dashboard-links-count').textContent = String(member.social_links.length);
@@ -1152,10 +1190,7 @@ async function load() {
         document.body.classList.add('dashboard-mode');
         byId('dashboard-sidebar').hidden = false;
         byId('dashboard-overview-cards').hidden = false;
-        byId('dashboard-nav').hidden = false;
-        byId('heading').textContent = 'Панель';
-        byId('dashboard-welcome').hidden = false;
-        byId('dashboard-sidebar-user').textContent = '/' + member.username;
+        showTitle('dashboard-overview-panel');
         setupAppearance(member);
         updateOverview(member);
         const form = byId('edit');
@@ -1193,7 +1228,6 @@ async function load() {
     if (admin?.ok && admin.profile === 'krafen') {
         byId('signup-link').textContent = location.host + '/dashboard#register';
         dashboardAdminEnabled = true;
-        byId('dashboard-admin-link').hidden = false;
         byId('dashboard-sidebar-admin').hidden = false;
         await renderInvites();
         await renderMembers();

@@ -3,13 +3,68 @@ const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 const { randomBytes } = require('node:crypto');
 
+async function verifyConcurrentEdits({ member, username }, errors) {
+    const second = await member.context().newPage();
+    second.setDefaultTimeout(7500);
+    second.on('pageerror', error => errors.push(error.message));
+    const cases = [
+        ['watchlist', { title: 'Title', type: 'movie', status: 'watched' }, '#review-text', '#review-save-btn', 'review'],
+        ['gamelist', { title: 'Title', status: 'completed' }, '#review-input', '#save-game-btn', 'review'],
+        ['wishlist', { title: 'Title', category: 'hardware', status: 'want' }, '#note-input', '#save-wish-btn', 'note'],
+        ['setup', { name: 'Title', group: 'pc', category: 'CPU' }, '#note-input', '#save-item-btn', 'note']
+    ];
+    for (const [name, seed, field, submit, key] of cases) {
+        const path = '/' + username + '/' + name;
+        const api = '/api/members/' + username + '/collections/' + name;
+        const read = async () => (await member.request.get(api)).json();
+        const original = await read();
+        assert.equal(original.items.length, 0);
+        const result = await member.request.put(api, {
+            headers: { Origin: new URL(member.url()).origin },
+            data: { revision: original.revision, items: [{ id: 'editor-test', ...seed }] }
+        });
+        assert.equal(result.status(), 200, name);
+        const row = 'body.is-admin article[data-id="editor-test"],body.is-admin .setup-card[data-id="editor-test"]';
+        async function open(tab) {
+            await tab.waitForSelector(row);
+            if (name === 'watchlist') {
+                await tab.hover('article[data-id="editor-test"]');
+                await tab.click('[data-card-action=review][data-id="editor-test"]');
+            } else await tab.locator(row).first().click();
+            await tab.waitForSelector(field);
+        }
+        await Promise.all([member, second].map(async tab => { await tab.goto(path); await open(tab); }));
+        await member.fill(field, 'first');
+        await member.click(submit);
+        await member.waitForSelector('#save-indicator.saved');
+        assert.equal((await read()).items[0][key], 'first', name);
+        await second.fill(field, 'second');
+        await second.click(submit);
+        await second.waitForSelector('.version-choice');
+        await second.route('**' + api, route => route.abort('failed'), { times: 1 });
+        await second.getByRole('button', { name: 'Моя версия', exact: true }).click();
+        await second.waitForSelector('#save-indicator.error');
+        assert.equal(await second.isVisible('#save-indicator.saved'), false);
+        assert.equal((await read()).items[0][key], 'first', name);
+        await second.click('#save-indicator + button');
+        await second.waitForSelector('#save-indicator.saved');
+        assert.equal((await read()).items[0][key], 'second', name);
+        await member.reload();
+        await open(member);
+        assert.equal(await member.inputValue(field), 'second', name);
+        console.log('Concurrent edit and retry passed', name);
+    }
+    await second.close();
+}
+
 async function run() {
     const base = new URL(process.env.KF_BASE).origin;
     assert.equal(new URL(base).hostname, '127.0.0.1');
     const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
     const errors = [];
     async function page(width) {
-        const tab = await browser.newPage({ baseURL: base, viewport: { width, height: 900 } });
+        const context = await browser.newContext({ baseURL: base, viewport: { width, height: 900 } });
+        const tab = await context.newPage();
         tab.setDefaultTimeout(6500);
         tab.on('pageerror', error => errors.push(error.message));
         return tab;
@@ -42,6 +97,16 @@ async function run() {
         }
 
         const [{ member, username }, other] = users;
+        await member.goto('/dashboard#appearance');
+        for (const width of [320, 768, 1440]) {
+            await member.setViewportSize({ width, height: 900 });
+            for (const target of ['edit', 'builder', 'appearance', 'community', 'account-connections', 'account-security', 'dashboard-overview-panel']) {
+                await member.click('.dashboard-nav-link[data-dashboard-target=' + target + ']');
+                await member.waitForSelector('#heading .grad');
+                assert.equal(await member.getAttribute('.dashboard-nav-link.active', 'data-dashboard-target'), target);
+                assert.ok(await member.evaluate(() => document.documentElement.scrollWidth <= innerWidth), target + ' overflow at ' + width);
+            }
+        }
         await member.goto('/dashboard#appearance');
         const png = await member.evaluate(() => {
             const canvas = document.createElement('canvas');
@@ -201,6 +266,7 @@ async function run() {
         await member.goto('/dashboard#edit');
         await member.waitForSelector('#auth');
         assert.equal(await member.isVisible('#edit'), false);
+        await verifyConcurrentEdits(other, errors);
         assert.deepEqual(errors, []);
         console.log('Passed invitations, registration, profile editing, visibility, logout and back navigation');
     } finally {

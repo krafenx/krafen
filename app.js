@@ -361,7 +361,7 @@
             })();
             schedule();
         }
-        setTimeout(lightning, 2500);
+        if (flash) setTimeout(lightning, 2500);
     }
 
     function initDock() {
@@ -1142,6 +1142,16 @@
             }
         },
     };
+
+    // Member pages share the visual layer without collection or admin handlers.
+    if (document.currentScript?.hasAttribute('data-atmosphere-only')) {
+        onReady(() => {
+            initDock();
+            initGrain();
+            initRain();
+        });
+        return;
+    }
 
     onReady(() => {
         initGrain();
