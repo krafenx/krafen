@@ -74,6 +74,15 @@ for (const link of document.querySelectorAll('[data-dashboard-target]')) {
     });
 }
 
+window.addEventListener('hashchange', () => {
+    const target = location.hash.slice(1);
+    if (document.body.classList.contains('dashboard-mode') || (target === 'invites' && dashboardAdminEnabled)) {
+        activateDashboard(target || 'dashboard-overview-panel');
+    } else if (!byId('auth').hidden) {
+        mode(target === 'register');
+    }
+});
+
 byId('login').onclick = () => mode(false);
 byId('register').onclick = () => mode(true);
 byId('auth').onsubmit = event => {
@@ -100,7 +109,8 @@ byId('edit').onsubmit = event => {
     })).filter(link => link.url);
     perform(form.querySelector('button[type="submit"]'), async () => {
         await api('me', 'PUT', body);
-        notice(body.public ? 'Профиль и коллекции доступны по ссылке.' : 'Профиль и коллекции видны только тебе.');
+        updateOverview(body);
+        notice(body.public ? 'Профиль и выбранные разделы доступны по ссылке.' : 'Профиль и коллекции видны только тебе.');
     });
 };
 
@@ -356,6 +366,32 @@ function renderSocialLinks(links) {
 }
 
 const SECTION_LABELS = { watchlist: 'Watchlist', gamelist: 'Gamelist', wishlist: 'Wishlist', setup: 'Setup' };
+function updateDraft() {
+    if (byId('draft-card').hidden) return;
+    const fields = byId('edit').elements;
+    const sections = [...byId('section-order-list').children]
+        .map(row => row.dataset.section)
+        .filter(key => fields['section_' + key].checked)
+        .map(key => SECTION_LABELS[key]);
+    byId('draft-name').textContent = fields.display_name.value.trim();
+    byId('draft-bio').textContent = fields.bio.value.trim();
+    byId('draft-visibility').textContent = fields.public.checked ? 'Открытый профиль' : 'Закрытый профиль · только для тебя';
+    byId('draft-sections').textContent = fields.public.checked && sections.length
+        ? sections.join(' · ') : 'Гости не увидят коллекции';
+}
+
+byId('edit').addEventListener('input', updateDraft);
+byId('toggle-draft').onclick = () => {
+    const card = byId('draft-card');
+    card.hidden = !card.hidden;
+    byId('toggle-draft').setAttribute('aria-expanded', String(!card.hidden));
+    updateDraft();
+};
+byId('hide-sections').onclick = () => {
+    for (const key of Object.keys(SECTION_LABELS)) byId('edit').elements['section_' + key].checked = false;
+    updateDraft();
+};
+
 function renderSectionOrder(order) {
     const list = byId('section-order-list'); list.replaceChildren();
     for (const section of order) {
@@ -382,6 +418,7 @@ byId('section-order-list').addEventListener('click', event => {
     if (button.dataset.move === 'up' && row.previousElementSibling) row.parentNode.insertBefore(row, row.previousElementSibling);
     if (button.dataset.move === 'down' && row.nextElementSibling) row.parentNode.insertBefore(row.nextElementSibling, row);
     renderSectionOrder([...byId('section-order-list').children].map(item => item.dataset.section));
+    updateDraft();
 });
 
 function showCollections(username, visibleSections = ['watchlist', 'gamelist', 'wishlist', 'setup'], sectionOrder = visibleSections) {
@@ -399,11 +436,53 @@ function showCollections(username, visibleSections = ['watchlist', 'gamelist', '
     nav.hidden = visibleCount === 0;
 }
 
+byId('copy-url').onclick = async () => {
+    try {
+        await navigator.clipboard.writeText(byId('profile-url').href);
+        byId('share-status').textContent = 'Ссылка скопирована.';
+    } catch {
+        byId('share-status').textContent = 'Скопируй адрес вручную через меню ссылки.';
+    }
+};
+
+function updateOverview(member) {
+    byId('dashboard-welcome').textContent = 'С возвращением, ' + member.display_name + '.';
+    document.title = 'Панель · ' + member.display_name;
+    byId('dashboard-public-status').textContent = member.public ? 'Открыта' : 'Закрыта';
+    byId('dashboard-sections-count').textContent = (member.public ? member.public_sections.length : 0) + ' из 4';
+    byId('dashboard-links-count').textContent = String(member.social_links.length);
+    const username = member.username || byId('delete-account').dataset.username;
+    showCollections(username, member.section_order, member.section_order);
+    byId('profile-guide').hidden = false;
+    const url = byId('profile-url');
+    url.href = '/' + username;
+    url.textContent = location.host + '/' + username;
+    byId('copy-url').hidden = !member.public;
+    byId('share-status').textContent = member.public
+        ? 'По ссылке видны только открытые разделы.' : 'Страница закрыта. Ссылка доступна только тебе.';
+    const steps = [
+        [member.display_name?.trim(), 'Укажи имя для профиля.'],
+        [member.bio?.trim(), 'Добавь пару строк о себе.'],
+        [member.social_links.length, 'Добавь ссылку на любимый сервис.']
+    ];
+    const done = steps.filter(([filled]) => filled).length;
+    byId('profile-progress').value = done;
+    byId('profile-percent').textContent = Math.round(done / steps.length * 100) + '%';
+    byId('profile-tip').textContent = steps.find(([filled]) => !filled)?.[1] || 'Профиль заполнен.';
+    byId('guest-view').hidden = !member.public;
+    byId('guest-view').href = '/' + username + '?view=guest';
+}
+
 async function load() {
+    const showInvites = location.hash === '#invites';
     const slug = location.pathname.split('/')[1].toLowerCase();
     if (!['account', 'account.html', 'dashboard'].includes(slug)) {
-        const { member } = await api('profile/' + encodeURIComponent(slug));
+        const preview = new URLSearchParams(location.search).get('view') === 'guest';
+        const { member } = await api('profile/' + encodeURIComponent(slug) + (preview ? '?view=guest' : ''));
         showCollections(member.username, member.visible_sections || [], member.visible_sections || []);
+        if (preview) {
+            for (const link of byId('collections').querySelectorAll('a')) link.search = '?view=guest';
+        }
         byId('heading').textContent = member.display_name;
         document.title = member.display_name + ' · krafen';
         byId('handle').textContent = '/' + member.username;
@@ -413,7 +492,7 @@ async function load() {
         if (member.spotify_public) loadSpotifyWidget(slug);
         if (member.statsfm_public) loadStatsFmWidget(slug);
         byId('back').href = '/dashboard';
-        byId('back').textContent = 'Мой профиль';
+        byId('back').textContent = preview ? 'Вернуться в кабинет' : 'Мой профиль';
         notice('');
         return;
     }
@@ -425,10 +504,9 @@ async function load() {
         byId('dashboard-overview-cards').hidden = false;
         byId('dashboard-nav').hidden = false;
         byId('heading').textContent = 'Панель';
-        byId('dashboard-welcome').textContent = `С возвращением, ${member.display_name}. Настройки профиля и аккаунта собраны здесь.`;
-        byId('dashboard-sidebar-user').textContent = '@' + member.username;
-        document.title = 'Панель · ' + member.display_name;
-        showCollections(member.username, member.public_sections || ['watchlist', 'gamelist', 'wishlist', 'setup'], member.section_order || ['watchlist', 'gamelist', 'wishlist', 'setup']);
+        byId('dashboard-welcome').hidden = false;
+        byId('dashboard-sidebar-user').textContent = '/' + member.username;
+        updateOverview(member);
         const form = byId('edit');
         form.elements.display_name.value = member.display_name;
         form.elements.bio.value = member.bio;
@@ -445,14 +523,14 @@ async function load() {
         const connections = await api('me/connections');
         const spotifyConnection = connections.connections.find(item => item.provider === 'spotify');
         byId('connection-status').textContent = spotifyConnection ? `Spotify подключён: ${spotifyConnection.account_name}` : 'Spotify не подключён.';
-        byId('dashboard-public-status').textContent = member.public ? 'Открыта' : 'Закрыта';
-        byId('dashboard-sections-count').textContent = `${(member.public_sections || []).length} из 4`;
-        byId('dashboard-links-count').textContent = String((member.social_links || []).length);
         byId('dashboard-connections-count').textContent = String(connections.connections.length);
         byId('delete-account').dataset.username = member.username;
         byId('handle').textContent = '/' + member.username;
         byId('preview').href = '/' + member.username;
-        activateDashboard('dashboard-overview-panel');
+        const requested = location.hash.slice(1);
+        const panel = document.getElementById(requested);
+        activateDashboard(panel?.hasAttribute('data-dashboard-panel') && requested !== 'invites'
+            ? requested : 'dashboard-overview-panel');
         notice('');
     } else {
         mode(location.hash === '#register');
@@ -467,8 +545,8 @@ async function load() {
         await renderInvites();
         await renderMembers();
         await renderAlphaMetrics();
-        if (location.hash === '#invites') activateDashboard('invites');
-    } else if (location.hash === '#invites') {
+        if (showInvites) activateDashboard('invites');
+    } else if (showInvites) {
         notice('Приглашения доступны владельцу сайта после входа в админку.');
     }
 }

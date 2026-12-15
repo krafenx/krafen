@@ -91,7 +91,8 @@ def _member_spotify_track(item, playing):
 
 
 def visible_profile(conn, request, username):
-    viewer = current(conn, request)
+    preview = request.method in ("GET", "HEAD") and request.query_params.get("view") == "guest"
+    viewer = None if preview else current(conn, request)
     viewer_id = viewer["id"] if viewer else None
     return member_repository.visible_profile(conn, viewer_id, username)
 

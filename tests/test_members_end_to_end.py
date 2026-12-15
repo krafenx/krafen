@@ -128,6 +128,21 @@ try:
         assert a.put(f"/api/members/beta_friend/collections/{name}", headers=origin,
                      json={"revision": 1, "items": []}).status_code == 401
 
+    # Check guest, other member and owner for each state, including re-closing.
+    for published in (False, True, False):
+        updated = a.put("/api/members/me", headers=origin,
+                        json={"display_name": "Alpha", "public": published})
+        assert updated.status_code == 200
+        for name in collections:
+            url = f"/api/members/alpha_friend/collections/{name}"
+            assert a.get(url).status_code == 200
+            assert a.get(url + "?view=guest").status_code == (200 if published else 404)
+            for visitor in (b, a_other):
+                expected = 200 if published else 404
+                assert visitor.get(url).status_code == expected
+                assert visitor.get(f"/alpha_friend/{name}").status_code == expected
+                assert visitor.put(url, headers=origin, json={"revision": 1, "items": []}).status_code == 401
+
     # Public profiles are read-only to other sessions, and become inaccessible again when closed.
     a.put("/api/members/me", headers=origin,
           json={"display_name": "Alpha Friend", "bio": "", "public": True,

@@ -56,7 +56,9 @@
 
     function profileFetch(url, options = {}) {
         if (member && url.startsWith('/api/') && collectionPath.test(url.slice(4))) {
-            return fetch('/api/members/' + member + '/collections' + url.slice(4), {
+            const preview = new URLSearchParams(location.search).get('view') === 'guest';
+            const suffix = preview ? '?view=guest' : '';
+            return fetch('/api/members/' + member + '/collections' + url.slice(4) + suffix, {
                 ...options, credentials: 'same-origin', cache: 'no-store'
             });
         }
@@ -703,10 +705,14 @@
     function memberEditor(onChange) {
         let editing = false;
         const home = '/' + member;
+        const guestView = new URLSearchParams(location.search).get('view') === 'guest' ? '?view=guest' : '';
+        const visible = document.documentElement.dataset.sections.split(',');
         document.querySelectorAll('.topnav .links a, .mobile-nav a').forEach(link => {
-            if (collectionPath.test(link.pathname)) link.href = home + link.pathname;
-            else if (link.pathname === '/') {
-                link.href = home;
+            if (collectionPath.test(link.pathname)) {
+                if (!visible.includes(link.pathname.slice(1))) link.remove();
+                else link.href = home + link.pathname + guestView;
+            } else if (link.pathname === '/') {
+                link.href = home + guestView;
                 link.textContent = 'Профиль';
             } else if (link.pathname === '/danonsha') {
                 link.href = '/dashboard';

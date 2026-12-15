@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sqlite3
+from contextlib import closing
 import tempfile
 from pathlib import Path
 
@@ -15,7 +16,7 @@ DATABASES = ("auth.db", "krafen.db")
 
 
 def _verify_database(path: Path) -> None:
-    with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30) as db:
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
         result = db.execute("PRAGMA integrity_check").fetchone()[0]
     if result != "ok":
         raise sqlite3.DatabaseError(f"Integrity check failed for {path.name}: {result}")

@@ -13,8 +13,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      DATA_DIR: ${{ runner.temp }}/krafen-data
-      RECORD_DIR: ${{ runner.temp }}/krafen-vods
       ENV_SYNC: "0"
       AUTO_UPDATE: "0"
       KRAFEN_AUTO_UPDATE: "0"
@@ -27,6 +25,10 @@ jobs:
       ADMIN_PASSWORD: "ci-main-password"
       ADMIN_PASSWORD_DANONSHA: "ci-danonsha-password"
     steps:
+      - name: Set isolated data directories
+        run: |
+          echo "DATA_DIR=$RUNNER_TEMP/krafen-data" >> "$GITHUB_ENV"
+          echo "RECORD_DIR=$RUNNER_TEMP/krafen-vods" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
@@ -68,7 +70,9 @@ jobs:
           KF_BASE: http://127.0.0.1:8765
           KF_PASSWORD: ci-main-password
           KF_DANONSHA: ci-danonsha-password
-        run: npm run test:pages
+        run: |
+          npm run test:pages
+          node tests/member-ui.cjs
       - name: Stop isolated app
         if: always()
         run: |

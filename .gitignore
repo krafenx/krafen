@@ -54,6 +54,5 @@ Thumbs.db
 
 # Node (тесты используют jsdom)
 node_modules/
-package-lock.json
 
 .visual-results/

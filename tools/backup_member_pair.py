@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import sqlite3
+from contextlib import closing
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,7 +45,10 @@ def create_snapshot(data_dir: Path, backup_root: Path, project_root: Path) -> Pa
             if not src.is_file():
                 raise FileNotFoundError(f"Missing database: {src}")
             dst = temp / name
-            with sqlite3.connect(src.resolve().as_uri() + "?mode=ro", uri=True, timeout=30) as db_in, sqlite3.connect(dst) as db_out:
+            with (
+                closing(sqlite3.connect(src.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)) as db_in,
+                closing(sqlite3.connect(dst)) as db_out,
+            ):
                 check = db_in.execute("PRAGMA integrity_check").fetchone()[0]
                 if check != "ok":
                     raise sqlite3.DatabaseError(f"Integrity check failed for {name}: {check}")

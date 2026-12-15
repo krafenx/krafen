@@ -166,7 +166,7 @@ python restore_backup.py "D:\Backups\krafen.zip" "D:\Restore\krafen-check"
 ### Тесты
 
 ```bash
-npm install jsdom
+npm ci
 node tests/pages.test.js http://127.0.0.1:8080 <пароль>            # основной профиль
 KF_DANONSHA=<пароль> node tests/pages.test.js http://127.0.0.1:8080 <пароль>   # + профиль
 ```
@@ -174,7 +174,7 @@ KF_DANONSHA=<пароль> node tests/pages.test.js http://127.0.0.1:8080 <па�
 SEO-проверки выполняются отдельно, с временной базой данных:
 
 ```bash
-python -m pip install -r requirements.txt httpx
+python -m pip install -r requirements-ci.txt
 python -m unittest discover -s tests -p 'test_seo.py'
 ```
 

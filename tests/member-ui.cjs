@@ -1,0 +1,103 @@
+// Runs only against a disposable local server with its own DATA_DIR.
+const { chromium } = require('playwright');
+const assert = require('node:assert/strict');
+const { randomBytes } = require('node:crypto');
+
+async function run() {
+    const base = new URL(process.env.KF_BASE).origin;
+    assert.equal(new URL(base).hostname, '127.0.0.1');
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
+    const errors = [];
+    async function page(width) {
+        const tab = await browser.newPage({ baseURL: base, viewport: { width, height: 900 } });
+        tab.setDefaultTimeout(6500);
+        tab.on('pageerror', error => errors.push(error.message));
+        return tab;
+    }
+    try {
+        const owner = await page(1440);
+        const login = await owner.request.post('/api/admin', {
+            headers: { Origin: base }, data: { login: 'krafen', password: process.env.KF_PASSWORD }
+        });
+        assert.equal(login.status(), 200);
+        await owner.goto('/dashboard#invites');
+        const guest = await page(375);
+        const users = [];
+        for (const width of [375, 1440]) {
+            const member = await page(width);
+            const username = 'alpha_' + randomBytes(5).toString('hex');
+            const prior = await owner.textContent('#code');
+            await owner.click('#issue');
+            await owner.waitForFunction(old => document.querySelector('#code').textContent !== old, prior);
+            await member.goto('/dashboard#register');
+            await member.fill('[name=code]', await owner.textContent('#code'));
+            await member.fill('#auth [name=username]', username);
+            await member.fill('#auth [name=password]', randomBytes(18).toString('hex'));
+            await member.press('#auth [name=password]', 'Enter');
+            await member.waitForSelector('#dashboard-overview-cards');
+            assert.equal((await guest.request.get('/' + username)).status(), 404);
+            assert.equal(await member.isVisible('#copy-url'), false);
+            assert.equal(await member.getAttribute('#profile-url', 'href'), '/' + username);
+            users.push({ member, username });
+        }
+
+        const [{ member, username }, other] = users;
+        await member.goto('/dashboard#edit');
+        await member.fill('[name=display_name]', 'Первый участник');
+        await member.fill('[name=bio]', 'Тестовое описание');
+        await member.check('#public-profile');
+        await member.click('#toggle-draft');
+        await member.click('#hide-sections');
+        assert.equal(await member.textContent('#draft-sections'), 'Гости не увидят коллекции');
+        await member.check('[name=section_watchlist]');
+        assert.equal(await member.textContent('#draft-sections'), 'Watchlist');
+        assert.equal((await guest.request.get('/' + username)).status(), 404);
+        async function save() {
+            const response = member.waitForResponse(r => r.url().endsWith('/api/members/me') && r.request().method() === 'PUT');
+            await member.click('#edit button[type=submit]');
+            assert.equal((await response).status(), 200);
+        }
+        await save();
+        await member.reload();
+        await member.waitForSelector('#edit');
+        assert.equal(await member.inputValue('[name=display_name]'), 'Первый участник');
+        assert.equal(await member.locator('#collections a:not([hidden])').count(), 4);
+        assert.equal(await member.getAttribute('#copy-url', 'hidden'), null);
+        assert.equal(await member.textContent('#profile-percent'), '67%');
+        await member.click('#guest-view');
+        await member.waitForSelector('#collections a[data-section=watchlist]');
+        assert.equal(await member.locator('#collections a:visible').count(), 1);
+        await member.click('#collections a[data-section=watchlist]');
+        await member.waitForSelector('#stats-row .watching');
+        assert.equal(await member.isVisible('#add-btn'), false);
+        assert.equal(await member.locator('.links a[href*="/setup"]').count(), 0);
+        await member.goto('/dashboard#edit');
+        for (const visitor of [other.member, guest]) {
+            await visitor.goto('/' + username);
+            await visitor.waitForSelector('#collections a[data-section=watchlist]');
+            assert.equal(await visitor.locator('#collections a:visible').count(), 1);
+            await visitor.click('#collections a[data-section=watchlist]');
+            await visitor.waitForSelector('#stats-row .watching');
+            assert.equal(await visitor.isVisible('#add-btn'), false);
+            assert.equal((await visitor.request.get('/' + username + '/setup')).status(), 404);
+        }
+        await member.uncheck('#public-profile');
+        await save();
+        assert.equal((await guest.request.get('/' + username + '/watchlist')).status(), 404);
+        await member.click('#logout');
+        await member.waitForSelector('#auth');
+        // Back returns to the preview of the now-private Watchlist.
+        const back = await member.goBack();
+        assert.equal(back.status(), 404);
+        assert.equal(await member.isVisible('#add-btn'), false);
+        await member.goto('/dashboard#edit');
+        await member.waitForSelector('#auth');
+        assert.equal(await member.isVisible('#edit'), false);
+        assert.deepEqual(errors, []);
+        console.log('Passed invitations, registration, profile editing, visibility, logout and back navigation');
+    } finally {
+        await browser.close();
+    }
+}
+
+run().catch(error => { console.error(error); process.exitCode = 1; });

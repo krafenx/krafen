@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,7 +26,7 @@ class MemberPairBackupTests(unittest.TestCase):
         self.data.mkdir(parents=True)
         self.backups.mkdir()
         for name, label in (("auth.db", "member"), ("krafen.db", "collection")):
-            with sqlite3.connect(self.data / name) as db:
+            with closing(sqlite3.connect(self.data / name)) as db, db:
                 db.execute("CREATE TABLE sample (value TEXT NOT NULL)")
                 db.execute("INSERT INTO sample VALUES (?)", (label,))
 
@@ -37,11 +39,13 @@ class MemberPairBackupTests(unittest.TestCase):
         for name, label in (("auth.db", "member"), ("krafen.db", "collection")):
             path = output / name
             self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), manifest["files"][name]["sha256"])
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
                 self.assertEqual(db.execute("SELECT value FROM sample").fetchone()[0], label)
-        self.assertEqual(output.stat().st_mode & 0o777, 0o700)
-        self.assertEqual((output / "auth.db").stat().st_mode & 0o777, 0o600)
+        # Windows uses inherited ACLs, not POSIX permission bits.
+        if os.name == "posix":
+            self.assertEqual(output.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((output / "auth.db").stat().st_mode & 0o777, 0o600)
 
     def test_restore_roundtrip_to_new_data_directory(self) -> None:
         snapshot = create_snapshot(self.data, self.backups, self.project)
@@ -50,9 +54,10 @@ class MemberPairBackupTests(unittest.TestCase):
         restored = restore_snapshot(snapshot, restore_parent / "restored-data", self.project)
         self.assertEqual({path.name for path in restored.iterdir()}, {"auth.db", "krafen.db"})
         for name in ("auth.db", "krafen.db"):
-            with sqlite3.connect(restored / name) as db:
+            with closing(sqlite3.connect(restored / name)) as db, db:
                 self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
-        self.assertEqual(restored.stat().st_mode & 0o777, 0o700)
+        if os.name == "posix":
+            self.assertEqual(restored.stat().st_mode & 0o777, 0o700)
         with self.assertRaises(FileExistsError):
             restore_snapshot(snapshot, restored, self.project)
 
@@ -69,7 +74,7 @@ class MemberPairBackupTests(unittest.TestCase):
 
     def test_member_invite_schema_migrates_existing_rows(self) -> None:
         path = self.data / "legacy-auth.db"
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("CREATE TABLE members (id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL, bio TEXT NOT NULL DEFAULT '', public INTEGER NOT NULL DEFAULT 0, salt BLOB NOT NULL, password_hash BLOB NOT NULL)")
             db.execute("CREATE TABLE member_invites (digest BLOB PRIMARY KEY, expires INTEGER NOT NULL)")
