@@ -3346,6 +3346,8 @@ def twitch(request: Request, login: str = TWITCH_CHANNEL) -> JSONResponse:
     rate_limit(request, "twitch", 60, 60)
     clean_login = re.sub(r"[^A-Za-z0-9_]", "", text(login, 40)) or TWITCH_CHANNEL
     status_code, payload = twitch_status(clean_login)
+    if isinstance(payload, dict) and clean_login.lower() in {TWITCH_CHANNEL.lower(), RECORDER_CHANNEL.lower()}:
+        payload = {**payload, "pushChannel": clean_login.lower()}
     return j(payload, status_code)
 
 

@@ -233,8 +233,45 @@ def valid_widget(key, value):
     return text(value, 100 if key == "status" else 280)
 
 
+HOME_FIELDS = {
+    "twitch": 40, "discord": 40, "birthday": 5, "friend": 32, "description": 100,
+    "wrapped": 500, "liveText": 180, "transfer": 240, "bot": 500,
+    **{coin: 128 for coin in ("TON", "BTC", "ETH", "TRX")},
+    **{f"label{i}": 32 for i in range(5)}, **{f"url{i}": 500 for i in range(5)},
+}
+
+
+def valid_home(home):
+    if not isinstance(home, dict) or type(home.get("enabled")) is not bool:
+        return False
+    for key, value in home.items():
+        if key == "enabled":
+            continue
+        if key not in HOME_FIELDS or not isinstance(value, str) or not 0 < len(value) <= HOME_FIELDS[key]:
+            return False
+        if key in {"twitch", "discord", "friend"}:
+            if not re.fullmatch(r"[a-zA-Z0-9_]+" if key == "twitch" else r"[a-zA-Z0-9_-]+", value):
+                return False
+        if key == "birthday":
+            try:
+                date.fromisoformat("2000-" + value)
+            except ValueError:
+                return False
+        if key.startswith("url") or key in {"wrapped", "bot"}:
+            try:
+                parsed = urlparse(value)
+                if (not value.startswith("https://") or not parsed.hostname or parsed.username is not None
+                        or parsed.port == 0 or re.search(r"[\s\\]", value)):
+                    return False
+            except ValueError:
+                return False
+    return all((f"label{i}" in home) == (f"url{i}" in home) for i in range(5))
+
+
 def normalize_layout(value):
-    if not isinstance(value, dict) or set(value) not in ({"order", "hidden"}, {"order", "hidden", "widgets"}):
+    if (not isinstance(value, dict) or not {"order", "hidden"} <= set(value)
+            or set(value) - {"order", "hidden", "widgets", "home"}
+            or ("home" in value and not valid_home(value["home"]))):
         raise HTTPException(422, "invalid_fields")
     widgets = value.get("widgets", {})
     if not isinstance(widgets, dict) or not set(widgets) <= WIDGETS or not all(
@@ -856,6 +893,7 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
                 hidden.add(provider)
         return reply(member={
             "appearance": appearance, "username": row["username"], "display_name": row["display_name"],
+            **({"home": layout["home"]} if layout.get("home", {}).get("enabled") else {}),
             "widgets": {key: item for key, item in layout.get("widgets", {}).items() if key not in hidden},
             "relationship": relation, "partner": partner,
             "badges": [key for key in selected if key in earned],

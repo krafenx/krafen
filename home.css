@@ -97,3 +97,81 @@
 @media (max-width: 400px) {
     .mini-grid { grid-template-columns: 1fr; gap: 10px; }
 }
+
+/* Twitch & Discord внутри карточек */
+.avatar {
+    width: 48px; height: 48px; border-radius: 13px; object-fit: cover;
+    border: 1px solid rgba(255, 255, 255, .12); flex-shrink: 0;
+    background: rgba(255, 255, 255, .04);
+}
+.twitch-title { font-size: 13px; color: var(--silver-bright); line-height: 1.65; }
+.twitch-meta { font-size: 11px; color: var(--silver-dim); letter-spacing: .04em; }
+
+.stat-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.stat-cell {
+    padding: 13px 16px; border-radius: 13px;
+    background: rgba(255, 255, 255, .025);
+    border: 1px solid rgba(255, 255, 255, .07);
+}
+.stat-cell span { display: block; font-size: 9px; letter-spacing: .2em; text-transform: uppercase; color: var(--silver-dim); }
+.stat-cell strong { display: block; margin-top: 6px; font-family: var(--font-mono); font-size: 16px; color: #fff; }
+
+/* Крипто-строки и донаты */
+.crypto-list { display: flex; flex-direction: column; gap: 10px; margin-top: 18px; }
+.crypto-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 11px 14px; border-radius: 12px;
+    background: rgba(255, 255, 255, .025);
+    border: 1px solid rgba(255, 255, 255, .07);
+    transition: border-color .3s var(--ease), background .3s var(--ease);
+}
+.crypto-row:hover { border-color: rgba(163, 19, 19, .4); background: rgba(124, 10, 10, .06); }
+.crypto-tag {
+    font-family: var(--font-mono); font-size: 10px; font-weight: 700;
+    letter-spacing: .12em; color: var(--crimson-bright); width: 38px; flex-shrink: 0;
+}
+.crypto-addr {
+    font-family: var(--font-mono); font-size: 12px; color: var(--silver-bright);
+    min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.copy-btn {
+    padding: 6px 12px; border-radius: 999px;
+    border: 1px solid rgba(160, 160, 160, .2);
+    background: rgba(255, 255, 255, .04);
+    color: var(--silver); font-family: var(--font-sans);
+    font-size: 9px; letter-spacing: .16em; text-transform: uppercase;
+    cursor: pointer; flex-shrink: 0; transition: all .25s var(--ease);
+}
+.copy-btn:hover { color: #fff; border-color: rgba(163, 19, 19, .6); background: rgba(124, 10, 10, .25); }
+
+.donate-pills { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+.hint-link { position: relative; }
+.hint-tooltip {
+    position: absolute; left: 50%; bottom: calc(100% + 10px); z-index: 30;
+    transform: translateX(-50%) translateY(4px);
+    width: max-content; max-width: min(250px, 84vw);
+    padding: 8px 12px; border-radius: 10px;
+    background: rgba(10, 10, 14, .96); border: 1px solid var(--glass-border);
+    color: var(--silver); font-size: 11px; letter-spacing: .03em; text-transform: none;
+    text-align: center; white-space: normal; opacity: 0; pointer-events: none;
+    box-shadow: 0 14px 34px rgba(0, 0, 0, .75);
+    transition: opacity .2s var(--ease), transform .2s var(--ease);
+}
+.hint-link:hover .hint-tooltip { opacity: 1; transform: translateX(-50%) translateY(0); }
+@media (hover:none), (max-width:620px) {
+    .hint-tooltip { display:none; }
+}
+
+@media (max-width: 620px) {
+    .crypto-row { gap: 8px; padding: 10px 12px; flex-wrap: wrap; }
+    .crypto-row .crypto-addr { order: 1; flex: 1 0 100%; white-space: normal; overflow-wrap: anywhere; }
+    .crypto-row .copy-btn { margin-left: auto; }
+    .copy-btn { padding: 6px 10px; letter-spacing: .12em; }
+}
+@media (max-width: 400px) {
+    .stat-pair { grid-template-columns: 1fr; }
+}
+
+/* These cards only translate. Avoid rounding each card on a separate 3D layer. */
+main .section .social-card, main .section .glass { backface-visibility:visible; }
+footer.site details { transform:translateZ(0); }

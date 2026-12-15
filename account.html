@@ -11,7 +11,7 @@
     <link rel="preload" href="/fonts/manrope-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="stylesheet" href="/fonts.css?v=19.1">
     <link rel="stylesheet" href="/style.css?v=19">
-    <link rel="stylesheet" href="/home.css?v=1">
+    <link rel="stylesheet" href="/home.css?v=19">
     <style nonce="__CSP_NONCE__">
         [hidden] { display: none !important; }
         .page-section { max-width: 760px; margin: auto; }
@@ -183,7 +183,7 @@
         #visits-chart { border-bottom:1px solid var(--line); }
         .social-tile strong { font-family:var(--font-heading); font-weight:400; }
         #contacts .social-tile + .social-tile { margin-top:10px; }
-        #contacts a, #public-awards a, #profile-blocks a:not(.btn-action) { color:var(--silver-bright); text-underline-offset:4px; }
+        #contacts a, #public-awards a, #profile-blocks a:not(.btn-action,.btn-primary) { color:var(--silver-bright); text-underline-offset:4px; }
         #community .glass + .glass, #invites h2:not(:first-child) { margin-top:24px; }
         #account-security form + button, #account-security > a, #invites > button { margin:8px 0; }
         #delete-account { border-top:1px solid var(--line); margin-top:24px; }
@@ -256,6 +256,18 @@
         .member-live .time-value { display:block; }
         .member-live [data-widget=clock] { display:flex; flex-direction:column; }
         .member-live .clock-body { flex:1; }
+        .home-channels { margin-top:20px; }
+        .member-live[hidden] + .home-channels { margin-top:36px; }
+        .home-channels .channel-stack { height:100%; justify-content:space-between; }
+        .channel-actions { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+        .home-channels .channel-name { margin-top:8px; font-size:15px; font-weight:500; color:#fff; }
+        .home-channels .discord-heading { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; }
+        .home-channels .discord-name { margin-top:8px; font:400 24px var(--font-heading); color:#fff; }
+        .home-channels .discord-name + .twitch-meta { margin-top:4px; }
+        #home-fields { min-width:0; }
+        #home-fields .field { font-size:13px; }
+        #home-fields input { display:block; margin-top:6px; }
+        .member-home #support .crypto-addr { overflow-wrap:anywhere; }
         .member-live .mini-grid:first-child { margin-top:0; }
         .member-live .hero-tagline { max-width:none; }
         [data-custom-accent] .member-home .hero-name .grad { background-image:linear-gradient(120deg,var(--accent),color-mix(in srgb,var(--accent) 45%,white),var(--accent)); }
@@ -267,7 +279,7 @@
         .member-home .tag-list span { border-color:var(--glass-border); }
         .member-home .hero-eyebrow { overflow-wrap:anywhere; }
         .member-home .btn-ghost { text-decoration:none; }
-        .member-home .foot-name { overflow-wrap:anywhere; }
+        .styled-profile footer.site .foot-name { overflow-wrap:anywhere; }
         .styled-profile[data-align=center] :is(.hero-tagline,.portrait) { margin-inline:auto; }
         .styled-profile[data-align=center] :is(.hero-actions,.sec-eyebrow) { justify-content:center; }
         .styled-profile[data-align=center] .social-card { text-align:left; }
@@ -279,8 +291,9 @@
             .styled-profile .topnav .brand { max-width:56vw; }
         }
     </style>
-    <script defer nonce="__CSP_NONCE__" data-atmosphere-only src="/app.js?v=member-shell4"></script>
-    <script defer nonce="__CSP_NONCE__" src="/account.js?v=37"></script>
+    <script defer nonce="__CSP_NONCE__" data-atmosphere-only src="/app.js?v=member-shell5"></script>
+    <script defer nonce="__CSP_NONCE__" src="/home-builder.js?v=19"></script>
+    <script defer nonce="__CSP_NONCE__" src="/account.js?v=38"></script>
 </head>
 <body>
     <div id="glow" hidden></div><div id="flash" hidden></div>
@@ -311,6 +324,60 @@
         <a class="dock-box" href="#page-intro" aria-label="Наверх">↑ <span class="hide-m">Наверх</span></a>
         <button class="dock-box" id="atmo" type="button" aria-label="Атмосфера">★ <span class="hide-m">Атмосфера</span></button>
     </div>
+    <template id="home-extras">
+                <a data-extra="friend" class="social-card">
+                    <span class="num">05</span>
+                    <svg class="ico-stroke" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+                    <div class="name"></div>
+                    <div class="desc"></div>
+                    <span class="chev">›</span>
+                </a>
+                <a data-extra="wrapped" class="social-card">
+                    <span class="num">06</span>
+                    <svg class="ico-stroke" viewBox="0 0 24 24"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>
+                    <div class="name">Wrapped</div>
+                    <div class="desc">Статистика и итоги коллекций и стримов по годам</div>
+                    <span class="chev">›</span>
+                </a>
+    </template>
+    <template id="home-support">
+            <div class="grid-2-eq" style="margin-top:36px;">
+                <div class="glass pad-card reveal" style="--d:.08s; display:flex; flex-direction:column; justify-content:space-between;">
+                    <div>
+                        <div class="sec-eyebrow" style="margin-bottom:8px;">криптовалюта</div>
+                        <h3 style="font-family:var(--font-heading);font-weight:400;font-size:24px;color:#fff;">Кошельки</h3>
+                        <div class="crypto-list"></div>
+                    </div>
+                    <div style="margin-top:20px;">
+                        <a data-bot target="_blank" rel="noopener noreferrer" class="btn-primary sm" style="width:100%;">
+                            CryptoBot ↗
+                        </a>
+                    </div>
+                </div>
+
+                <div class="glass pad-card reveal" style="--d:.16s; display:flex; flex-direction:column; justify-content:space-between;">
+                    <div>
+                        <div class="sec-eyebrow" style="margin-bottom:8px;">карты и сервисы</div>
+                        <h3 style="font-family:var(--font-heading);font-weight:400;font-size:24px;color:#fff;">Быстрый перевод</h3>
+                        <p style="margin-top:10px;font-size:13px;color:var(--silver);line-height:1.7;">
+                            Выбери удобный способ поддержки.
+                        </p>
+                        <div class="donate-pills"></div>
+                    </div>
+                    <p style="margin-top:24px;font-size:11px;color:var(--silver-dim);line-height:1.65;">
+                        При отправке криптовалюты используй нативную сеть монеты или стейблкоины (например, сеть Tron для TRX).
+                    </p>
+                </div>
+            </div>
+    </template>
+    <template id="home-privacy">
+        <details style="max-width:640px;margin:16px auto;text-align:left;line-height:1.6">
+            <summary style="cursor:pointer;text-align:center">Как сайт использует данные</summary>
+            <p>Для статистики посещений сервер вычисляет из IP и сведений о браузере идентификатор, который меняется каждый день. Дневные идентификаторы хранятся около 90 дней, почасовые — около 72 часов. Один человек в разные дни учитывается повторно.</p>
+            <p>Браузер хранит настройки и прогресс задач на устройстве. Очистка данных сайта удалит их. Для входа администратора используется cookie. При включении уведомлений браузер передаёт серверу подписку для доставки сообщений. Разрешение можно отозвать в настройках браузера.</p>
+            <p>Шрифты загружаются с этого сайта. Для поиска недостающих обложек сервер передаёт Spotify ссылку на трек или каталогу Apple имя исполнителя и название песни из публичной истории. При загрузке изображений браузер может обращаться к этим сервисам и Cover Art Archive.</p>
+        </details>
+    </template>
     <template id="home-cards">
                 <a data-section="watchlist" class="social-card">
                     <span class="num">01</span>
@@ -447,6 +514,14 @@
             <fieldset class="field" id="builder">
                 <legend class="field-label">Конструктор профиля</legend>
                 <p class="hint">Перетаскивай блоки за ⠿ или используй стрелки. Галочка разрешает показ гостям. Скрытие коллекций закроет и прямые ссылки на них.</p>
+                <div class="widget-editor">
+                    <button class="btn-action" type="button" id="apply-home">Как на главной</button>
+                    <p class="hint">Расставит секции как у Krafen и добавит часы. Существующие данные и настройки доступа сохранятся. Музыку подключи в разделе «Подключения», соцсети добавь в «Профиле».</p>
+                    <label class="field"><input type="checkbox" id="home-enabled"> Показывать дополнения главной</label>
+                    <fieldset id="home-fields" hidden disabled>
+                        <legend class="field-label">Заполни только нужные поля. Их увидят посетители профиля после сохранения.</legend>
+                    </fieldset>
+                </div>
                 <h3>Библиотека виджетов</h3>
                 <p class="hint">Добавь виджет, заполни его и отметь в списке ниже, чтобы показать гостям. Сохранение общее для всей формы.</p>
                 <div id="widget-library"></div>

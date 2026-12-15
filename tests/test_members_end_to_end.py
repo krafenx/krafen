@@ -195,6 +195,12 @@ try:
     layout = {"order": order, "hidden": ["collections", "links", "bio"]}
     settings = {"display_name": "Alpha", "public": True, "bio": "private bio",
                 "social_links": nine_links, "public_sections": ["watchlist"], "layout": layout}
+    for invalid_home in [{"enabled": 1}, {"enabled": True, "birthday": "02-30"},
+                         {"enabled": True, "unknown": "x"}, {"enabled": True, "friend": "../x"},
+                         {"enabled": True, "discord": "bad code"}, {"enabled": True, "url0": "https://example.org"},
+                         {"enabled": True, "wrapped": "javascript:alert(1)"}, {"enabled": True, "twitch": "x?y"}]:
+        payload = dict(settings, layout=dict(layout, home=invalid_home))
+        assert a.put("/api/members/me", headers=origin, json=payload).status_code == 422
     for invalid in ({"order": ["bio"] * 5, "hidden": []}, {"order": order, "hidden": ["spotify"]}):
         assert a.put("/api/members/me", headers=origin, json=dict(settings, layout=invalid)).status_code == 422
     assert a.put("/api/members/me", headers=origin, json=settings).status_code == 200

@@ -1,6 +1,6 @@
 const {chromium}=require('playwright');
 // Run against a disposable local KF_BASE with CHROME_PATH set.
-// Compare rendered pixels of the shared sections, with fixed content and time.
+// Compare all homepage sections, with fixed content, provider responses and time.
 const assert=require('node:assert/strict');
 const base=process.env.KF_BASE;
 if(new URL(base).hostname!=='127.0.0.1') throw Error('local fixture only');
@@ -17,13 +17,26 @@ if(new URL(base).hostname!=='127.0.0.1') throw Error('local fixture only');
                 await p.route('**/*',r=>new URL(r.request().url()).origin===base?r.continue():r.abort());
             }
             await home.route('**/api/**',r=>r.fulfill({json:{}}));
+            for (const page of [home,profile]) {
+                await page.route('**/api/twitch?*',r=>r.fulfill({json:{pushChannel:'krafen',displayName:'krafen',login:'krafen',viewCount:25,live:false}}));
+                await page.route('**/api/discord?*',r=>r.fulfill({json:{name:'Demo',onlineCount:2,memberCount:7}}));
+            }
             await home.goto(base+'/'); await home.waitForLoadState('networkidle');
             await home.waitForSelector('#socials .social-card',{state:'attached'});
             const member=await home.evaluate(()=>({
-                username:'krafen',partner:'danonsha',display_name:'krafen',bio:document.querySelector('.hero-tagline').innerText,
+                username:'krafen',display_name:'krafen',bio:document.querySelector('.hero-tagline').innerText,
                 badges:[],visible_sections:['watchlist','gamelist','setup','wishlist'],appearance:{},
-                block_order:['status','bio','spotify','clock','countdown','collections','links'],
-                widgets:{status:'offline',clock:180,countdown:{title:'День рождения',date:'2030-01-13'}},
+                block_order:['bio','spotify','clock','collections','links'],
+                widgets:{clock:180},
+                home:{enabled:true,friend:'danonsha',wrapped:location.origin+'/wrapped',birthday:'01-13',
+                    description:document.querySelector('#collections-grid a:nth-child(5) .desc').textContent,
+                    twitch:'krafen',discord:document.querySelector('#discord-server-card .twitch-meta').textContent.split('/').pop(),
+                    liveText:document.querySelector('#live .sub').textContent,
+                    transfer:document.querySelector('.donate-pills').previousElementSibling.textContent.trim(),
+                    bot:'https://example.org/bot',
+                    ...Object.fromEntries([...document.querySelectorAll('.crypto-row')].map(el=>[el.firstElementChild.textContent,el.querySelector('.crypto-addr').textContent])),
+                    ...Object.fromEntries([...document.querySelectorAll('.donate-pills a')].flatMap((a,i)=>[['label'+i,a.firstChild.textContent.split('↗')[0].trim()],['url'+i,'https://example.org/'+i]]))
+                },
                 spotify_public:true,social_links:[...document.querySelectorAll('#socials a')].map(a=>({service:'Website',url:a.href,label:a.querySelector('.name').textContent}))
             }));
             await profile.route(base+'/sample',async r=>r.fulfill({response:await r.fetch({url:base+'/dashboard'})}));
@@ -32,33 +45,24 @@ if(new URL(base).hostname!=='127.0.0.1') throw Error('local fixture only');
             await profile.route('**/api/members/profile/*/view',r=>r.fulfill({json:{}}));
             await profile.goto(base+'/sample');
             await profile.waitForSelector('.track-title');
+            await profile.waitForSelector('.channel-name',{state:'attached'});
+            await profile.waitForSelector('.discord-name',{state:'attached'});
             const shots=[], menus=[];
             for(const [i,p] of [home,profile].entries()){
                 await p.evaluate(async i=>{
                     const q=s=>document.querySelector(s);
                     const remove=s=>document.querySelectorAll(s).forEach(n=>n.remove());
-                    // Only compare blocks supported by both profiles. Freeze content, not geometry.
-                    remove('#rain,.grain,#support,#live .grid-2-eq,#collections-grid a:nth-child(n+5),.rail a[href="#support"],footer details');
+                    remove('#rain,.grain');
 
-                    q('.hero-status').replaceChildren(q('.hero-status .dot'),'offline');
-                    q('.hero-status').classList.remove('live');
                     if(!i){
-
                         q('.music-eyebrow').textContent='Spotify';
                         q('.music-art').textContent='♪';
                         q('.track-title').textContent='Track';q('.track-artist').textContent='Artist';
                         q('.status-badge').replaceChildren(q('.status-badge .dot'),'недавно играло');
-                        q('#live .pad-card .music-eyebrow').textContent='UTC+3:00';
-                        q('#live .sub').textContent='Spotify · Локальное время';
                         [...q('#collections-grid').children].forEach((a,j)=>a.querySelector('.num').textContent='0'+(j+1));
                     }
-                    q('.time-date').textContent='понедельник, 1 июня';
-                    q('.mini-grid strong').textContent='13 января';
-                    q('.mini-grid strong.mono').textContent='123 дн.';
-                    q('.time-value').textContent='12:34:56';
-                    for(const el of document.querySelectorAll('.mini-grid,.time-date,.time-value'))el.replaceWith(el.cloneNode(true));
-                    const style=document.createElement('style');style.nonce=q('style').nonce;
-                    style.textContent='*,*::before,*::after{animation:none!important;transition:none!important}.reveal{opacity:1!important;transform:none!important}';
+                    const style=document.createElement('style');style.nonce=q('script[nonce]').nonce;
+                    style.textContent='*,*::before,*::after{animation:none!important;transition:none!important}.reveal{filter:none!important;opacity:1!important;transform:none!important}';
                     document.head.append(style);
                     document.body.offsetHeight; await document.fonts.ready;
                     await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));

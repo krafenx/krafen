@@ -580,10 +580,11 @@ function tick(clock) {
     const local = new Date(Date.now() + offset * 60000);
     if (clock.classList.contains('time-value')) {
         clock.textContent = local.toISOString().slice(11, 19);
+        if (clock.dataset.birthday) homeBuilder.tickBirthday(clock, local);
         const date = clock.nextElementSibling;
         if (date.dataset.day !== local.toISOString().slice(0, 10)) {
             date.dataset.day = local.toISOString().slice(0, 10);
-            date.textContent = local.toLocaleDateString('ru-RU', { weekday:'long', day:'numeric', month:'long', timeZone:'UTC' });
+            date.textContent = clock.dataset.home ? local.toLocaleDateString('ru-RU', { day:'2-digit', month:'long', year:'numeric', timeZone:'UTC' }) : local.toLocaleDateString('ru-RU', { weekday:'long', day:'numeric', month:'long', timeZone:'UTC' });
         }
     } else clock.textContent = local.toISOString().slice(11, 16) + ' · ' + offsetLabel(offset);
 }
@@ -697,6 +698,7 @@ for (const [key, [title, hint]] of Object.entries(library)) {
 
 function readLayout() {
     return {
+        ...homeBuilder.read(),
         order: [...blockList.children].map(row => row.dataset.block),
         widgets: Object.fromEntries([...editors].map(([key, read]) => [key, read()])),
         hidden: ['collections', 'bio', 'links', ...editors.keys()].filter(key => !byId('show-' + key).checked)
@@ -1189,6 +1191,16 @@ byId('badge-form').onsubmit = event => {
 };
 
 function profileHome(member, preview) {
+    const home = member.home || {};
+    const friend = home.friend || member.partner;
+    const clock = document.querySelector('time.time-value');
+    if (home.enabled && clock) {
+        if (clock.dataset.offset === '180') clock.closest('[data-widget]').querySelector('.music-eyebrow').textContent = 'Europe / Moscow';
+        if (home.birthday) homeBuilder.birthday(clock, home.birthday);
+        clock.dataset.home = '1';
+        clock.nextElementSibling.removeAttribute('data-day');
+        tick(clock);
+    }
     const main = document.querySelector('main');
     main.className = 'member-home';
     byId('glow').hidden = byId('flash').hidden = false;
@@ -1200,12 +1212,14 @@ function profileHome(member, preview) {
     const inHero = member.appearance?.intro !== 'flow';
     byId('member-dock').hidden = false;
     const status = inHero && document.querySelector('[data-widget=status]');
-    if (status) {
+    let autoStatus;
+    if (status || home.twitch) {
         const pill = part(inner, 'span', '', 'hero-status');
-        pill.dataset.widget = 'status';
+        if (status) pill.dataset.widget = 'status';
+        else autoStatus = pill;
         part(pill, 'span', '', 'dot');
-        pill.append(member.widgets.status);
-        status.remove();
+        pill.append(status ? member.widgets.status : 'Статус недоступен');
+        status?.remove();
     }
     const handle = byId('handle');
     handle.className = 'hero-eyebrow';
@@ -1267,12 +1281,13 @@ function profileHome(member, preview) {
             nav(anchor.textContent, card.href);
             anchor.replaceWith(card);
         }
+        homeBuilder.extras(collections, home);
         [...collections.children].forEach((card, i) => {
             card.querySelector('.num').textContent = String(i + 1).padStart(2, '0');
         });
         link(actions, 'Коллекции', '#library', 'btn-primary');
     }
-    if (member.partner) link(actions, member.partner + ' ↗', '/' + member.partner, 'btn-ghost');
+    if (friend) link(actions, friend + ' ↗', '/' + friend, 'btn-ghost');
     if (!socials.hidden) {
         const telegram = socials.querySelector('[data-service="Telegram"]')?.closest('a');
         if (telegram) {
@@ -1287,7 +1302,7 @@ function profileHome(member, preview) {
         } else link(actions, 'Контакты', '#socials', actions.children.length ? 'btn-ghost' : 'btn-primary');
     }
     const back = byId('back');
-    if (member.partner) nav(member.partner, '/' + member.partner);
+    if (friend) nav(friend, '/' + friend);
     nav(preview ? 'В кабинет' : 'Профиль', '/dashboard');
     back.hidden = true;
     const container = byId('profile-blocks');
@@ -1308,9 +1323,11 @@ function profileHome(member, preview) {
                 ? 'Личные сообщения, основной Telegram-канал и профили на площадках.'
                 : 'Ссылки на профили и способы связаться со мной.', 'sub');
         } else if (id === 'library') {
-            part(header, 'p', collections.children.length === 4
+            part(header, 'p', collections.querySelectorAll('[data-section]').length === 4
                 ? 'Собственные списки просмотренного, пройденных игр, конфигурации ПК и покупок.'
                 : 'Мои открытые списки и подборки.', 'sub');
+        } else if (id === 'support') {
+            part(header, 'p', 'Если хочешь поддержать — ниже все актуальные реквизиты и сервисы. Большое спасибо заранее.', 'sub');
         } else {
             part(header, 'p', '', 'sub');
         }
@@ -1334,6 +1351,25 @@ function profileHome(member, preview) {
             lastGroup.append(block);
         }
     }
+    if (home.twitch || home.discord) {
+        let live = sections.find(s => s.grid.classList.contains('member-live'));
+        if (!live) {
+            section('live-0', 'статус и время', 'Сейчас в сети', 'member-live grid-2-eq');
+            live = sections.pop();
+            sections.unshift(live);
+            container.prepend(live.node);
+        }
+        live.channels = part(live.node, 'div', '', 'grid-2-eq home-channels');
+        for (const service of ['twitch', 'discord']) {
+            if (home[service]) homeBuilder.channel(live.channels, service, home[service], autoStatus);
+        }
+    }
+    const support = home.enabled && homeBuilder.support(home);
+    if (support) {
+        const grid = section('support', 'поддержка', 'Поддержать', 'grid-2-eq');
+        grid.replaceWith(support);
+        sections.at(-1).grid = support;
+    }
     const rail = byId('profile-rail');
     const cue = part(hero, 'div', '', 'scroll-cue');
     part(cue, 'div', '', 'wheel');
@@ -1347,23 +1383,28 @@ function profileHome(member, preview) {
         observer.disconnect();
         rail.replaceChildren();
         const stops = [[hero, 'начало']];
-        for (const { node, label, ghost, eyebrow, grid } of sections) {
-            node.hidden = ![...grid.children].some(child => !child.hidden);
+        for (const { node, label, ghost, eyebrow, grid, channels } of sections) {
+            grid.hidden = ![...grid.children].some(child => !child.hidden);
+            node.hidden = grid.hidden && !channels;
             if (node.hidden) continue;
             if (grid.classList.contains('member-live')) {
                 const items = [...grid.children].filter(el => !el.hidden);
-                const split = items[0].id === 'spotify-widget' && items[1]?.dataset.widget === 'clock';
+                const split = items[0]?.id === 'spotify-widget' && items[1]?.dataset.widget === 'clock';
                 grid.classList.toggle('grid-2', split);
                 grid.classList.toggle('grid-2-eq', !split);
                 const labels = items.map(el => el.dataset.widget === 'clock' ? 'Локальное время' :
                     el.getAttribute('aria-label') || el.querySelector('.music-eyebrow')?.textContent).filter(Boolean);
                 const sub = node.querySelector('.sub');
-                sub.textContent = labels.join(' · ');
-                sub.hidden = !labels.length;
+                if (channels) {
+                    if (home.twitch) labels.push('Twitch');
+                    if (home.discord) labels.push('Discord');
+                }
+                sub.textContent = home.liveText || labels.join(' · ');
+                sub.hidden = !sub.textContent;
             }
             eyebrow.textContent = String(stops.length).padStart(2, '0') + ' / ' + label;
             ghost.textContent = String(stops.length + 1).padStart(2, '0');
-            stops.push([node, node.id === 'socials' ? 'сети' : node.id === 'library' ? 'списки' : 'пульс']);
+            stops.push([node, node.id === 'socials' ? 'сети' : node.id === 'library' ? 'списки' : node.id === 'support' ? 'поддержка' : 'пульс']);
         }
         document.querySelector('.rail-line').hidden = byId('rail-progress').hidden = rail.hidden = cue.hidden = stops.length === 1;
         for (const [node, label] of stops) {
@@ -1380,9 +1421,11 @@ function profileHome(member, preview) {
     for (const key of ['spotify-widget', 'statsfm-widget']) {
         observerMusic.observe(byId(key), { attributes:true, attributeFilter:['hidden'] });
     }
-    const footer = part(main, 'footer', '', 'site');
+    const footer = part(document.body, 'footer', '', 'site');
+    main.after(footer);
     part(footer, 'div', member.username, 'foot-name');
     part(footer, 'div', 'личный сайт и коллекции');
+    if (home.enabled) footer.append(byId('home-privacy').content.cloneNode(true));
     window.KrafenUI?.initProfileScroll?.();
     const destination = document.getElementById(location.hash.slice(1));
     if (destination && main.contains(destination)) destination.scrollIntoView();
@@ -1483,6 +1526,7 @@ async function load() {
         for (const section of ['watchlist', 'gamelist', 'wishlist', 'setup']) {
             form.elements['section_' + section].checked = (member.public_sections || []).includes(section);
         }
+        homeBuilder.setup(member.layout.home);
         loadLayout(member.layout);
         renderSectionOrder(member.section_order || ['watchlist', 'gamelist', 'wishlist', 'setup']);
         byId('social-link-rows').replaceChildren();
