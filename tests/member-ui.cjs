@@ -12,6 +12,62 @@ async function signIn(tab, username, password) {
     assert.equal(await tab.getAttribute('#profile-url', 'href'), '/' + username);
 }
 
+async function verifyStudio(tab, username) {
+    await tab.setViewportSize({width:1440, height:900});
+    const writes = [];
+    const record = request => {
+        if (request.method() !== 'GET' && request.url().includes('/api/members/')) writes.push(request.url());
+    };
+    tab.on('request', record);
+    const frame = tab.frameLocator('#studio-page');
+    const check = async (selector, expected) => tab.waitForFunction(([selector, expected]) => {
+        const doc = document.querySelector('#studio-page').contentDocument;
+        return doc.querySelector(selector)?.textContent === expected;
+    }, [selector, expected]);
+    await tab.fill('#edit [name=display_name]', 'Новый профиль');
+    await tab.fill('#edit [name=bio]', 'Черновик без публикации');
+    await check('#heading', 'Новый профиль');
+    await check('#bio', 'Черновик без публикации');
+    await tab.click('#add-social-link');
+    await tab.fill('.social-link-row [type=url]', 'https://t.me/example');
+    await frame.locator('#socials [data-service=Telegram]').waitFor();
+    await tab.uncheck('.social-link-row [type=checkbox]');
+    await frame.locator('#socials').waitFor({state:'detached'});
+    await tab.click('.dashboard-nav-link[href="#builder"]');
+    await tab.uncheck('#show-bio');
+    await check('#bio', '');
+    await tab.uncheck('#show-collections');
+    await frame.locator('#library').waitFor({state:'detached'});
+    await tab.check('#show-collections');
+    await tab.click('#apply-home');
+    await frame.locator('time.time-value').waitFor();
+    await tab.selectOption('#studio-section', 'library');
+    await tab.waitForFunction(() => document.querySelector('#studio-page').contentWindow.scrollY > 0);
+    await tab.click('.dashboard-nav-link[href="#appearance"]');
+    await tab.click('[aria-label="Цвет #79e0cb"]');
+    await tab.waitForFunction(() => document.querySelector('#studio-page').contentDocument.body.style.getPropertyValue('--accent') === '#79e0cb');
+    await tab.click('#studio-wide');
+    assert.equal(await tab.getAttribute('#studio-page', 'width'), '1366');
+    await tab.click('#studio-expand');
+    await tab.click('#studio-phone');
+    assert.equal(await tab.getAttribute('#studio-page', 'width'), '390');
+    await tab.keyboard.press('Escape');
+    await tab.setViewportSize({width:320, height:720});
+    await tab.click('#studio-launch');
+    assert.equal(await tab.isVisible('body > .topnav'), false);
+    assert.ok(await tab.isVisible('#studio-close'));
+    await check('#heading', 'Новый профиль');
+    await tab.click('#studio-close');
+    await tab.click('.dashboard-nav-link[href="#edit"]');
+    assert.equal(await tab.inputValue('#edit [name=bio]'), 'Черновик без публикации');
+    assert.equal(await tab.isChecked('#public-profile'), false);
+    assert.deepEqual(writes, []);
+    tab.off('request', record);
+    await tab.reload();
+    await tab.waitForSelector('#dashboard-overview-cards');
+    assert.equal(await tab.inputValue('#edit [name=display_name]'), username);
+}
+
 async function verifyConcurrentEdits({ member, username, password }, errors, visitors) {
     const second = await member.context().newPage();
     second.setDefaultTimeout(7500);
@@ -152,6 +208,7 @@ async function run() {
         }
 
         const [{ member, username }, other] = users;
+        await verifyStudio(member, username);
         await member.goto('/dashboard#appearance');
         for (const width of [320, 768, 1440]) {
             await member.setViewportSize({ width, height: 900 });

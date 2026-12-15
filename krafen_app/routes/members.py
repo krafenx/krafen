@@ -164,6 +164,18 @@ def achievements(row, appearance, views, has_friend):
     return [key for key, earned in conditions.items() if earned]
 
 
+def profile_details(conn, request, row, appearance):
+    """Use the same earned badges and visible partner in the editor and on the profile."""
+    summary = member_repository.friendship_summary(conn, row["id"])
+    selected = json.loads(row["badges"])
+    views = member_repository.daily_views(conn, row["id"], int(time.time()) // 86400) if "audience" in selected else []
+    earned = achievements(row, appearance, views, summary["has_friend"])
+    partner = summary["partner"]
+    if partner and not visible_profile(conn, request, partner):
+        partner = None
+    return {"partner": partner, "badges": [key for key in selected if key in earned]}
+
+
 def community_data(conn, actor):
     contacts = member_repository.contacts(conn, actor["id"])
     views = member_repository.daily_views(conn, actor["id"], int(time.time()) // 86400)
@@ -558,9 +570,11 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
             row = current(conn, request)
             if row:
                 appearance = json.loads(member_repository.appearance(conn, row["username"]))
+                details = profile_details(conn, request, row, appearance)
         if not row:
             return reply(member=None)
         member = dict(row)
+        member["preview"] = details
         member["social_links"] = json.loads(member.get("social_links") or "[]")
         member["public_sections"] = profile_saved_sections({"public_sections": member.get("public_sections"), "section_order": member.get("section_order")})
         member["section_order"] = profile_section_order(member)
@@ -877,13 +891,7 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
                 relation = None
                 if viewer and not row["editable"]:
                     relation = member_repository.relationship(conn, viewer["id"], row["id"])
-                summary = member_repository.friendship_summary(conn, row["id"])
-                selected = json.loads(row["badges"])
-                views = member_repository.daily_views(conn, row["id"], int(time.time()) // 86400) if "audience" in selected else []
-                earned = achievements(row, appearance, views, summary["has_friend"])
-                partner = summary["partner"]
-                if partner and not visible_profile(conn, request, partner):
-                    partner = None
+                details = profile_details(conn, request, row, appearance)
         if not row:
             raise HTTPException(404, "missing")
         layout = saved_layout(row)
@@ -895,8 +903,7 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
             "appearance": appearance, "username": row["username"], "display_name": row["display_name"],
             **({"home": layout["home"]} if layout.get("home", {}).get("enabled") else {}),
             "widgets": {key: item for key, item in layout.get("widgets", {}).items() if key not in hidden},
-            "relationship": relation, "partner": partner,
-            "badges": [key for key in selected if key in earned],
+            "relationship": relation, **details,
             "block_order": [key for key in layout["order"] if key not in hidden],
             "bio": "" if "bio" in hidden else row["bio"],
             "social_links": [] if "links" in hidden else [link for link in json.loads(row["social_links"] or "[]") if not link.get("hidden")],

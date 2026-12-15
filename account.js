@@ -125,11 +125,14 @@ function activateDashboard(target) {
         else link.removeAttribute('aria-current');
     }
     active?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+    byId('dashboard-overview-cards').hidden = !['edit', 'dashboard-overview-panel'].includes(target);
+    document.body.dataset.panel = target;
+    studio?.select(target);
     if (target === 'community') syncCommunity();
     if (target === 'builder') selected.prepend(byId('builder'));
     else if (target === 'edit') byId('visibility-help').after(byId('builder'));
     window.scrollTo(0, 0);
-    history.replaceState(null, '', target === 'dashboard-overview-panel' ? '/dashboard' : '/dashboard#' + target);
+    history.replaceState(null, '', target === 'edit' ? '/dashboard' : '/dashboard#' + target);
 }
 for (const link of document.querySelectorAll('[data-dashboard-target]')) {
     link.addEventListener('click', event => {
@@ -141,7 +144,7 @@ for (const link of document.querySelectorAll('[data-dashboard-target]')) {
 window.addEventListener('hashchange', () => {
     const target = location.hash.slice(1);
     if (document.body.classList.contains('dashboard-mode') || (target === 'invites' && dashboardAdminEnabled)) {
-        activateDashboard(target || 'dashboard-overview-panel');
+        activateDashboard(target || 'edit');
     } else if (document.body.classList.contains('auth-mode')) {
         byId('invites').hidden = true;
         byId('auth').hidden = false;
@@ -160,9 +163,8 @@ byId('auth').onsubmit = event => {
     });
 };
 
-byId('edit').onsubmit = event => {
-    event.preventDefault();
-    const form = event.currentTarget;
+let studio;
+function readProfile(form) {
     const body = Object.fromEntries(new FormData(form));
     body.layout = readLayout();
     body.public = form.elements.public.checked;
@@ -177,8 +179,16 @@ byId('edit').onsubmit = event => {
         label: row.querySelector('[data-label]').value.trim(), mode: row.querySelector('[data-mode]').value,
         hidden: !row.querySelector('[type=checkbox]').checked
     })).filter(link => link.url);
+    return body;
+}
+
+byId('edit').onsubmit = event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const body = readProfile(form);
     perform(form.querySelector('button[type="submit"]'), async () => {
         await api('me', 'PUT', body);
+        studio?.saved(body);
         updateOverview(body);
         notice(body.public && body.friends_only ? 'Профиль доступен только друзьям.' : body.public ? 'Профиль и выбранные разделы доступны по ссылке.' : 'Профиль и коллекции видны только тебе.');
     });
@@ -396,6 +406,7 @@ function addSocialLink(link = {}) {
             const neighbor = direction === -1 ? row.previousElementSibling : row.nextElementSibling;
             if (neighbor) row.parentNode.insertBefore(direction === -1 ? row : neighbor, direction === -1 ? neighbor : row);
             renumberLinks();
+            updateDraft();
             move.focus();
         };
         row.append(move);
@@ -536,7 +547,8 @@ function decorateLink(anchor, link, url, number) {
     part(anchor, 'span', '›', 'chev');
 }
 
-function renderSocialLinks(links) {
+function renderSocialLinks(links, doc = document) {
+    const byId = id => doc.getElementById(id);
     const nav = byId('profile-social-links'); nav.replaceChildren();
     for (const link of links || []) {
         if (!SOCIAL_SERVICES.includes(link.service) || !/^https:\/\//i.test(link.url)) continue;
@@ -795,7 +807,8 @@ function finishMove(event) {
 }
 blockList.onpointerup = blockList.onpointercancel = blockList.onlostpointercapture = finishMove;
 
-function arrangeProfile(member) {
+function arrangeProfile(member, doc = document) {
+    const byId = id => doc.getElementById(id);
     const blocks = { collections: 'collections', bio: 'bio', links: 'profile-social-links',
         spotify: 'spotify-widget', statsfm: 'statsfm-widget' };
     const container = byId('profile-blocks');
@@ -834,12 +847,13 @@ function arrangeProfile(member) {
         card.append(caption, content);
         container.append(card);
     }
-    scheduleWidgets();
+    if (doc === document) scheduleWidgets();
     if (!member.block_order.includes('collections')) byId('collections').hidden = true;
 }
 
 const SECTION_LABELS = { watchlist: 'Watchlist', gamelist: 'Gamelist', wishlist: 'Wishlist', setup: 'Setup' };
 function updateDraft() {
+    studio?.update();
     const fields = byId('edit').elements;
     const sections = [...byId('section-order-list').children]
         .map(row => row.dataset.section)
@@ -917,7 +931,8 @@ byId('section-order-list').addEventListener('click', event => {
     updateDraft();
 });
 
-function showCollections(username, visibleSections = ['watchlist', 'gamelist', 'wishlist', 'setup'], sectionOrder = visibleSections) {
+function showCollections(username, visibleSections = ['watchlist', 'gamelist', 'wishlist', 'setup'], sectionOrder = visibleSections, doc = document) {
+    const byId = id => doc.getElementById(id);
     const nav = byId('collections');
     const links = new Map([...nav.querySelectorAll('[data-section]')].map(link => [link.dataset.section, link]));
     const ordered = sectionOrder.filter(section => links.has(section));
@@ -935,9 +950,9 @@ function showCollections(username, visibleSections = ['watchlist', 'gamelist', '
 byId('copy-url').onclick = async () => {
     try {
         await navigator.clipboard.writeText(byId('profile-url').href);
-        byId('share-status').textContent = 'Ссылка скопирована.';
+        notice('Ссылка скопирована.');
     } catch {
-        byId('share-status').textContent = 'Скопируй адрес вручную через меню ссылки.';
+        notice('Скопируй адрес вручную через меню ссылки.', true);
     }
 };
 
@@ -956,7 +971,7 @@ function paintStyle(root, prefix, style) {
     root.style.backgroundImage = style.background
         ? 'linear-gradient(' + shade + '),url("' + style.background + '")' : '';
     for (const key of ['avatar', 'banner']) {
-        const image = byId(prefix + '-' + key);
+        const image = root.ownerDocument.getElementById(prefix + '-' + key);
         image.hidden = !style[key];
         if (style[key]) image.src = style[key];
         else image.removeAttribute('src');
@@ -981,7 +996,9 @@ function setupAppearance(member) {
         preview();
     };
     function preview() {
-        paintStyle(byId('style-preview'), 'sample', { ...saved, ...changes });
+        const appearance = { ...saved, ...changes };
+        paintStyle(byId('style-preview'), 'sample', appearance);
+        studio?.style(appearance, !!Object.keys(changes).length);
         submit.disabled = busy || !Object.keys(changes).length;
     }
     function reset() {
@@ -1146,6 +1163,10 @@ async function syncCommunity(username, action) {
             : await api('me/community');
         if (revision !== communityRevision) return;
         renderCommunity(data);
+        studio?.community({
+            partner:data.contacts.find(item => item.duo && item.partner && item.accessible)?.username,
+            badges:data.badges.filter(key => data.earned.includes(key))
+        });
         message.textContent = action === 'request' ? 'Заявка отправлена.' : '';
     } catch (error) {
         if (revision === communityRevision) message.textContent = error.message;
@@ -1235,15 +1256,18 @@ byId('badge-form').onsubmit = event => {
     perform(event.currentTarget.querySelector('button'), async () => {
         try {
             await api('me/badges', 'PUT', { badges });
+            studio?.community({ badges });
             result.textContent = 'Значки сохранены.';
         } catch (error) { result.textContent = error.message; }
     });
 };
 
-function profileHome(member, preview) {
+function profileHome(member, preview, doc = document) {
+    const byId = id => doc.getElementById(id);
+    const draft = doc !== document;
     const home = member.home || {};
     const friend = home.friend || member.partner;
-    const clock = document.querySelector('time.time-value');
+    const clock = doc.querySelector('time.time-value');
     if (home.enabled && clock) {
         if (clock.dataset.offset === '180') clock.closest('[data-widget]').querySelector('.music-eyebrow').textContent = 'Europe / Moscow';
         if (home.birthday) homeBuilder.birthday(clock, home.birthday);
@@ -1251,7 +1275,7 @@ function profileHome(member, preview) {
         clock.nextElementSibling.removeAttribute('data-day');
         tick(clock);
     }
-    const main = document.querySelector('main');
+    const main = doc.querySelector('main');
     main.className = 'member-home';
     byId('glow').hidden = byId('flash').hidden = false;
     const hero = byId('page-intro');
@@ -1261,7 +1285,7 @@ function profileHome(member, preview) {
     inner.append(byId('profile-avatar'));
     const inHero = member.appearance?.intro !== 'flow';
     byId('member-dock').hidden = false;
-    const status = inHero && document.querySelector('[data-widget=status]');
+    const status = inHero && doc.querySelector('[data-widget=status]');
     let autoStatus;
     if (status || home.twitch) {
         const pill = part(inner, 'span', '', 'hero-status');
@@ -1304,7 +1328,7 @@ function profileHome(member, preview) {
     const menu = byId('member-links');
     const drawer = byId('mobile-nav');
     menu.hidden = drawer.hidden = byId('menu-toggle').hidden = false;
-    const brand = document.querySelector('.topnav .brand');
+    const brand = doc.querySelector('.topnav .brand');
     brand.href = '#page-intro';
     const mid = Math.ceil(member.username.length / 2);
     brand.textContent = member.username.slice(0, mid);
@@ -1401,7 +1425,7 @@ function profileHome(member, preview) {
             lastGroup.append(block);
         }
     }
-    if (home.twitch || home.discord) {
+    if (!draft && (home.twitch || home.discord)) {
         let live = sections.find(s => s.grid.classList.contains('member-live'));
         if (!live) {
             section('live-0', 'статус и время', 'Сейчас в сети', 'member-live grid-2-eq');
@@ -1424,13 +1448,13 @@ function profileHome(member, preview) {
     const cue = part(hero, 'div', '', 'scroll-cue');
     part(cue, 'div', '', 'wheel');
     cue.append('листай');
-    const observer = new IntersectionObserver(entries => {
+    const observer = draft ? null : new IntersectionObserver(entries => {
         for (const entry of entries) if (entry.isIntersecting) {
             for (const a of rail.children) a.classList.toggle('active', a.hash === '#' + entry.target.id);
         }
     }, { rootMargin: '-40% 0px -40% 0px' });
     function updateRail() {
-        observer.disconnect();
+        observer?.disconnect();
         rail.replaceChildren();
         const stops = [[hero, 'начало']];
         for (const { node, label, ghost, eyebrow, grid, channels } of sections) {
@@ -1456,28 +1480,29 @@ function profileHome(member, preview) {
             ghost.textContent = String(stops.length + 1).padStart(2, '0');
             stops.push([node, node.id === 'socials' ? 'сети' : node.id === 'library' ? 'списки' : node.id === 'support' ? 'поддержка' : 'пульс']);
         }
-        document.querySelector('.rail-line').hidden = byId('rail-progress').hidden = rail.hidden = cue.hidden = stops.length === 1;
+        doc.querySelector('.rail-line').hidden = byId('rail-progress').hidden = rail.hidden = cue.hidden = stops.length === 1;
         for (const [node, label] of stops) {
             const anchor = link(rail, '', '#' + node.id);
             part(anchor, 'span', '', 'dot');
             part(anchor, 'span', label, 'lbl');
-            observer.observe(node);
+            observer?.observe(node);
         }
     }
     updateRail();
-    if (window.KrafenUI?.observeReveals) window.KrafenUI.observeReveals(container);
+    if (!draft && window.KrafenUI?.observeReveals) window.KrafenUI.observeReveals(container);
     else container.querySelectorAll('.reveal').forEach(el => el.classList.add('visible'));
-    const observerMusic = new MutationObserver(updateRail);
-    for (const key of ['spotify-widget', 'statsfm-widget']) {
-        observerMusic.observe(byId(key), { attributes:true, attributeFilter:['hidden'] });
-    }
-    const footer = part(document.body, 'footer', '', 'site');
+    const footer = part(doc.body, 'footer', '', 'site');
     main.after(footer);
     part(footer, 'div', member.username, 'foot-name');
     part(footer, 'div', 'личный сайт и коллекции');
     if (home.enabled) footer.append(byId('home-privacy').content.cloneNode(true));
+    if (draft) return;
+    const observerMusic = new MutationObserver(updateRail);
+    for (const key of ['spotify-widget', 'statsfm-widget']) {
+        observerMusic.observe(byId(key), { attributes:true, attributeFilter:['hidden'] });
+    }
     window.KrafenUI?.initProfileScroll?.();
-    const destination = document.getElementById(location.hash.slice(1));
+    const destination = doc.getElementById(location.hash.slice(1));
     if (destination && main.contains(destination)) destination.scrollIntoView();
 }
 
@@ -1589,8 +1614,7 @@ async function load() {
     if (member) {
         document.body.classList.add('dashboard-mode');
         byId('dashboard-sidebar').hidden = false;
-        byId('dashboard-overview-cards').hidden = false;
-        showTitle('dashboard-overview-panel');
+        showTitle('edit');
         setupAppearance(member);
         updateOverview(member);
         const form = byId('edit');
@@ -1609,19 +1633,30 @@ async function load() {
         renderSectionOrder(member.section_order || ['watchlist', 'gamelist', 'wishlist', 'setup']);
         byId('social-link-rows').replaceChildren();
         for (const link of member.social_links || []) addSocialLink(link);
-        updateDraft();
-        const connections = await api('me/connections');
-        const spotifyConnection = connections.connections.find(item => item.provider === 'spotify');
-        byId('disconnect-spotify').hidden = !spotifyConnection;
-        byId('connection-status').textContent = spotifyConnection ? `Spotify подключён: ${spotifyConnection.account_name}` : 'Spotify не подключён.';
-        byId('dashboard-connections-count').textContent = String(connections.connections.length);
         byId('delete-account').dataset.username = member.username;
-        byId('handle').textContent = '/' + member.username;
+        try {
+            studio = createStudio(member);
+        } catch (error) {
+            console.error('Предпросмотр недоступен', error);
+        }
+        updateDraft();
         const requested = location.hash.slice(1);
         const panel = document.getElementById(requested);
         activateDashboard(requested === 'builder' || (panel?.hasAttribute('data-dashboard-panel') && requested !== 'invites')
-            ? requested : 'dashboard-overview-panel');
-        notice('');
+            ? requested : 'edit');
+        byId('dashboard-connections-count').textContent = '…';
+        byId('disconnect-spotify').hidden = true;
+        if (!studio) notice('Предпросмотр недоступен. Настройки профиля можно сохранить.', true);
+        try {
+            const { connections } = await api('me/connections');
+            const spotify = connections.find(item => item.provider === 'spotify');
+            byId('disconnect-spotify').hidden = !spotify;
+            byId('connection-status').textContent = spotify ? `Spotify подключён: ${spotify.account_name}` : 'Spotify не подключён.';
+            byId('dashboard-connections-count').textContent = String(connections.length);
+        } catch {
+            byId('connection-status').textContent = 'Не удалось загрузить подключения. Обнови страницу.';
+            byId('dashboard-connections-count').textContent = '—';
+        }
     } else {
         mode(location.hash === '#register');
         byId('auth').hidden = false;

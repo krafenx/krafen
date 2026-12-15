@@ -5,7 +5,8 @@
 const CACHE_VERSION = 'krafen-v19';
 const LAZY_ASSETS = [
     '/home-builder.js?v=19',
-    '/dashboard.css?v=19',
+    '/dashboard.css?v=19.2',
+    '/studio.js?v=19',
     '/fonts/alice-cyrillic-400-normal.woff2',
     '/fonts/alice-latin-400-normal.woff2',
     '/fonts/cormorant-infant-cyrillic-400-italic.woff2',
