@@ -403,7 +403,7 @@
             else open();
         });
         if (closeBtn) closeBtn.addEventListener('click', close);
-        drawer.querySelectorAll('a').forEach((a) => a.addEventListener('click', close));
+        drawer.addEventListener('click', event => { if (event.target.closest('a')) close(); });
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape' && drawer.classList.contains('open')) close();
         });
@@ -1147,6 +1147,7 @@
     if (document.currentScript?.hasAttribute('data-atmosphere-only')) {
         onReady(() => {
             initDock();
+            initMobileNav();
             initGrain();
             initRain();
         });

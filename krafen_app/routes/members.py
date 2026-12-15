@@ -100,6 +100,7 @@ STYLE_OPTIONS = {
     "shape": ("circle", "rounded", "square"),
     "density": ("normal", "compact", "airy"),
     "font": ("default", "serif", "mono"),
+    "intro": ("hero", "flow"),
     "shade": ("normal", "dark", "light"),
 }
 

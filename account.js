@@ -1107,6 +1107,167 @@ byId('badge-form').onsubmit = event => {
     });
 };
 
+function profileHome(member, preview) {
+    const main = document.querySelector('main');
+    main.className = 'member-home';
+    const hero = byId('page-intro');
+    hero.className = 'section hero';
+    byId('page-number').textContent = '01';
+    const inner = part(hero, 'div', '', 'hero-inner');
+    inner.append(byId('profile-avatar'));
+    const inHero = member.appearance?.intro !== 'flow';
+    byId('member-dock').hidden = false;
+    const status = inHero && document.querySelector('[data-widget=status]');
+    if (status) {
+        const pill = part(inner, 'div', '', 'hero-status');
+        pill.dataset.widget = 'status';
+        part(pill, 'span', '', 'dot');
+        pill.append(member.widgets.status);
+        status.remove();
+    }
+    const handle = byId('handle');
+    handle.className = 'hero-eyebrow';
+    handle.textContent = 'profile · /' + member.username;
+    const name = byId('heading');
+    const display = member.display_name;
+    const letters = Array.from(display);
+    const wide = /[^\x20-\x7e]/.test(display) || letters.length > 18;
+    name.className = wide ? 'hero-name wide-name' : 'hero-name';
+    const split = Math.max(1, Math.ceil(letters.length / 2));
+    name.textContent = letters.slice(0, split).join('');
+    part(name, 'span', letters.slice(split).join(''), 'grad');
+    if (!wide && letters.length > 8) name.style.fontSize = 'clamp(44px,' + (132 / letters.length) + 'vw,152px)';
+    inner.append(handle, name);
+    const bio = byId('bio');
+    if (inHero && !bio.hidden) {
+        bio.className = 'hero-tagline';
+        inner.append(bio);
+    }
+    inner.append(byId('public-awards'));
+    const actions = part(inner, 'div', '', 'hero-actions');
+    inner.append(byId('profile-actions'));
+
+    const menu = byId('member-links');
+    const drawer = byId('mobile-nav');
+    menu.hidden = drawer.hidden = byId('menu-toggle').hidden = false;
+    const brand = document.querySelector('.topnav .brand');
+    brand.href = '#page-intro';
+    const mid = Math.ceil(member.username.length / 2);
+    brand.textContent = member.username.slice(0, mid);
+    part(brand, 'em', member.username.slice(mid));
+    function link(parent, text, href, cls) {
+        const anchor = part(parent, 'a', text, cls);
+        anchor.href = href;
+        return anchor;
+    }
+    function nav(label, href) {
+        const anchor = link(menu, label, href);
+        drawer.append(anchor.cloneNode(true));
+    }
+    nav('Главная', '#page-intro');
+    const collections = byId('collections');
+    const socials = byId('profile-social-links');
+    if (!collections.hidden) {
+        const templates = byId('home-cards').content;
+        for (const anchor of [...collections.children]) {
+            if (anchor.hidden) { anchor.remove(); continue; }
+            const card = templates.querySelector('[data-section="' + anchor.dataset.section + '"]').cloneNode(true);
+            card.href = anchor.href;
+            nav(anchor.textContent, card.href);
+            anchor.replaceWith(card);
+        }
+        [...collections.children].forEach((card, i) => {
+            card.querySelector('.num').textContent = String(i + 1).padStart(2, '0');
+        });
+        link(actions, 'Коллекции', '#library', 'btn-primary');
+    }
+    if (!socials.hidden) {
+        for (const [i, anchor] of [...socials.children].entries()) {
+            if (!anchor.classList.contains('link-card')) continue;
+            const label = anchor.firstChild.textContent;
+            anchor.replaceChildren();
+            anchor.className = 'social-card';
+            part(anchor, 'span', String(i+1).padStart(2,'0'), 'num');
+            part(anchor, 'span', '↗', 'mono');
+            part(anchor, 'div', label, 'name');
+            part(anchor, 'div', anchor.hostname, 'desc');
+            part(anchor, 'span', '›', 'chev');
+        }
+        link(actions, 'Контакты', '#socials', actions.children.length ? 'btn-ghost' : 'btn-primary');
+    }
+    const back = byId('back');
+    nav(preview ? 'В кабинет' : 'Мой профиль', '/dashboard');
+    back.hidden = true;
+    const container = byId('profile-blocks');
+    const parts = [...container.children];
+    let lastGroup;
+    const sections = [];
+    function section(id, label, title, gridClass) {
+        const node = part(container, 'section', '', 'section');
+        node.id = id;
+        const ghost = part(node, 'div', '', 'ghost');
+        ghost.setAttribute('aria-hidden', 'true');
+        const eyebrow = part(node, 'div', '', 'sec-eyebrow');
+        part(node, 'h2', title);
+        const grid = part(node, 'div', '', gridClass);
+        sections.push({ node, label, ghost, eyebrow, grid });
+        return grid;
+    }
+    for (const block of parts) {
+        if (block === collections || block === socials) {
+            lastGroup = null;
+            if (block.hidden) continue;
+            const grid = block === collections
+                ? section('library', 'личные списки', 'Коллекции и разделы', 'social-grid')
+                : section('socials', 'на связи', 'Соцсети и контакты', 'social-grid');
+            block.className = 'social-grid';
+            grid.replaceWith(block);
+            sections.at(-1).grid = block;
+        } else {
+            if (!lastGroup) lastGroup = section('live-' + sections.length, 'пульс', 'Сейчас', 'member-live');
+            lastGroup.append(block);
+        }
+    }
+    const rail = byId('profile-rail');
+    const cue = part(hero, 'div', '', 'scroll-cue');
+    part(cue, 'div', '', 'wheel');
+    cue.append('листай');
+    const observer = new IntersectionObserver(entries => {
+        for (const entry of entries) if (entry.isIntersecting) {
+            for (const a of rail.children) a.classList.toggle('active', a.hash === '#' + entry.target.id);
+        }
+    }, { rootMargin: '-40% 0px -40% 0px' });
+    function updateRail() {
+        observer.disconnect();
+        rail.replaceChildren();
+        const stops = [[hero, 'начало']];
+        for (const { node, label, ghost, eyebrow, grid } of sections) {
+            node.hidden = ![...grid.children].some(child => !child.hidden);
+            if (node.hidden) continue;
+            eyebrow.textContent = String(stops.length).padStart(2, '0') + ' / ' + label;
+            ghost.textContent = String(stops.length + 1).padStart(2, '0');
+            stops.push([node, label]);
+        }
+        rail.hidden = cue.hidden = stops.length === 1;
+        for (const [node, label] of stops) {
+            const anchor = link(rail, '', '#' + node.id);
+            part(anchor, 'span', '', 'dot');
+            part(anchor, 'span', label, 'lbl');
+            observer.observe(node);
+        }
+    }
+    updateRail();
+    const observerMusic = new MutationObserver(updateRail);
+    for (const key of ['spotify-widget', 'statsfm-widget']) {
+        observerMusic.observe(byId(key), { attributes:true, attributeFilter:['hidden'] });
+    }
+    const footer = part(main, 'footer', '', 'site');
+    part(footer, 'div', member.username, 'foot-name');
+    link(footer, 'krafen ↗', '/', 'btn-ghost');
+    const destination = document.getElementById(location.hash.slice(1));
+    if (destination && main.contains(destination)) destination.scrollIntoView();
+}
+
 function publicCommunity(member, preview) {
     const awardsBox = byId('public-awards');
     for (const key of member.badges) part(awardsBox, 'span', awards[key][0]);
@@ -1177,10 +1338,9 @@ async function load() {
         arrangeProfile(member);
         publicCommunity(member, preview);
         renderSocialLinks(member.social_links);
+        profileHome(member, preview);
         if (member.spotify_public) loadSpotifyWidget(slug);
         if (member.statsfm_public) loadStatsFmWidget(slug);
-        byId('back').href = '/dashboard';
-        byId('back').textContent = preview ? 'Вернуться в кабинет' : 'Мой профиль';
         notice('');
         return;
     }
