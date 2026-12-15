@@ -15,7 +15,6 @@
     <style nonce="__CSP_NONCE__">
         [hidden] { display: none !important; }
         .page-section { max-width: 760px; margin: auto; }
-        .dashboard-stat.glass { margin-top:0; }
         .page-section .glass { padding: clamp(20px,4vw,36px); margin-top: 24px; }
         .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
         #collections { margin-top: 24px; }
@@ -58,9 +57,7 @@
         #public-awards { margin:18px 0; }
         #public-awards span { border:1px solid var(--accent); padding:7px 12px; border-radius:40px; }
         [data-align=center] :is(#public-awards,#profile-actions) { justify-content:center; }
-        #profile-guide { padding: 18px; margin-bottom: 20px; }
         #profile-url { overflow-wrap: anywhere; white-space: normal; max-width: 100%; }
-        #profile-progress { display: block; width: 100%; height: 8px; margin: 10px 0; accent-color: var(--silver-bright); }
         #share-status { margin: 8px 0 16px; }
         #notice, output { display: block; margin-top: 16px; color: var(--silver-bright); }
         #notice.error { color: #ffbaba; }
@@ -128,16 +125,9 @@
         body { overflow-x:clip; }
         .page-section { isolation:isolate; }
         .page-section .ghost { z-index:-1; }
-        body.dashboard-mode .page-section { max-width:1120px; }
         body.auth-mode .page-section { max-width:660px; }
         body:not(.styled-profile) .topnav { gap:22px; mask-image:none; -webkit-mask-image:none; }
         #back { flex:none; }
-        #dashboard-sidebar { display:flex; gap:clamp(12px,1.9vw,30px); align-items:center; overflow-x:auto; scrollbar-width:none; }
-        #dashboard-sidebar::-webkit-scrollbar { display:none; }
-        .dashboard-nav-link { flex:none; padding:14px 0; color:var(--silver); font-size:10px; font-weight:600; letter-spacing:.15em; text-transform:uppercase; text-decoration:none; position:relative; }
-        .dashboard-nav-link:hover, .dashboard-nav-link.active { color:#fff; }
-        .dashboard-nav-link.active::after { content:""; position:absolute; bottom:4px; left:50%; width:5px; height:5px; border-radius:50%; background:var(--crimson-light); box-shadow:0 0 10px var(--crimson-bright); }
-        .dashboard-nav-link:focus-visible { outline-offset:-2px; }
         #page-intro { margin-bottom:30px; }
         #page-intro .page-display { font-size:clamp(70px,10vw,138px); }
         #page-intro .page-tagline { max-width:100%; overflow-wrap:anywhere; }
@@ -146,17 +136,6 @@
         .styled-profile[data-align=center] #page-intro { text-align:center; }
         .styled-profile[data-align=center] #handle { justify-content:center; }
         .styled-profile .page-section { padding-top:112px; }
-        #dashboard-overview-cards { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; }
-        .dashboard-stat { padding:18px 20px; border-radius:16px; }
-        .dashboard-stat-label { color:var(--silver); font-size:10px; letter-spacing:.13em; text-transform:uppercase; }
-        .dashboard-stat-value { display:block; margin-top:10px; font:400 25px/1.2 var(--font-heading); overflow-wrap:anywhere; }
-        #profile-guide { padding:clamp(20px,3vw,32px); }
-        #profile-guide label { font-size:11px; text-transform:uppercase; letter-spacing:.14em; }
-        #profile-progress { height:5px; accent-color:var(--crimson-bright); }
-        #profile-progress::-webkit-progress-bar { background:var(--line); border-radius:10px; }
-        #profile-progress::-webkit-progress-value { background:linear-gradient(90deg,var(--crimson),var(--crimson-light)); border-radius:10px; }
-        #profile-tip { margin-bottom:0; }
-        .page-section #collections { gap:9px; }
         .glass { min-width:0; }
         .page-section :is(h2,h3):not(.widget-caption) { color:var(--silver-bright); font-family:var(--font-heading); font-weight:400; line-height:1.22; overflow-wrap:anywhere; }
         .page-section h2:not(.widget-caption) { font-size:clamp(25px,3vw,34px); }
@@ -195,16 +174,7 @@
         .auth-mode:has(#invites:not([hidden])) .page-section { max-width:1000px; }
         [data-dashboard-panel]:not([hidden]) { animation:dashboard-enter .3s var(--ease); }
         @keyframes dashboard-enter { from { opacity:0; transform:translateY(6px); } }
-        @media(max-width:1100px) {
-            .dashboard-mode .topnav { flex-wrap:wrap; gap:4px; padding:10px 20px 0; background:rgba(5,5,5,.94); border-bottom:1px solid var(--line); }
-            #dashboard-sidebar { order:3; flex-basis:100%; gap:22px; }
-            .dashboard-mode .page-section { padding-top:134px; }
-        }
         @media(max-width:800px) {
-            #dashboard-overview-cards { grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; }
-            .dashboard-stat { padding:14px; }
-            .dashboard-stat-label { font-size:9px; letter-spacing:.08em; }
-            .dashboard-stat-value { font-size:21px; }
             .page-section .glass { padding:18px; }
             #page-intro { margin-bottom:22px; }
             #page-intro .page-display { font-size:clamp(58px,15.5vw,100px); }
@@ -291,9 +261,10 @@
             .styled-profile .topnav .brand { max-width:56vw; }
         }
     </style>
+    <link rel="stylesheet" href="/dashboard.css?v=19">
     <script defer nonce="__CSP_NONCE__" data-atmosphere-only src="/app.js?v=member-shell5"></script>
     <script defer nonce="__CSP_NONCE__" src="/home-builder.js?v=19"></script>
-    <script defer nonce="__CSP_NONCE__" src="/account.js?v=39"></script>
+    <script defer nonce="__CSP_NONCE__" src="/account.js?v=40"></script>
 </head>
 <body>
     <div id="glow" hidden></div><div id="flash" hidden></div>
@@ -302,18 +273,26 @@
     <nav class="topnav" aria-label="Навигация">
         <a class="brand" href="/">kra<em>fen</em></a>
         <div id="dashboard-sidebar" hidden>
-            <a class="dashboard-nav-link active" href="#dashboard-overview-panel" data-dashboard-target="dashboard-overview-panel"> Панель</a>
-            <a class="dashboard-nav-link" href="#edit" data-dashboard-target="edit"> Профиль</a>
-            <a class="dashboard-nav-link" href="#builder" data-dashboard-target="builder"> Конструктор</a>
-            <a class="dashboard-nav-link" href="#appearance" data-dashboard-target="appearance"> Оформление</a>
-            <a class="dashboard-nav-link" href="#community" data-dashboard-target="community"> Сообщество</a>
-            <a class="dashboard-nav-link" href="#account-connections" data-dashboard-target="account-connections"> Подключения</a>
-            <a class="dashboard-nav-link" href="#account-security" data-dashboard-target="account-security"> Данные</a>
-            <a class="dashboard-nav-link" href="#invites" id="dashboard-sidebar-admin" data-dashboard-target="invites" hidden> Участники</a>
+            <a class="dashboard-nav-link active" href="#dashboard-overview-panel" data-dashboard-target="dashboard-overview-panel"><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Обзор</a>
+            <a class="dashboard-nav-link" href="#edit" data-dashboard-target="edit"><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-1q0-5 8-5t8 5v1"/></svg>Профиль</a>
+            <a class="dashboard-nav-link" href="#builder" data-dashboard-target="builder"><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>Конструктор</a>
+            <a class="dashboard-nav-link" href="#appearance" data-dashboard-target="appearance"><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21a9 9 0 1 1 9-9q0 4-4 4h-2q-2 0-1 2.5T12 21M7 12h.4M9 8h.4M14 7h.4M17 11h.4"/></svg>Оформление</a>
+            <a class="dashboard-nav-link" href="#community" data-dashboard-target="community"><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M2 20v-1q0-4 7-4t7 4v1M16 4a4 4 0 0 1 0 8M19 15q3 1 3 5"/></svg>Сообщество</a>
+            <a class="dashboard-nav-link" href="#account-connections" data-dashboard-target="account-connections"><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m14 4 6 6m-9-3 6 6 3-3-6-6zM17 1l-3 3m9 3-3 3M3 14l7 7 4-4-7-7zM2 22l4-4M9 12l2-2m1 5 2-2"/></svg>Подключения</a>
+            <a class="dashboard-nav-link" href="#account-security" data-dashboard-target="account-security"><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22q-9-4-9-13V5l9-3 9 3v4q0 9-9 13M8.5 12l2.5 2.5 5-5"/></svg>Данные</a>
+            <a class="dashboard-nav-link" href="#invites" id="dashboard-sidebar-admin" data-dashboard-target="invites" hidden><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M2 20v-1q0-4 7-4t7 4v1M16 4a4 4 0 0 1 0 8M19 15q3 1 3 5"/></svg>Участники</a>
         </div>
         <div id="member-links" class="links" hidden></div>
         <button class="menu-toggle" id="menu-toggle" type="button" aria-expanded="false" aria-controls="mobile-nav" hidden>Меню</button>
-        <a class="btn-action" href="/" id="back">← На главную</a>
+        <a class="btn-action" href="/" id="back"><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12H4m6-6-6 6 6 6"/></svg>На главную</a>
+        <div id="dash-user" hidden>
+            <span class="dash-avatar" aria-hidden="true"></span>
+            <span id="dash-username"></span>
+            <button type="button" id="dash-menu" aria-expanded="false" aria-controls="dashboard-sidebar">
+                Разделы<svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
+            </button>
+            <button id="logout" type="button" aria-label="Выйти" title="Выйти"><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5"/></svg></button>
+        </div>
     </nav>
     <div class="mobile-nav" id="mobile-nav" aria-label="Мобильное меню" hidden>
         <button class="mobile-nav-close" type="button" aria-label="Закрыть меню">✕</button>
@@ -417,34 +396,58 @@
         <h1 class="page-display" id="heading">kra<span class="grad">fen</span></h1>
         <div class="actions" id="public-awards" hidden></div>
         <div class="actions" id="profile-actions" hidden></div>
-        <p class="page-tagline" id="dashboard-welcome" hidden></p>
+        <a id="dash-open" hidden>Моя страница<svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
         </header>
         <div id="dashboard-overview-panel" data-dashboard-panel>
-        <div id="dashboard-overview-cards" hidden>
-            <div class="dashboard-stat glass no-lift"><span class="dashboard-stat-label">Публичная страница</span><strong class="dashboard-stat-value" id="dashboard-public-status">Закрыта</strong></div>
-            <div class="dashboard-stat glass no-lift"><span class="dashboard-stat-label">Открытые разделы</span><strong class="dashboard-stat-value" id="dashboard-sections-count">0 из 4</strong></div>
-            <div class="dashboard-stat glass no-lift"><span class="dashboard-stat-label">Ссылки профиля</span><strong class="dashboard-stat-value" id="dashboard-links-count">0</strong></div>
-            <div class="dashboard-stat glass no-lift"><span class="dashboard-stat-label">Подключения</span><strong class="dashboard-stat-value" id="dashboard-connections-count">0</strong></div>
-        </div>
-        <section class="glass no-lift" id="profile-guide" hidden aria-label="Настройка страницы">
-            <div class="actions">
-                <a class="btn-action" id="profile-url" dir="ltr"></a>
-                <button class="btn-action" type="button" id="copy-url" hidden>Скопировать ссылку</button>
-                <a class="btn-primary sm" href="#edit" data-dashboard-target="edit">Настроить профиль</a>
+            <section id="dashboard-overview-cards" aria-label="Мой профиль" hidden>
+                <div class="dash-cover">
+                    <img id="dash-banner" alt="" hidden>
+                    <span class="dash-avatar" aria-hidden="true"></span>
+                    <div class="dash-identity">
+                        <h2 id="dash-name" dir="auto"></h2>
+                        <div class="dash-address">
+                            <a id="profile-url" dir="ltr"></a>
+                            <button type="button" id="copy-url" aria-label="Скопировать ссылку" title="Скопировать ссылку" hidden><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9h12v12H9zM15 6V3H3v12h3"/></svg></button>
+                        </div>
+                    </div>
+                    <a class="dash-edit" href="#edit" data-dashboard-target="edit"><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 16 12-12q2-2 4 0t0 4L8 20l-5 1zM14 6l4 4"/></svg>Настроить профиль</a>
+                </div>
+                <a class="dashboard-stat" href="#edit" data-dashboard-target="edit">
+                    <span><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12Q12-4 22 12 12 28 2 12M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0"/></svg>Профиль</span>
+                    <strong id="dashboard-public-status"></strong>
+                </a>
+                <a class="dashboard-stat" href="#edit" data-dashboard-target="edit">
+                    <span><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>Разделы</span>
+                    <strong id="dashboard-sections-count" title="Открыто разделов"></strong>
+                </a>
+                <a class="dashboard-stat" href="#edit" data-dashboard-target="edit">
+                    <span><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 1 0-7l2-2a5 5 0 1 1 7 7l-2 2M14 11a5 5 0 0 1 0 7l-2 2a5 5 0 1 1-7-7l2-2"/></svg>Ссылки</span>
+                    <strong id="dashboard-links-count"></strong>
+                </a>
+                <a class="dashboard-stat" href="#account-connections" data-dashboard-target="account-connections">
+                    <span><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m14 4 6 6m-9-3 6 6 3-3-6-6zM17 1l-3 3m9 3-3 3M3 14l7 7 4-4-7-7zM2 22l4-4M9 12l2-2m1 5 2-2"/></svg>Подключения</span>
+                    <strong id="dashboard-connections-count"></strong>
+                </a>
+            </section>
+            <div class="dash-section-head">
+                <h2>Мои коллекции</h2>
+                <a href="#builder" data-dashboard-target="builder"><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>Конструктор</a>
             </div>
-            <p class="hint" id="share-status" role="status"></p>
-            <label for="profile-progress">Заполнение профиля · <span id="profile-percent"></span></label>
-            <progress id="profile-progress" max="3"></progress>
-            <p class="hint" id="profile-tip"></p>
-            <p class="hint">Начни с коллекции ниже. Открой Watchlist, нажми «+ Добавить тайтл» и найди первый фильм. Публиковать профиль для этого не нужно.</p>
-        </section>
-        <noscript>Для работы с профилем включи JavaScript.</noscript>
-        <nav class="actions" id="collections" aria-label="Коллекции" hidden>
-            <a class="btn-action" data-section="watchlist">Watchlist</a>
-            <a class="btn-action" data-section="gamelist">Gamelist</a>
-            <a class="btn-action" data-section="wishlist">Wishlist</a>
-            <a class="btn-action" data-section="setup">Setup</a>
-        </nav>
+            <nav id="collections" aria-label="Коллекции" hidden>
+                <a data-section="watchlist" data-description="Фильмы и сериалы"><span><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10h18v9q0 2-2 2H5q-2 0-2-2zM3 10 2 5l18-3 1 5zM7 4l4 4m2-5 4 4"/></svg></span><svg class="dash-icon dash-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg><strong>Watchlist</strong></a>
+                <a data-section="gamelist" data-description="Игры"><span><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h8q4 0 5 6l1 5q0 4-4 2l-3-3H9l-3 3q-4 2-4-2l1-5q1-6 5-6zM6 11h4M8 9v4m7-1h.1M18 10h.1"/></svg></span><svg class="dash-icon dash-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg><strong>Gamelist</strong></a>
+                <a data-section="wishlist" data-description="Желания"><span><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21 4 13C-3 5 7-1 12 7 17-1 27 5 20 13z"/></svg></span><svg class="dash-icon dash-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg><strong>Wishlist</strong></a>
+                <a data-section="setup" data-description="Мои устройства"><span><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V6q0-2 2-2M12 17v4m-5 0h10"/></svg></span><svg class="dash-icon dash-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg><strong>Setup</strong></a>
+            </nav>
+            <section id="profile-guide" hidden aria-label="Настройка страницы">
+                <div>
+                    <label for="profile-progress">Заполнение профиля <span id="profile-percent"></span></label>
+                    <progress id="profile-progress" max="3"></progress>
+                </div>
+                <p id="profile-tip"></p>
+                <a href="#edit" data-dashboard-target="edit" aria-label="Перейти к настройке профиля"><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a>
+            </section>
+            <p id="share-status" role="status"></p>
         </div>
         <div id="profile-blocks"></div>
         <p id="bio" class="glass no-lift" hidden></p>
@@ -514,17 +517,17 @@
             <p class="hint" id="visibility-help">Пока профиль закрыт, его не видят другие участники и гости. После публикации гости увидят имя, оформление и выбранные блоки. Видимость каждого раздела коллекций можно настроить отдельно. Spotify и stats.fm включаются только с твоего согласия.</p>
             <fieldset class="field" id="builder">
                 <legend class="field-label">Конструктор профиля</legend>
-                <p class="hint">Перетаскивай блоки за ⠿ или используй стрелки. Галочка разрешает показ гостям. Скрытие коллекций закроет и прямые ссылки на них.</p>
+                <p class="hint">Меняй порядок блоков перетаскиванием или стрелками. Отметь видимые гостям блоки. Если скрыть коллекции, прямые ссылки на них тоже закроются.</p>
                 <div class="widget-editor">
                     <button class="btn-action" type="button" id="apply-home">Как на главной</button>
-                    <p class="hint">Расставит секции как у Krafen и добавит часы. Существующие данные и настройки доступа сохранятся. Музыку подключи в разделе «Подключения», соцсети добавь в «Профиле».</p>
+                    <p class="hint">Блоки встанут в порядке главной страницы Krafen. Добавятся часы. Данные и доступ сохранятся.</p>
                     <label class="field"><input type="checkbox" id="home-enabled"> Показывать дополнения главной</label>
                     <fieldset id="home-fields" hidden disabled>
                         <legend class="field-label">Заполни только нужные поля. Их увидят посетители профиля после сохранения.</legend>
                     </fieldset>
                 </div>
                 <h3>Библиотека виджетов</h3>
-                <p class="hint">Добавь виджет, заполни его и отметь в списке ниже, чтобы показать гостям. Сохранение общее для всей формы.</p>
+                <p class="hint">Выбери виджет и заполни его. Чтобы показать его гостям, отметь в списке ниже.</p>
                 <div id="widget-library"></div>
                 <div id="widget-editors"></div>
                 <h3>Порядок и видимость</h3>
@@ -586,11 +589,9 @@
                 <p id="draft-sections"></p>
                 <small class="hint">Изменения вступят в силу после сохранения.</small>
             </section>
-            <div class="actions">
-                <button type="submit" class="btn-primary">Сохранить</button>
-                <a class="btn-action" id="preview">Моя страница ↗</a>
-                <a class="btn-action" id="guest-view" hidden>Как видят гости ↗</a>
-                <button class="btn-action" type="button" id="logout">Выйти</button>
+            <div class="actions dash-save">
+                <button type="submit" class="btn-primary"><svg class="dash-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 16 12-12q2-2 4 0t0 4L8 20l-5 1zM14 6l4 4"/></svg>Сохранить</button>
+                <a class="btn-action" id="guest-view" hidden>Вид гостя ↗</a>
             </div>
         </form>
         <form class="glass no-lift" id="appearance" method="post" hidden data-dashboard-panel>

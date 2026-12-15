@@ -145,6 +145,9 @@ async function run() {
             assert.equal((await guest.request.get('/' + username)).status(), 404);
             assert.equal(await member.isVisible('#copy-url'), false);
             assert.equal(await member.getAttribute('#profile-url', 'href'), '/' + username);
+            assert.equal(await member.getAttribute('#dash-open', 'href'), '/' + username);
+            assert.equal(await member.textContent('#dash-username'), username);
+            assert.equal(await member.locator('#dash-banner').isVisible(), false);
             users.push({ member, username, password });
         }
 
@@ -152,9 +155,17 @@ async function run() {
         await member.goto('/dashboard#appearance');
         for (const width of [320, 768, 1440]) {
             await member.setViewportSize({ width, height: 900 });
+            if (width <= 768) {
+                await member.click('#dash-menu');
+                assert.equal(await member.getAttribute('#dash-menu', 'aria-expanded'), 'true');
+                await member.keyboard.press('Escape');
+                assert.equal(await member.getAttribute('#dash-menu', 'aria-expanded'), 'false');
+                await member.click('#dash-menu');
+            }
             for (const target of ['edit', 'builder', 'appearance', 'community', 'account-connections', 'account-security', 'dashboard-overview-panel']) {
                 await member.click('.dashboard-nav-link[data-dashboard-target=' + target + ']');
                 await member.waitForSelector('#heading .grad');
+                assert.equal(await member.getAttribute('#dash-menu', 'aria-expanded'), 'false');
                 assert.equal(await member.getAttribute('.dashboard-nav-link.active', 'data-dashboard-target'), target);
                 assert.ok(await member.evaluate(() => document.documentElement.scrollWidth <= innerWidth), target + ' overflow at ' + width);
             }
@@ -184,6 +195,10 @@ async function run() {
         await member.click('[aria-label="Цвет #79e0cb"]');
         await member.click('#appearance [type=submit]');
         await member.getByText('Оформление сохранено.', { exact: true }).waitFor();
+        await member.click('.dashboard-nav-link[href="#dashboard-overview-panel"]');
+        await member.waitForSelector('#dash-banner');
+        await member.waitForSelector('.dash-cover .dash-avatar img');
+        await member.click('.dashboard-nav-link[href="#appearance"]');
         await member.reload();
         await member.waitForSelector('#sample-avatar');
         assert.equal(await member.inputValue('#accent'), '#79e0cb');
@@ -240,6 +255,8 @@ async function run() {
         assert.equal(await member.locator('#collections a:not([hidden])').count(), 4);
         assert.equal(await member.getAttribute('#copy-url', 'hidden'), null);
         assert.equal(await member.textContent('#profile-percent'), '67%');
+        assert.equal(await member.textContent('#dash-name'), 'Первый участник');
+        assert.equal(await member.textContent('#dashboard-sections-count'), '1 из 4');
         await member.check('#show-links');
         await member.click('#add-social-link');
         await member.fill('.social-link-row input[type=url]', 'https://example.org/music');

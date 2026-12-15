@@ -12,7 +12,12 @@ const messages = {
     missing: 'Профиль недоступен.'
 };
 
+let noticeTimer;
 function notice(text, error = false) {
+    clearTimeout(noticeTimer);
+    if (text && !error && document.body.classList.contains('dashboard-mode')) {
+        noticeTimer = setTimeout(() => notice(''), 5000);
+    }
     byId('notice').textContent = text;
     byId('notice').classList.toggle('error', error);
 }
@@ -42,27 +47,30 @@ async function perform(button, action) {
 }
 
 const pageTitles = {
-    login: ['00', 'Вход в кабинет', 'log', 'in'],
-    register: ['00', 'Регистрация по приглашению', 'sign', 'up'],
-    'dashboard-overview-panel': ['01', 'Личный кабинет', 'dash', 'board'],
-    edit: ['02', 'Профиль и видимость', 'pro', 'file'],
-    builder: ['03', 'Конструктор профиля', 'buil', 'der'],
-    appearance: ['04', 'Оформление страницы', 'sty', 'ling'],
-    community: ['05', 'Друзья и достижения', 'comm', 'unity'],
-    'account-connections': ['06', 'Подключения', 'connect', 'ions'],
-    'account-security': ['07', 'Безопасность и данные', 'secu', 'rity'],
-    invites: ['08', 'Участники и приглашения', 'mem', 'bers']
+    login: ['00', 'Вход в кабинет'],
+    register: ['00', 'Регистрация по приглашению'],
+    'dashboard-overview-panel': ['01', 'Личный кабинет'],
+    edit: ['02', 'Профиль и видимость'],
+    builder: ['03', 'Конструктор профиля'],
+    appearance: ['04', 'Оформление страницы'],
+    community: ['05', 'Друзья и достижения'],
+    'account-connections': ['06', 'Подключения'],
+    'account-security': ['07', 'Безопасность и данные'],
+    invites: ['08', 'Участники и приглашения']
 };
 
 function showTitle(target) {
-    const [number, label, start, end] = pageTitles[target];
+    const [number, label] = pageTitles[target];
     byId('page-number').textContent = number;
     byId('handle').textContent = number + ' / ' + label;
     const accent = document.createElement('span');
     accent.className = 'grad';
-    accent.textContent = end;
-    byId('heading').replaceChildren(start, accent);
-    byId('dashboard-welcome').hidden = target !== 'dashboard-overview-panel';
+    const dashboard = document.body.classList.contains('dashboard-mode');
+    accent.textContent = '.';
+    const tab = byId('dashboard-sidebar').querySelector('[data-dashboard-target="' + target + '"]');
+    const title = target === 'register' ? 'Регистрация' : target === 'login' ? 'Вход' : tab.textContent;
+    if (!dashboard && target !== 'invites') byId('handle').textContent = 'Закрытая альфа';
+    byId('heading').replaceChildren(title, accent);
     document.title = label + ' · krafen';
 }
 
@@ -83,11 +91,26 @@ function mode(register) {
     notice('');
 }
 
+const dashMenu = byId('dash-menu');
+function setMenuOpen(open) {
+    dashMenu.setAttribute('aria-expanded', String(open));
+    byId('dashboard-sidebar').classList.toggle('expanded', open);
+}
+dashMenu.onclick = () => setMenuOpen(dashMenu.getAttribute('aria-expanded') !== 'true');
+document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && dashMenu.getAttribute('aria-expanded') === 'true') {
+        setMenuOpen(false);
+        dashMenu.focus();
+    }
+});
+
 let dashboardAdminEnabled = false;
 function activateDashboard(target) {
     const selected = document.getElementById(target === 'builder' ? 'edit' : target);
     if (!selected || !selected.hasAttribute('data-dashboard-panel')) return;
     if (selected.id === 'invites' && !dashboardAdminEnabled) return;
+    setMenuOpen(false);
+    notice('');
     for (const panel of document.querySelectorAll('[data-dashboard-panel]')) {
         panel.hidden = panel !== selected;
     }
@@ -164,6 +187,9 @@ byId('edit').onsubmit = event => {
 byId('disconnect-spotify').onclick = () => perform(byId('disconnect-spotify'), async () => {
     await api('me/connections/spotify', 'DELETE');
     byId('connection-status').textContent = 'Spotify отключён.';
+    byId('disconnect-spotify').hidden = true;
+    const count = byId('dashboard-connections-count');
+    count.textContent = String(Math.max(0, Number(count.textContent) - 1));
 });
 
 byId('logout').onclick = () => perform(byId('logout'), async () => {
@@ -1074,6 +1100,7 @@ function setupAppearance(member) {
             const patch = { ...changes };
             for (const encode of encoders) encode(patch);
             saved = (await api('me/appearance', 'PUT', patch)).appearance;
+            updateDashboardArt(saved);
             reset();
             status.textContent = 'Оформление сохранено.';
         } catch (error) {
@@ -1474,15 +1501,43 @@ function publicCommunity(member, preview) {
     }
 }
 
+function updateDashboardArt(appearance = {}) {
+    const banner = byId('dash-banner');
+    banner.hidden = !appearance.banner;
+    if (appearance.banner) banner.src = appearance.banner;
+    else banner.removeAttribute('src');
+    for (const avatar of document.querySelectorAll('.dash-avatar')) {
+        if (appearance.avatar) {
+            const image = new Image();
+            image.alt = '';
+            image.src = appearance.avatar;
+            avatar.replaceChildren(image);
+        } else {
+            avatar.textContent = avatar.dataset.initial;
+        }
+    }
+}
+
 function updateOverview(member) {
     byId("sample-name").textContent = member.display_name;
     byId("sample-bio").textContent = member.bio;
-    byId('dashboard-welcome').textContent = 'С возвращением, ' + member.display_name + '.';
+    const username = member.username || byId('delete-account').dataset.username;
+    const name = member.display_name.trim() || username;
+    byId('dash-name').textContent = name;
+    byId('dash-name').title = name;
+    byId('dash-username').textContent = username;
+    byId('dash-user').hidden = false;
+    byId('dash-open').href = '/' + username;
+    byId('dash-open').hidden = false;
+    for (const avatar of document.querySelectorAll('.dash-avatar')) {
+        avatar.dataset.initial = Array.from(name)[0].toUpperCase();
+        if (!avatar.firstElementChild) avatar.textContent = avatar.dataset.initial;
+    }
+    if (member.appearance) updateDashboardArt(member.appearance);
 
-    byId('dashboard-public-status').textContent = member.public ? (member.friends_only ? 'Для друзей' : 'Открыта') : 'Закрыта';
+    byId('dashboard-public-status').textContent = member.public ? (member.friends_only ? 'Для друзей' : 'Открыт') : 'Закрыт';
     byId('dashboard-sections-count').textContent = (member.public && !member.layout.hidden.includes('collections') ? member.public_sections.length : 0) + ' из 4';
     byId('dashboard-links-count').textContent = String(member.social_links.length);
-    const username = member.username || byId('delete-account').dataset.username;
     showCollections(username, member.section_order, member.section_order);
     byId('profile-guide').hidden = false;
     const url = byId('profile-url');
@@ -1557,11 +1612,11 @@ async function load() {
         updateDraft();
         const connections = await api('me/connections');
         const spotifyConnection = connections.connections.find(item => item.provider === 'spotify');
+        byId('disconnect-spotify').hidden = !spotifyConnection;
         byId('connection-status').textContent = spotifyConnection ? `Spotify подключён: ${spotifyConnection.account_name}` : 'Spotify не подключён.';
         byId('dashboard-connections-count').textContent = String(connections.connections.length);
         byId('delete-account').dataset.username = member.username;
         byId('handle').textContent = '/' + member.username;
-        byId('preview').href = '/' + member.username;
         const requested = location.hash.slice(1);
         const panel = document.getElementById(requested);
         activateDashboard(requested === 'builder' || (panel?.hasAttribute('data-dashboard-panel') && requested !== 'invites')
