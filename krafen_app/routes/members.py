@@ -2,6 +2,7 @@
 import base64
 import hashlib
 from io import BytesIO
+from datetime import date
 import hmac
 import json
 import re
@@ -94,15 +95,28 @@ def _member_spotify_track(item, playing):
 IMAGE_SIZES = {"avatar": (320, 320), "banner": (1200, 400), "background": (1440, 900)}
 
 
+STYLE_OPTIONS = {
+    "align": ("left", "center"),
+    "shape": ("circle", "rounded", "square"),
+    "density": ("normal", "compact", "airy"),
+    "font": ("default", "serif", "mono"),
+    "shade": ("normal", "dark", "light"),
+}
+
+
 def appearance_patch(body):
     from PIL import Image
 
-    if not body or set(body) - {*IMAGE_SIZES, "accent"}:
+    if not body or set(body) - {*IMAGE_SIZES, *STYLE_OPTIONS, "accent"}:
         raise HTTPException(422, "invalid_appearance")
     result = {}
     for key, value in body.items():
         if value is None:
             result[key] = None
+        elif key in STYLE_OPTIONS:
+            if value not in STYLE_OPTIONS[key]:
+                raise HTTPException(422, "invalid_appearance")
+            result[key] = value
         elif key == "accent":
             if not isinstance(value, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
                 raise HTTPException(422, "invalid_appearance")
@@ -173,14 +187,41 @@ def profile_saved_sections(profile):
 BLOCKS = ("collections", "bio", "links", "statsfm", "spotify")
 
 
+WIDGETS = {"status", "quote", "clock", "countdown", "tags"}
+
+
+def valid_widget(key, value):
+    def text(item, limit):
+        return isinstance(item, str) and bool(item.strip()) and len(item) <= limit
+
+    if key == "tags":
+        return (isinstance(value, list) and 1 <= len(value) <= 12
+                and all(text(tag, 24) for tag in value)
+                and len({tag.strip().casefold() for tag in value}) == len(value))
+    if key == "clock":
+        return type(value) is int and -720 <= value <= 840 and value % 15 == 0
+    if key == "countdown":
+        if not isinstance(value, dict) or set(value) != {"title", "date"} or not text(value["title"], 64):
+            return False
+        try:
+            return date.fromisoformat(value["date"]).isoformat() == value["date"]
+        except (ValueError, TypeError):
+            return False
+    return text(value, 100 if key == "status" else 280)
+
+
 def normalize_layout(value):
-    if not isinstance(value, dict) or set(value) != {"order", "hidden"}:
+    if not isinstance(value, dict) or set(value) not in ({"order", "hidden"}, {"order", "hidden", "widgets"}):
+        raise HTTPException(422, "invalid_fields")
+    widgets = value.get("widgets", {})
+    if not isinstance(widgets, dict) or not set(widgets) <= WIDGETS or not all(
+            valid_widget(key, item) for key, item in widgets.items()):
         raise HTTPException(422, "invalid_fields")
     order, hidden = value["order"], value["hidden"]
     if (not isinstance(order, list) or not isinstance(hidden, list)
             or any(not isinstance(key, str) for key in order + hidden)
-            or len(order) != len(BLOCKS) or set(order) != set(BLOCKS)
-            or len(set(hidden)) != len(hidden) or not set(hidden) <= {"collections", "bio", "links"}):
+            or len(order) != len(BLOCKS) + len(widgets) or set(order) != set(BLOCKS) | set(widgets)
+            or len(set(hidden)) != len(hidden) or not set(hidden) <= {"collections", "bio", "links", *widgets}):
         raise HTTPException(422, "invalid_fields")
     return value
 
@@ -501,16 +542,24 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
             raise HTTPException(422, "invalid_fields")
         links = []
         for link in raw_links:
-            if not isinstance(link, dict) or set(link) - {"service", "url"}:
+            if not isinstance(link, dict) or set(link) - {"service", "url", "label", "mode", "hidden"}:
                 raise HTTPException(422, "invalid_fields")
             service = link.get("service")
             url = link.get("url")
-            if service not in {"Discord", "YouTube", "GitHub", "X", "TikTok", "Pinterest", "Telegram", "Bluesky", "Kick", "Spotify", "Apple Music", "SoundCloud", "stats.fm", "Last.fm"}:
+            if not isinstance(service, str) or service not in {"Website", "Discord", "YouTube", "GitHub", "X", "TikTok", "Pinterest", "Telegram", "Bluesky", "Kick", "Spotify", "Apple Music", "SoundCloud", "stats.fm", "Last.fm"}:
                 raise HTTPException(422, "invalid_fields")
-            parsed = urlparse(url) if isinstance(url, str) and len(url) <= 500 else None
-            if not parsed or parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+            label = link.get("label", "")
+            if (not isinstance(label, str) or len(label) > 48 or link.get("mode", "compact") not in ("compact", "card")
+                    or not isinstance(link.get("hidden", False), bool) or not isinstance(url, str)
+                    or len(url) > 500 or re.search(r"[\s\\]", url)):
                 raise HTTPException(422, "invalid_fields")
-            links.append({"service": service, "url": url})
+            try:
+                parsed = urlparse(url)
+                if parsed.scheme != "https" or not parsed.hostname or "@" in parsed.netloc or parsed.port == 0:
+                    raise ValueError()
+            except ValueError as exc:
+                raise HTTPException(422, "invalid_fields") from exc
+            links.append(link)
         links_json = json.dumps(links, ensure_ascii=False, separators=(",", ":"))
         with connect() as conn:
             row = current(conn, request)
@@ -717,9 +766,10 @@ def create_router(connect, same_origin, require_admin, rate_limit, cookie_header
                 hidden.add(provider)
         return reply(member={
             "appearance": appearance, "username": row["username"], "display_name": row["display_name"],
+            "widgets": {key: item for key, item in layout.get("widgets", {}).items() if key not in hidden},
             "block_order": [key for key in layout["order"] if key not in hidden],
             "bio": "" if "bio" in hidden else row["bio"],
-            "social_links": [] if "links" in hidden else json.loads(row["social_links"] or "[]"),
+            "social_links": [] if "links" in hidden else [link for link in json.loads(row["social_links"] or "[]") if not link.get("hidden")],
             "spotify_public": bool(row["spotify_public"]), "statsfm_public": bool(row["statsfm_public"]),
             "visible_sections": profile_visible_sections(row),
         })

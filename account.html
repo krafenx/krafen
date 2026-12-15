@@ -57,6 +57,36 @@
         #statsfm-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 14px 0; }
         #statsfm-top-tracks { list-style: none; margin: 0; padding: 0; }
         #statsfm-top-tracks li { padding: 8px 4px; border-top: 1px solid #ffffff18; }
+        .style-options, #widget-library { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,165px),1fr)); gap:10px; }
+        .style-options label { min-width:0; font-size:14px; }
+        .style-options select { margin-top:6px; }
+        .styled-profile[data-align=center] :is(#dashboard-overview-panel,#profile-blocks), .look-card[data-align=center] { text-align:center; }
+        .styled-profile[data-align=center] .portrait { margin-inline:auto; }
+        .styled-profile[data-align=center] #profile-blocks :is(.actions,.tag-list) { justify-content:center; }
+        .styled-profile[data-shape=square] .portrait { border-radius:0; }
+        .styled-profile[data-shape=rounded] .portrait { border-radius:24%; }
+        .styled-profile[data-font=serif] :is(#heading,#sample-name) { font-family:Georgia,serif; }
+        .styled-profile[data-font=mono] :is(#heading,#sample-name) { font-family:monospace; }
+        .styled-profile[data-density=compact] { --space:10px; }
+        .styled-profile[data-density=airy] { --space:30px; }
+        .look-card[data-density], .styled-profile #profile-blocks > .glass { padding:var(--space,20px); }
+        .styled-profile #profile-blocks { gap:var(--space,18px); overflow-wrap:anywhere; }
+        .tag-list { display:flex; flex-wrap:wrap; gap:8px; }
+        .tag-list span, .widget-time { border:1px solid var(--accent); border-radius:24px; padding:7px 14px; }
+        .widget-time { display:inline-block; font-variant-numeric:tabular-nums; }
+        .widget-caption { display:block; font-size:13px; margin-bottom:8px; color:var(--silver); }
+        .widget-body { font-size:19px; line-height:1.5; white-space:pre-wrap; }
+        #profile-social-links a { white-space:normal; overflow-wrap:anywhere; max-width:100%; min-width:0; }
+        .link-preview { --accent:#bcaaff; border:1px solid var(--line); padding:10px 16px; border-radius:14px; overflow-wrap:anywhere; }
+        .social-link-row .link-card, #profile-social-links .link-card { display:grid; gap:4px; flex:1 1 220px; padding:16px; border-left:3px solid var(--accent); }
+        .link-card small { opacity:.8; text-transform:none; letter-spacing:normal; }
+        #widget-library button { text-align:left; padding:14px; border:1px solid var(--line); background:#ffffff06; border-radius:14px; color:inherit; cursor:pointer; }
+        #widget-library button:hover { border-color:var(--silver); }
+        #widget-library small { display:block; margin-top:6px; color:var(--silver); }
+        .widget-editor, .social-link-row { border:1px solid var(--line); padding:14px; border-radius:14px; margin:12px 0; min-width:0; }
+        .widget-editor input, .widget-editor select, .social-link-row > * { min-width:0; max-width:100%; }
+        .widget-editor .widget-body { margin:12px 0; overflow-wrap:anywhere; }
+        .widget-editor { --accent:#bcaaff; }
         #block-list { list-style:none; padding:0; margin:16px 0; }
         #block-list li { display:flex; align-items:center; gap:6px; padding:6px; margin:6px 0; border:1px solid var(--line); border-radius:14px; background:#ffffff05; }
         #block-list .grip { touch-action:none; cursor:grab; user-select:none; font-size:22px; padding:6px; color:var(--silver); }
@@ -121,7 +151,7 @@
             .dashboard-stat { padding: 13px; min-height: 92px; }
         }
     </style>
-    <script defer nonce="__CSP_NONCE__" src="/account.js?v=30"></script>
+    <script defer nonce="__CSP_NONCE__" src="/account.js?v=31"></script>
 </head>
 <body>
     <div class="fog"></div><div class="vignette"></div><div class="grain"></div>
@@ -222,12 +252,17 @@
                 <span class="field-label">О себе</span>
                 <textarea class="kf-area" name="bio" maxlength="500" rows="4"></textarea>
             </label>
-            <fieldset class="field" id="social-links-editor"><legend class="field-label">Соцсети и сервисы</legend><p class="hint">Добавь до 9 публичных ссылок на свои профили. OAuth-подключения появятся отдельно.</p><div id="social-link-rows"></div><button class="btn-action" id="add-social-link" type="button">Добавить ссылку</button></fieldset>
+            <fieldset class="field" id="social-links-editor"><legend class="field-label">Соцсети и сервисы</legend><p class="hint">До 9 HTTPS-ссылок. Выбери подпись, компактную кнопку или карточку с доменом. Скрытые ссылки останутся в кабинете.</p><div id="social-link-rows"></div><button class="btn-action" id="add-social-link" type="button">Добавить ссылку</button></fieldset>
             <label class="field"><input id="public-profile" type="checkbox" name="public" aria-describedby="visibility-help"> Открыть профиль и выбранные разделы по ссылке</label>
             <p class="hint" id="visibility-help">Пока профиль закрыт, его не видят другие участники и гости. После публикации гости увидят имя, оформление и выбранные блоки. Видимость каждого раздела коллекций можно настроить отдельно. Spotify и stats.fm включаются только с твоего согласия.</p>
             <fieldset class="field" id="builder">
                 <legend class="field-label">Конструктор профиля</legend>
                 <p class="hint">Перетаскивай блоки за ⠿ или используй стрелки. Галочка разрешает показ гостям. Скрытие коллекций закроет и прямые ссылки на них.</p>
+                <h3>Библиотека виджетов</h3>
+                <p class="hint">Добавь виджет, заполни его и отметь в списке ниже, чтобы показать гостям. Сохранение общее для всей формы.</p>
+                <div id="widget-library"></div>
+                <div id="widget-editors"></div>
+                <h3>Порядок и видимость</h3>
                 <ol id="block-list">
                     <li data-block="collections">
                         <span class="grip" aria-hidden="true">⠿</span>
@@ -300,6 +335,13 @@
                     <fieldset><legend>Акцентный цвет</legend>
                         <div class="actions"><input id="accent" type="color" aria-label="Свой цвет"><span id="swatches" class="actions"></span></div>
                     </fieldset>
+                    <fieldset><legend>Стиль страницы</legend><div class="style-options">
+                        <label>Выравнивание<select class="kf-input" data-style="align"><option value="left">По левому краю</option><option value="center">По центру</option></select></label>
+                        <label>Форма аватара<select class="kf-input" data-style="shape"><option value="circle">Круг</option><option value="rounded">Скруглённый квадрат</option><option value="square">Квадрат</option></select></label>
+                        <label>Отступы<select class="kf-input" data-style="density"><option value="normal">Обычные</option><option value="compact">Компактные</option><option value="airy">Свободные</option></select></label>
+                        <label>Шрифт имени<select class="kf-input" data-style="font"><option value="default">Фирменный</option><option value="serif">С засечками</option><option value="mono">Моноширинный</option></select></label>
+                        <label>Затемнение фона<select class="kf-input" data-style="shade"><option value="normal">Обычное</option><option value="dark">Сильное</option><option value="light">Мягкое</option></select></label>
+                    </div></fieldset>
                     <div id="image-fields"></div>
                     <div class="actions">
                         <button type="submit" class="btn-primary">Сохранить оформление</button>

@@ -62,6 +62,8 @@ async function run() {
             assert.equal(await member.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'overflow ' + width);
         }
         await member.setViewportSize({ width: 375, height: 900 });
+        await member.selectOption('[data-style=shape]', 'rounded');
+        await member.selectOption('[data-style=font]', 'mono');
         await member.click('[aria-label="Цвет #79e0cb"]');
         await member.click('#appearance [type=submit]');
         await member.getByText('Оформление сохранено.', { exact: true }).waitFor();
@@ -95,6 +97,16 @@ async function run() {
         assert.equal(await member.locator('#block-list li').first().getAttribute('data-block'), 'bio');
         await member.click('#reset-order');
         await member.locator('[aria-label="Описание выше"]').press('Enter');
+        for (const key of ['status', 'quote', 'tags', 'clock', 'countdown']) {
+            await member.click('#add-' + key);
+            assert.equal(await member.isChecked('#show-' + key), false);
+            if (key !== 'quote') await member.check('#show-' + key);
+        }
+        await member.fill('[data-editor=status] input', 'В кино');
+        await member.fill('[data-editor=quote] input', 'Скрытый текст');
+        await member.fill('[data-editor=tags] input', 'Кино, #Музыка');
+        await member.locator('[data-editor=countdown] input').first().fill('Премьера');
+        await member.fill('[data-editor=countdown] input[type=date]', '2032-03-12');
         await member.uncheck('#show-links');
         await member.uncheck('#show-collections');
         await save();
@@ -111,10 +123,26 @@ async function run() {
         assert.equal(await member.locator('#collections a:not([hidden])').count(), 4);
         assert.equal(await member.getAttribute('#copy-url', 'hidden'), null);
         assert.equal(await member.textContent('#profile-percent'), '67%');
+        await member.check('#show-links');
+        await member.click('#add-social-link');
+        await member.fill('.social-link-row input[type=url]', 'https://example.org/music');
+        await member.fill('[data-label]', 'Моя музыка');
+        await member.selectOption('[data-mode]', 'card');
+        assert.match(await member.textContent('.link-preview'), /Моя музыка.*example.org/);
+        await member.setViewportSize({ width: 320, height: 900 });
+        assert.ok(await member.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'editor overflow');
+        await save();
         await member.click('#guest-view');
         await member.waitForSelector('#collections a[data-section=watchlist]');
         assert.equal(await member.locator('#collections a:visible').count(), 1);
         assert.equal(await member.locator('#profile-blocks > :visible').first().getAttribute('id'), 'bio');
+        assert.equal(await member.locator('[data-widget]').count(), 4);
+        assert.equal(await member.locator('.tag-list span').count(), 2);
+        assert.equal(await member.locator('[data-widget=quote]').count(), 0);
+        assert.match(await member.textContent('.link-card'), /Моя музыка.*example.org/);
+        assert.equal(await member.getAttribute('body', 'data-shape'), 'rounded');
+        assert.equal(await member.getAttribute('body', 'data-font'), 'mono');
+        assert.ok(await member.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'profile overflow');
         await member.waitForSelector('#profile-avatar');
         await member.waitForSelector('#profile-banner');
         assert.equal(await member.evaluate(() => getComputedStyle(document.body).backgroundImage.includes('data:image/jpeg')), true);

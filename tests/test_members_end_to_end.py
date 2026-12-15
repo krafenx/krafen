@@ -200,6 +200,18 @@ try:
     assert a.put("/api/members/me", headers=origin, json=settings).status_code == 200
     data = b.get("/api/members/profile/alpha_friend").json()["member"]
     assert data["block_order"] == order[:3] and data["bio"] == "private bio"
+    widgets = {"tags": ["Cinema", "Music"], "status": "private text", "clock": 0}
+    custom = {"order": order + list(widgets), "hidden": ["status"], "widgets": widgets}
+    card = {"service": "Website", "label": "Portfolio", "mode": "card", "url": "https://example.org"}
+    private = dict(card, hidden=True, url="https://example.org/secret")
+    for invalid in ({"tags": ["x", "X"]}, {"clock": True}, {"countdown": {"title": "a", "date": "invalid"}}):
+        bad = {"order": order + list(invalid), "hidden": [], "widgets": invalid}
+        assert a.put("/api/members/me", headers=origin, json=dict(settings, layout=bad)).status_code == 422
+    assert a.put("/api/members/me", headers=origin, json=dict(settings, layout=custom, social_links=[card, private])).status_code == 200
+    public = b.get("/api/members/profile/alpha_friend").json()["member"]
+    assert public["widgets"] == {"tags": ["Cinema", "Music"], "clock": 0}
+    assert "status" not in public["block_order"] and public["social_links"] == [card]
+    assert a.get("/api/members/me").json()["member"]["layout"] == custom
     public_page = b.get("/alpha_friend/watchlist")
     assert public_page.status_code == 200, public_page.text[:200]
     assert 'data-member="alpha_friend"' in public_page.text

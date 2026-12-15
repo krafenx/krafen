@@ -109,7 +109,9 @@ byId('edit').onsubmit = event => {
     body.public_sections = ['watchlist', 'gamelist', 'wishlist', 'setup'].filter(name => form.elements['section_' + name].checked);
     body.section_order = [...byId('section-order-list').children].map(item => item.dataset.section);
     body.social_links = [...byId('social-link-rows').querySelectorAll('.social-link-row')].map(row => ({
-        service: row.querySelector('select').value, url: row.querySelector('input').value.trim()
+        service: row.querySelector('select').value, url: row.querySelector('input[type=url]').value.trim(),
+        label: row.querySelector('[data-label]').value.trim(), mode: row.querySelector('[data-mode]').value,
+        hidden: !row.querySelector('[type=checkbox]').checked
     })).filter(link => link.url);
     perform(form.querySelector('button[type="submit"]'), async () => {
         await api('me', 'PUT', body);
@@ -272,24 +274,76 @@ async function renderMembers() {
     }
 }
 
-const SOCIAL_SERVICES = ['Discord', 'YouTube', 'GitHub', 'X', 'TikTok', 'Pinterest', 'Telegram', 'Bluesky', 'Kick', 'Spotify', 'Apple Music', 'SoundCloud', 'stats.fm', 'Last.fm'];
+const SOCIAL_SERVICES = ['Website', 'Discord', 'YouTube', 'GitHub', 'X', 'TikTok', 'Pinterest', 'Telegram', 'Bluesky', 'Kick', 'Spotify', 'Apple Music', 'SoundCloud', 'stats.fm', 'Last.fm'];
 function addSocialLink(link = {}) {
     const row = document.createElement('div');
     row.className = 'social-link-row actions';
     const select = document.createElement('select');
     select.className = 'kf-input';
     for (const service of SOCIAL_SERVICES) {
-        const option = document.createElement('option'); option.value = service; option.textContent = service;
+        const option = document.createElement('option'); option.value = service; option.textContent = service === 'Website' ? 'Свой сайт' : service;
         select.append(option);
     }
     if (SOCIAL_SERVICES.includes(link.service)) select.value = link.service;
     const input = document.createElement('input'); input.className = 'kf-input'; input.type = 'url'; input.placeholder = 'https://…'; input.maxLength = 500; input.value = link.url || '';
     const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'btn-action'; remove.textContent = 'Убрать';
     remove.onclick = () => row.remove();
-    row.append(select, input, remove); byId('social-link-rows').append(row);
+    select.setAttribute('aria-label', 'Сервис');
+    input.setAttribute('aria-label', 'Адрес ссылки');
+    input.pattern = 'https://.+';
+    input.title = 'Адрес должен начинаться с https://';
+    const label = document.createElement('input');
+    label.dataset.label = '';
+    label.maxLength = 48;
+    label.value = link.label || '';
+    label.className = 'kf-input';
+    label.placeholder = 'Своя подпись';
+    label.setAttribute('aria-label', label.placeholder);
+    const mode = document.createElement('select');
+    mode.className = 'kf-input';
+    mode.dataset.mode = '';
+    mode.setAttribute('aria-label', 'Вид ссылки');
+    mode.add(new Option('Кнопка', 'compact'));
+    mode.add(new Option('Карточка с доменом', 'card'));
+    mode.value = link.mode || 'compact';
+    const visible = document.createElement('label');
+    const toggle = document.createElement('input');
+    toggle.type = 'checkbox';
+    toggle.checked = !link.hidden;
+    visible.append(toggle, ' Показывать');
+    row.append(select, input, label, mode, visible);
+    for (const [direction, caption] of [[-1, 'Выше'], [1, 'Ниже']]) {
+        const move = document.createElement('button');
+        move.type = 'button';
+        move.className = 'btn-action';
+        move.textContent = caption;
+        move.onclick = () => {
+            const neighbor = direction === -1 ? row.previousElementSibling : row.nextElementSibling;
+            if (neighbor) row.parentNode.insertBefore(direction === -1 ? row : neighbor, direction === -1 ? neighbor : row);
+            move.focus();
+        };
+        row.append(move);
+    }
+    const preview = document.createElement('span');
+    preview.className = 'link-preview';
+    preview.setAttribute('aria-label', 'Предпросмотр ссылки');
+    function previewLink() {
+        preview.hidden = true;
+        if (!input.value || !input.validity.valid) return;
+        try {
+            const url = new URL(input.value);
+            if (url.protocol !== 'https:' || !url.hostname) return;
+            preview.hidden = false;
+            decorateLink(preview, { label: label.value.trim(), service: select.value, mode: mode.value }, url.hostname);
+        } catch { /* The browser reports invalid URLs on submit. */ }
+    }
+    row.oninput = previewLink;
+    previewLink();
+    row.append(remove, preview);
+    byId('social-link-rows').append(row);
 }
 byId('add-social-link').onclick = () => {
-    if (byId('social-link-rows').children.length >= 9) return notice('Без Premium можно добавить не более 9 ссылок.', true);
+    if (byId('social-link-rows').children.length >= 9) return notice('Можно добавить до 9 ссылок.', true);
     addSocialLink();
 };
 async function loadStatsFmWidget(username) {
@@ -358,12 +412,24 @@ async function loadSpotifyWidget(username) {
     } catch { /* profile is still usable if the music provider is unavailable */ }
 }
 
+function decorateLink(element, link, hostname) {
+    element.textContent = link.label || (link.service === 'Website' ? hostname : link.service);
+    element.title = hostname;
+    element.classList.toggle('link-card', link.mode === 'card');
+    if (link.mode === 'card') {
+        const domain = document.createElement('small');
+        domain.textContent = hostname + ' ↗';
+        element.append(domain);
+    }
+}
+
 function renderSocialLinks(links) {
     const nav = byId('profile-social-links'); nav.replaceChildren();
     for (const link of links || []) {
         if (!SOCIAL_SERVICES.includes(link.service) || !/^https:\/\//i.test(link.url)) continue;
         const anchor = document.createElement('a'); anchor.className = 'btn-action'; anchor.href = link.url;
-        anchor.target = '_blank'; anchor.rel = 'noopener noreferrer'; anchor.textContent = link.service;
+        anchor.target = '_blank'; anchor.rel = 'noopener noreferrer';
+        decorateLink(anchor, link, anchor.hostname);
         nav.append(anchor);
     }
     nav.hidden = !nav.children.length;
@@ -373,10 +439,167 @@ const blockList = byId('block-list');
 const defaultBlocks = [...blockList.children];
 const blockRows = new Map(defaultBlocks.map(row => [row.dataset.block, row]));
 
+const library = {
+    status: ['Статус', 'Что сейчас происходит', 100],
+    quote: ['Цитата', 'Любимая фраза', 280],
+    tags: ['Интересы', 'До 12 тегов через запятую', 310],
+    clock: ['Часы', 'Время по выбранному UTC'],
+    countdown: ['До события', 'Название и дата по UTC', 64]
+};
+const editors = new Map();
+
+function drawWidget(box, key, value) {
+    box.replaceChildren();
+    if (key === 'tags') {
+        const list = document.createElement('div');
+        list.className = 'tag-list';
+        for (const tag of value) {
+            const chip = document.createElement('span');
+            chip.textContent = '#' + tag;
+            list.append(chip);
+        }
+        box.append(list);
+    } else if (key === 'clock') {
+        const clock = document.createElement('time');
+        clock.className = 'widget-time';
+        clock.dataset.offset = value;
+        box.append(clock);
+        tick(clock);
+    } else if (key === 'countdown') {
+        if (!value.date) return;
+        const timer = document.createElement('time');
+        timer.dateTime = value.date;
+        timer.dataset.deadline = value.date;
+        box.append(value.title + ' · ', timer);
+        tick(timer);
+    } else box.textContent = key === 'quote' && value ? '«' + value + '»' : value;
+}
+
+function offsetLabel(minutes) {
+    const absolute = Math.abs(minutes);
+    return 'UTC' + (minutes < 0 ? '−' : '+') + Math.floor(absolute / 60) + ':' + String(absolute % 60).padStart(2, '0');
+}
+function tick(clock) {
+    if (clock.dataset.deadline) {
+        const days = Math.ceil((Date.parse(clock.dataset.deadline) - Date.now()) / 86400000);
+        clock.textContent = days > 0 ? days + ' дн.' : days === 0 ? 'Сегодня' : 'Завершено';
+        return;
+    }
+    const offset = Number(clock.dataset.offset);
+    clock.textContent = new Date(Date.now() + offset * 60000).toISOString().slice(11, 16) + ' · ' + offsetLabel(offset);
+}
+function tickWidgets() {
+    if (!document.hidden) document.querySelectorAll('time[data-offset],time[data-deadline]').forEach(tick);
+}
+let widgetTimer;
+function scheduleWidgets() {
+    clearTimeout(widgetTimer);
+    if (document.hidden || !document.querySelector('time[data-offset],time[data-deadline]')) return;
+    tickWidgets();
+    widgetTimer = setTimeout(scheduleWidgets, 60050 - Date.now() % 60000);
+}
+document.addEventListener('visibilitychange', scheduleWidgets);
+
+function addWidget(key, value) {
+    const [title, hint, limit] = library[key];
+    const editor = document.createElement('div');
+    editor.className = 'widget-editor';
+    editor.dataset.editor = key;
+    const label = document.createElement('label');
+    label.textContent = title + ' · ' + hint;
+    const field = document.createElement(key === 'clock' ? 'select' : 'input');
+    field.className = 'kf-input';
+    field.required = true;
+    if (key === 'clock') {
+        for (let minutes = -720; minutes <= 840; minutes += 15) field.add(new Option(offsetLabel(minutes), minutes));
+        field.value = value ?? 180;
+    } else {
+        field.maxLength = limit;
+        field.value = key === 'tags' ? (value || []).join(', ') : key === 'countdown' ? value?.title || '' : value || '';
+    }
+    label.append(field);
+    editor.append(label);
+    const date = document.createElement('input');
+    if (key === 'countdown') {
+        date.type = 'date';
+        date.required = true;
+        date.className = 'kf-input';
+        date.setAttribute('aria-label', 'Дата события по UTC');
+        date.value = value?.date || '';
+        editor.append(date);
+    }
+    const sample = document.createElement('div');
+    sample.className = 'widget-body';
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'btn-action';
+    remove.textContent = 'Удалить виджет';
+    editor.append(sample, remove);
+    byId('widget-editors').append(editor);
+    const row = defaultBlocks[0].cloneNode(true);
+    row.dataset.block = key;
+    const toggle = row.querySelector('input');
+    toggle.id = 'show-' + key;
+    toggle.checked = false;
+    row.querySelector('label').replaceChildren(toggle, ' ' + title);
+    for (const button of row.querySelectorAll('button')) {
+        button.disabled = false;
+        button.setAttribute('aria-label', title + (button.dataset.step === '1' ? ' ниже' : ' выше'));
+    }
+    blockRows.set(key, row);
+    blockList.append(row);
+    const add = byId('add-' + key);
+    add.hidden = true;
+    remove.onclick = () => {
+        row.remove();
+        editor.remove();
+        blockRows.delete(key);
+        editors.delete(key);
+        add.hidden = false;
+        refreshBlocks();
+        add.focus();
+    };
+    function read() {
+        const text = field.value.trim();
+        if (key === 'tags') return [...new Set(text.split(',').map(tag => tag.trim().replace(/^#+/, '').trim()).filter(Boolean))];
+        if (key === 'countdown') return { title: text, date: date.value };
+        return key === 'clock' ? Number(text) : text;
+    }
+    function update() {
+        const data = read();
+        let error = field.value.trim() ? '' : 'Заполни поле или удали виджет.';
+        if (key === 'tags' && (!data.length || data.length > 12 || data.some(tag => tag.length > 24)
+                || new Set(data.map(tag => tag.toLowerCase())).size !== data.length)) {
+            error = 'Укажи от 1 до 12 разных тегов длиной до 24 символов.';
+        }
+        field.setCustomValidity(error);
+        drawWidget(sample, key, data);
+        scheduleWidgets();
+    }
+    editor.oninput = update;
+    editors.set(key, read);
+    update();
+    refreshBlocks();
+    if (value === undefined) field.focus();
+}
+
+for (const [key, [title, hint]] of Object.entries(library)) {
+    const button = document.createElement('button');
+    button.id = 'add-' + key;
+    button.type = 'button';
+    button.textContent = '+ ' + title;
+    const caption = document.createElement('small');
+    caption.textContent = hint;
+    button.append(caption);
+    button.onclick = () => addWidget(key);
+    byId('widget-library').append(button);
+}
+
 function readLayout() {
     return {
         order: [...blockList.children].map(row => row.dataset.block),
-        hidden: ['collections', 'bio', 'links'].filter(key => !byId('show-' + key).checked)
+        widgets: Object.fromEntries([...editors].map(([key, read]) => [key, read()])),
+        hidden: ['collections', 'bio', 'links', ...editors.keys()].filter(key => !byId('show-' + key).checked)
     };
 }
 
@@ -394,13 +617,14 @@ function refreshBlocks() {
 }
 
 function loadLayout(layout) {
+    for (const [key, value] of Object.entries(layout.widgets || {})) addWidget(key, value);
     for (const key of layout.order) blockList.append(blockRows.get(key));
-    for (const key of ['collections', 'bio', 'links']) byId('show-' + key).checked = !layout.hidden.includes(key);
+    for (const key of ['collections', 'bio', 'links', ...editors.keys()]) byId('show-' + key).checked = !layout.hidden.includes(key);
     refreshBlocks();
 }
 
 byId('reset-order').onclick = () => {
-    blockList.append(...defaultBlocks);
+    blockList.append(...defaultBlocks, ...[...editors.keys()].map(key => blockRows.get(key)));
     refreshBlocks();
 };
 byId('public-profile').addEventListener('change', refreshBlocks);
@@ -447,7 +671,25 @@ function arrangeProfile(member) {
     const blocks = { collections: 'collections', bio: 'bio', links: 'profile-social-links',
         spotify: 'spotify-widget', statsfm: 'statsfm-widget' };
     const container = byId('profile-blocks');
-    for (const key of member.block_order) container.append(byId(blocks[key]));
+    for (const key of member.block_order) {
+        if (blocks[key]) {
+            container.append(byId(blocks[key]));
+            continue;
+        }
+        if (!library[key] || !Object.hasOwn(member.widgets, key)) continue;
+        const card = document.createElement('section');
+        card.className = 'glass no-lift';
+        card.dataset.widget = key;
+        const caption = document.createElement('h2');
+        caption.className = 'widget-caption';
+        caption.textContent = library[key][0];
+        const content = document.createElement('div');
+        content.className = 'widget-body';
+        drawWidget(content, key, member.widgets[key]);
+        card.append(caption, content);
+        container.append(card);
+    }
+    scheduleWidgets();
     if (!member.block_order.includes('collections')) byId('collections').hidden = true;
 }
 
@@ -536,8 +778,10 @@ const defaultAccent = '#bcaaff';
 function paintStyle(root, prefix, style) {
     root.classList.add('styled-profile');
     root.style.setProperty('--accent', style.accent || defaultAccent);
+    for (const key of ['shape', 'font', 'align', 'density']) root.dataset[key] = style[key] || '';
+    const shade = { dark: '#050509ce,#050509ef', light: '#05050980,#050509bb' }[style.shade] || '#05050999,#050509db';
     root.style.backgroundImage = style.background
-        ? 'linear-gradient(#05050999,#050509db),url("' + style.background + '")' : '';
+        ? 'linear-gradient(' + shade + '),url("' + style.background + '")' : '';
     for (const key of ['avatar', 'banner']) {
         const image = byId(prefix + '-' + key);
         image.hidden = !style[key];
@@ -557,6 +801,12 @@ function setupAppearance(member) {
     let changes = {};
     let busy = false;
 
+    const options = form.querySelectorAll('[data-style]');
+    for (const option of options) option.onchange = () => {
+        changes[option.dataset.style] = option.value;
+        status.textContent = '';
+        preview();
+    };
     function preview() {
         paintStyle(byId('style-preview'), 'sample', { ...saved, ...changes });
         submit.disabled = busy || !Object.keys(changes).length;
@@ -565,6 +815,7 @@ function setupAppearance(member) {
         changes = {};
         resets.forEach(clear => clear());
         accent.value = saved.accent || defaultAccent;
+        for (const option of options) option.value = saved[option.dataset.style] || option.options[0].value;
         status.textContent = '';
         preview();
     }
