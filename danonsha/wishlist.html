@@ -13,9 +13,10 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="krafen">
     <link rel="preload" href="/fonts/manrope-cyrillic-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/fonts/cormorant-infant-cyrillic-400-normal.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="preload" href="/fonts/manrope-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="stylesheet" href="/fonts.css?v=11">
-    <link rel="stylesheet" href="/style.css?v=11">
+    <link rel="stylesheet" href="/fonts.css?v=14">
+    <link rel="stylesheet" href="/style.css?v=14">
     <link rel="stylesheet" href="/danonsha/theme.css">
     <style nonce="__CSP_NONCE__">
         .summary-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }
@@ -152,7 +153,7 @@
             .modal-foot > div { width: 100%; justify-content: flex-end; flex-wrap: wrap; }
         }
     </style>
-    <script data-cfasync="false" nonce="__CSP_NONCE__" data-krafen-app src="/app.js?v=11" defer></script>
+    <script data-cfasync="false" nonce="__CSP_NONCE__" data-krafen-app src="/app.js?v=14" defer></script>
 </head>
 <body>
     <div id="glow"></div>
@@ -209,8 +210,9 @@
                 <button id="admin-logout-btn" class="btn-action" type="button">выйти</button>
             </div>
 
-            <div id="setup-warn" class="warn-box hidden">
-                Не удалось загрузить вишлист с сервера. Проверьте работу <code>server.py</code>.
+            <div id="setup-warn" class="warn-box hidden" role="status">
+                <span>Не удалось загрузить список желаний.</span>
+                <button type="button" class="btn-ghost" id="retry-setup">Повторить</button>
             </div>
 
             <div class="summary-row reveal" style="--d:.05s;">
@@ -253,7 +255,7 @@
     </footer>
 
     <div class="dock">
-        <a class="dock-box" href="#top">↑ <span class="hide-m">Наверх</span></a>
+        <a class="dock-box" href="#top" aria-label="Наверх">↑ <span class="hide-m">Наверх</span></a>
         <div class="dock-right">
             <div class="dock-icons">
                 <button class="lock-dock-btn" id="lock-btn" type="button" title="Войти в режим администратора" aria-label="Войти в режим администратора">
@@ -261,7 +263,7 @@
                 </button>
 
             </div>
-            <button class="dock-box" id="atmo" type="button">★ <span class="hide-m">Атмосфера</span></button>
+            <button class="dock-box" id="atmo" type="button" aria-label="Атмосфера">★ <span class="hide-m">Атмосфера</span></button>
         </div>
     </div>
 
@@ -385,6 +387,6 @@
         </div>
     </div>
 
-    <script data-cfasync="false" nonce="__CSP_NONCE__" src="/wishlist.js?v=11" defer></script>
+    <script data-cfasync="false" nonce="__CSP_NONCE__" src="/wishlist.js?v=14" defer></script>
 </body>
 </html>

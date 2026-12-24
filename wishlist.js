@@ -109,21 +109,7 @@
         exportCollection('wishlist', list, listRevision);
     }
 
-    async function fetchList() {
-        try {
-            const res = await profileFetch('/api/wishlist', { headers: { Accept: 'application/json' } });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(data.error || 'fetch_failed');
-            list = sanitizeItems(data.items);
-            listRevision = safeRevision(data.revision);
-            saveToServer.loaded(list);
-        } catch {
-            list = [];
-            listRevision = 0;
-            document.getElementById('setup-warn').classList.remove('hidden');
-        }
-        render();
-    }
+    let collectionReady = false;
 
     const saveToServer = window.KrafenUI.collectionSaver({
         admin, indicator: saveInd, status: setSaveIndicator,
@@ -143,14 +129,14 @@
         document.getElementById('category-tabs').innerHTML = CATEGORY_ORDER.map((key) => {
             const count = key === 'all' ? list.length : list.filter((i) => i.category === key).length;
             return `<button class="filter-pill ${categoryFilter === key ? 'active' : ''}" type="button" data-category="${key}">
-                ${escapeHTML(CATEGORIES[key].label)} <strong>${count}</strong>
+                ${escapeHTML(CATEGORIES[key].label)} <strong>${collectionReady ? count : '—'}</strong>
             </button>`;
         }).join('');
 
         document.getElementById('status-tabs').innerHTML = STATUS_ORDER.map((key) => {
             const count = key === 'all' ? list.length : list.filter((i) => i.status === key).length;
             return `<button class="filter-pill ${statusFilter === key ? 'active' : ''}" type="button" data-status-filter="${key}">
-                ${escapeHTML(STATUS[key].label)} <strong>${count}</strong>
+                ${escapeHTML(STATUS[key].label)} <strong>${collectionReady ? count : '—'}</strong>
             </button>`;
         }).join('');
 
@@ -202,6 +188,7 @@
 
     function render() {
         renderTabs();
+        if (!collectionReady) return;
         renderTagFilter();
         const items = getVisibleItems();
         const el = document.getElementById('wish-list');
@@ -530,5 +517,13 @@
     }, true);
 
     admin.check();
-    fetchList();
+    window.KrafenUI.loadCollection('/api/wishlist', data => {
+        if (data) {
+            list = sanitizeItems(data.items);
+            listRevision = safeRevision(data.revision);
+            saveToServer.loaded(list);
+            collectionReady = true;
+        }
+        render();
+    });
 });

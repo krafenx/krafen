@@ -88,25 +88,7 @@
         exportCollection('watchlist', list, listRevision);
     }
 
-    async function fetchList() {
-        try {
-            const res = await profileFetch('/api/watchlist', { headers: { Accept: 'application/json' } });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(data.error || 'fetch_failed');
-            list = sanitizeItems(data.items);
-            listRevision = safeRevision(data.revision);
-            saveToServer.loaded(list);
-        } catch {
-            list = [];
-            listRevision = 0;
-            document.getElementById('setup-warn').classList.remove('hidden');
-            toast('Не удалось загрузить список', '#fca5a5');
-        }
-        document.getElementById('loading-state').classList.add('hidden');
-        document.getElementById('cards-grid').classList.remove('hidden');
-        setSortMode(sortMode);
-        render();
-    }
+    let collectionReady = false;
 
     const saveToServer = window.KrafenUI.collectionSaver({
         admin, indicator: saveInd, status: setSaveIndicator,
@@ -133,13 +115,13 @@
         const reviews = list.filter((i) => String(i.review || '').trim()).length;
         const favorites = list.filter((i) => i.favorite).length;
         document.getElementById('stats-row').innerHTML = `
-            <span class="stat-chip"><strong>${total}</strong> всего</span>
-            <span class="stat-chip watched"><strong>${watched}</strong> просмотрено</span>
-            <span class="stat-chip watching"><strong>${watching}</strong> смотрю</span>
-            <span class="stat-chip"><strong>${planned}</strong> планирую</span>
-            <span class="stat-chip dropped"><strong>${dropped}</strong> брошено</span>
+            <span class="stat-chip"><strong>${collectionReady ? total : '—'}</strong> всего</span>
+            <span class="stat-chip watched"><strong>${collectionReady ? watched : '—'}</strong> просмотрено</span>
+            <span class="stat-chip watching"><strong>${collectionReady ? watching : '—'}</strong> смотрю</span>
+            <span class="stat-chip"><strong>${collectionReady ? planned : '—'}</strong> планирую</span>
+            <span class="stat-chip dropped"><strong>${collectionReady ? dropped : '—'}</strong> брошено</span>
             <span class="stat-chip"><strong>★ ${avg ? avg.toFixed(1) : '—'}</strong> средний балл</span>
-            <span class="stat-chip"><strong>${reviews}</strong> рецензий</span>
+            <span class="stat-chip"><strong>${collectionReady ? reviews : '—'}</strong> рецензий</span>
             ${favorites ? `<span class="stat-chip"><strong>★ ${favorites}</strong> в избранном</span>` : ''}
         `;
         const favBtn = document.getElementById('fav-toggle');
@@ -207,6 +189,7 @@
 
     function render() {
         updateStats();
+        if (!collectionReady) return;
         const filtered = visibleItems();
 
         const grid = document.getElementById('cards-grid');
@@ -714,5 +697,15 @@
     });
 
     admin.check();
-    fetchList();
+    window.KrafenUI.loadCollection('/api/watchlist', data => {
+        if (data) {
+            list = sanitizeItems(data.items);
+            listRevision = safeRevision(data.revision);
+            saveToServer.loaded(list);
+            collectionReady = true;
+        }
+        document.getElementById('loading-state').classList.add('hidden');
+        document.getElementById('cards-grid').classList.toggle('hidden', !collectionReady);
+        render();
+    });
 });

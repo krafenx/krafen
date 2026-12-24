@@ -72,23 +72,7 @@
         return `<svg viewBox="0 0 24 24" aria-hidden="true">${icon.svg}</svg>`;
     }
 
-    async function fetchSetup() {
-        try {
-            const res = await profileFetch('/api/setup', { headers: { Accept: 'application/json' } });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(data.error || 'fetch_failed');
-            listRevision = safeRevision(data.revision);
-            if (!Array.isArray(data.items)) throw new Error('invalid_setup');
-            list = data.items;
-            saveToServer.loaded(list);
-        } catch {
-            list = [];
-            listRevision = 0;
-            document.getElementById('setup-warn').classList.remove('hidden');
-            document.getElementById('retry-setup').onclick = () => location.reload();
-        }
-        render();
-    }
+    let collectionReady = false;
 
     const saveToServer = window.KrafenUI.collectionSaver({
         admin, indicator: saveInd, status: setSaveIndicator,
@@ -129,12 +113,13 @@
     }
 
     function render() {
+        if (!collectionReady) return;
         const pc = sortedGroup('pc');
         const gear = sortedGroup('gear');
         document.getElementById('pc-count').textContent = countText(pc.length);
         document.getElementById('gear-count').textContent = countText(gear.length);
-        document.getElementById('pc-grid').innerHTML = pc.map(cardHTML).join('') || (document.getElementById('setup-warn').classList.contains('hidden') ? '<p>Здесь пока нет оборудования.</p>' : '');
-        document.getElementById('gear-grid').innerHTML = gear.map(cardHTML).join('') || (document.getElementById('setup-warn').classList.contains('hidden') ? '<p>Здесь пока нет оборудования.</p>' : '');
+        document.getElementById('pc-grid').innerHTML = pc.map(cardHTML).join('') || '<p>Здесь пока нет оборудования.</p>';
+        document.getElementById('gear-grid').innerHTML = gear.map(cardHTML).join('') || '<p>Здесь пока нет оборудования.</p>';
     }
 
     function renderGroupChoices() {
@@ -259,5 +244,13 @@
     });
 
     admin.check();
-    fetchSetup();
+    window.KrafenUI.loadCollection('/api/setup', data => {
+        if (data) {
+            list = data.items;
+            listRevision = safeRevision(data.revision);
+            saveToServer.loaded(list);
+            collectionReady = true;
+        }
+        render();
+    });
 });

@@ -2,31 +2,31 @@
    Krafen — Service Worker (PWA Shell Caching, Offline Fallback & Web Push)
    ========================================================================== */
 
-const CACHE_VERSION = 'krafen-v11';
+const CACHE_VERSION = 'krafen-v14';
 const LAZY_ASSETS = [
     '/fonts/alice-cyrillic-400-normal.woff2',
     '/fonts/alice-latin-400-normal.woff2',
     '/fonts/cormorant-infant-cyrillic-400-italic.woff2',
-    '/fonts/cormorant-infant-cyrillic-400-normal.woff2',
     '/fonts/cormorant-infant-cyrillic-500-normal.woff2',
     '/fonts/cormorant-infant-latin-400-italic.woff2',
     '/fonts/cormorant-infant-latin-400-normal.woff2',
     '/fonts/cormorant-infant-latin-500-normal.woff2',
     '/fonts/jetbrains-mono-cyrillic-wght-normal.woff2',
     '/fonts/jetbrains-mono-latin-wght-normal.woff2',
-    '/fonts/manrope-cyrillic-wght-normal.woff2',
-    '/fonts/manrope-latin-wght-normal.woff2',
-    '/watchlist.js?v=12',
-    '/gamelist.js?v=11',
-    '/wishlist.js?v=11',
-    '/setup.js?v=11',
+    '/watchlist.js?v=14',
+    '/gamelist.js?v=14',
+    '/wishlist.js?v=14',
+    '/setup.js?v=14',
 ];
 const PRECACHE_ASSETS = [
+    '/fonts/cormorant-infant-cyrillic-400-normal.woff2',
+    '/fonts/manrope-cyrillic-wght-normal.woff2',
+    '/fonts/manrope-latin-wght-normal.woff2',
     '/',
-    '/fonts.css?v=11',
-    '/style.css?v=11',
-    '/app.js?v=11',
-    '/cmdk.js?v=11',
+    '/fonts.css?v=14',
+    '/style.css?v=14',
+    '/app.js?v=14',
+    '/cmdk.js?v=14',
     '/favicon.png',
     '/icon-192.png',
     '/icon-512.png',

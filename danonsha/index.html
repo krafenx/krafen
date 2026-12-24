@@ -14,8 +14,8 @@
     <meta name="apple-mobile-web-app-title" content="krafen">
     <link rel="preload" href="/fonts/manrope-cyrillic-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="preload" href="/fonts/manrope-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="stylesheet" href="/fonts.css?v=11">
-    <link rel="stylesheet" href="/style.css?v=11">
+    <link rel="stylesheet" href="/fonts.css?v=14">
+    <link rel="stylesheet" href="/style.css?v=14">
     <link rel="stylesheet" href="/danonsha/theme.css">
     <style nonce="__CSP_NONCE__">
         .profile-hero {
@@ -229,14 +229,14 @@
     </main>
 
     <div class="dock">
-        <a class="dock-box" href="#top">↑ <span class="hide-m">Наверх</span></a>
+        <a class="dock-box" href="#top" aria-label="Наверх">↑ <span class="hide-m">Наверх</span></a>
         <div class="dock-right">
             <div class="dock-icons">
                 <button class="lock-dock-btn" id="lock-btn" type="button" title="Войти в режим администратора" aria-label="Войти в режим администратора">
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 10V7.75a4.5 4.5 0 0 1 9 0V10"/><rect x="5.25" y="10" width="13.5" height="10" rx="2.25"/><path d="M12 14.25v2.25"/></svg>
                 </button>
             </div>
-            <button class="dock-box" id="atmo" type="button">★ <span class="hide-m">Атмосфера</span></button>
+            <button class="dock-box" id="atmo" type="button" aria-label="Атмосфера">★ <span class="hide-m">Атмосфера</span></button>
         </div>
     </div>
 
@@ -262,7 +262,7 @@
         </div>
     </div>
 
-    <script data-cfasync="false" nonce="__CSP_NONCE__" data-krafen-app src="/app.js?v=11" defer></script>
+    <script data-cfasync="false" nonce="__CSP_NONCE__" data-krafen-app src="/app.js?v=14" defer></script>
     <script data-cfasync="false" nonce="__CSP_NONCE__">
         ((fn) => {
             const start = () => (window.KrafenUI ? fn() : document.querySelector('script[data-krafen-app]')?.addEventListener('load', fn, { once: true }));

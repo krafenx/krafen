@@ -23,9 +23,10 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="krafen">
     <link rel="preload" href="/fonts/manrope-cyrillic-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/fonts/cormorant-infant-cyrillic-400-normal.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="preload" href="/fonts/manrope-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="stylesheet" href="/fonts.css?v=11">
-    <link rel="stylesheet" href="/style.css?v=11">
+    <link rel="stylesheet" href="/fonts.css?v=14">
+    <link rel="stylesheet" href="/style.css?v=14">
     <style nonce="__CSP_NONCE__">
         .wrapped-controls {
             padding: 18px 22px;
@@ -301,7 +302,7 @@
             .top-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
         }
     </style>
-    <script data-cfasync="false" nonce="__CSP_NONCE__" data-krafen-app src="/app.js?v=11" defer></script>
+    <script data-cfasync="false" nonce="__CSP_NONCE__" data-krafen-app src="/app.js?v=14" defer></script>
 </head>
 <body>
     <div id="glow"></div>
@@ -423,9 +424,9 @@
     </footer>
 
     <div class="dock">
-        <a class="dock-box" href="#top">↑ <span class="hide-m">Наверх</span></a>
+        <a class="dock-box" href="#top" aria-label="Наверх">↑ <span class="hide-m">Наверх</span></a>
         <div class="dock-right">
-            <button class="dock-box" id="atmo" type="button">★ <span class="hide-m">Атмосфера</span></button>
+            <button class="dock-box" id="atmo" type="button" aria-label="Атмосфера">★ <span class="hide-m">Атмосфера</span></button>
         </div>
     </div>
 

@@ -84,21 +84,7 @@
         exportCollection('gamelist', list, listRevision);
     }
 
-    async function fetchList() {
-        try {
-            const res = await profileFetch('/api/gamelist', { headers: { Accept: 'application/json' } });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(data.error || 'fetch_failed');
-            list = sanitizeItems(data.items);
-            listRevision = safeRevision(data.revision);
-            saveToServer.loaded(list);
-        } catch {
-            list = [];
-            listRevision = 0;
-            document.getElementById('setup-warn').classList.remove('hidden');
-        }
-        render();
-    }
+    let collectionReady = false;
 
     const saveToServer = window.KrafenUI.collectionSaver({
         admin, indicator: saveInd, status: setSaveIndicator,
@@ -118,7 +104,7 @@
         document.getElementById('stats-tabs').innerHTML = STATUS_ORDER.map((key) => {
             const count = key === 'all' ? list.length : list.filter((i) => i.status === key).length;
             return `<button class="filter-pill ${filter === key ? 'active' : ''}" type="button" data-filter="${key}">
-                ${escapeHTML(STATUS[key].label)} <strong>${count}</strong>
+                ${escapeHTML(STATUS[key].label)} <strong>${collectionReady ? count : '—'}</strong>
             </button>`;
         }).join('');
     }
@@ -150,6 +136,7 @@
 
     function render() {
         renderStats();
+        if (!collectionReady) return;
         renderTagFilter();
         const items = getVisibleItems();
         const grid = document.getElementById('game-list');
@@ -519,5 +506,13 @@
     });
 
     admin.check();
-    fetchList();
+    window.KrafenUI.loadCollection('/api/gamelist', data => {
+        if (data) {
+            list = sanitizeItems(data.items);
+            listRevision = safeRevision(data.revision);
+            saveToServer.loaded(list);
+            collectionReady = true;
+        }
+        render();
+    });
 });

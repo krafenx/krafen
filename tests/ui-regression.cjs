@@ -53,6 +53,19 @@ const assert = require('node:assert/strict');
         assert.equal(await brand.evaluate(el => el.offsetWidth), initialWidth);
         assert(await page.evaluate(() => [...document.fonts].some(face =>
             face.family.includes('Medula One') && face.status === 'loaded')));
+        // A downloaded optional face can remain unused until the next visit.
+        await page.goto('https://site.test/index.html', {waitUntil:'domcontentloaded'});
+        await page.evaluate(() => document.fonts.ready);
+        const cdp = await page.context().newCDPSession(page);
+        await cdp.send('DOM.enable');
+        await cdp.send('CSS.enable');
+        const {root} = await cdp.send('DOM.getDocument');
+        for (const [selector, family] of [['.hero-tagline','Cormorant Infant'],['.hero-eyebrow','Manrope']]) {
+            const {nodeId} = await cdp.send('DOM.querySelector', {nodeId:root.nodeId, selector});
+            const {fonts} = await cdp.send('CSS.getPlatformFontsForNode', {nodeId});
+            assert(fonts.some(f => f.isCustomFont && f.familyName.includes(family)), selector);
+        }
+        await cdp.detach();
         await page.unroute('**/*.woff2');
         console.log('Passed delayed fonts');
         for (const width of [320,375,390,768,1024,1440,1920,2560,3440,3840]) {
@@ -73,6 +86,42 @@ const assert = require('node:assert/strict');
             await page.keyboard.press('Escape');
             assert.equal(await page.evaluate(() => document.activeElement.id), 'menu-toggle');
         }
+        const counters = {watchlist:'#stats-row strong', gamelist:'#stats-tabs strong',
+            wishlist:'#category-tabs strong', setup:'#pc-count'};
+        for (const prefix of ['', 'danonsha/']) {
+            for (const [name, selector] of Object.entries(counters)) {
+                const url = '**/api/' + name;
+                let attempts = 0;
+                await page.route(url, route => {
+                    if (++attempts === 1) return route.fulfill({status:503});
+                    if (attempts === 2) return route.fulfill({json:{}});
+                    const items = prefix ? [] : [{id:'test',title:'Example',status:'planned'}];
+                    return route.fulfill({json:{items,revision:1}});
+                });
+                await page.goto('https://site.test/' + prefix + name + '.html');
+                const retry = page.getByRole('button',{name:'Повторить',exact:true});
+                await retry.waitFor();
+                assert((await retry.boundingBox()).height >= 44);
+                assert(await page.getByRole('button',{name:'Атмосфера'}).count());
+                assert(await page.getByRole('link',{name:'Наверх'}).count());
+                const count = page.locator(selector).first();
+                assert.equal(await count.textContent(), '—');
+                assert(!await page.locator('#empty-state').isVisible());
+                if (name === 'watchlist') await page.fill('#local-search','Example');
+                await Promise.all([page.waitForResponse(url), retry.click()]);
+                assert.equal(await count.textContent(), '—');
+                await retry.click();
+                await page.locator('#setup-warn').waitFor({state:'hidden'});
+                assert.equal(attempts,3);
+                assert.equal(parseInt(await count.textContent()),prefix ? 0 : 1);
+                if (name === 'watchlist') {
+                    assert.equal(await page.inputValue('#local-search'),'Example');
+                    assert.equal(await page.locator('#cards-grid .media-card').count(),prefix ? 0 : 1);
+                }
+                await page.unroute(url);
+            }
+        }
+        console.log('Passed collection retry, invalid data, counts, filters and dock labels');
         await page.route('**/api/gamelist*', route => route.fulfill({
             json: {items:[{id:'sample',title:'Example',rating:5}],revision:1}
         }));

@@ -935,10 +935,10 @@
     }
 
     function initCommandPalette() {
-        if (window.__kfCmdkLoaded || document.querySelector('script[src="/cmdk.js?v=11"]')) return;
+        if (window.__kfCmdkLoaded || document.querySelector('script[src="/cmdk.js?v=14"]')) return;
         const s = document.createElement('script');
         s.setAttribute('data-cfasync', 'false');
-        s.src = '/cmdk.js?v=11';
+        s.src = '/cmdk.js?v=14';
         s.defer = true;
         const nonceEl = document.querySelector('script[nonce]');
         if (nonceEl && nonceEl.nonce) s.nonce = nonceEl.nonce;
@@ -1154,6 +1154,30 @@
         });
     }
 
+    function loadCollection(url, onLoad) {
+        const warning = document.getElementById('setup-warn');
+        const retry = warning.querySelector('button');
+        async function load() {
+            retry.disabled = true;
+            retry.textContent = 'Загрузка…';
+            let data;
+            try {
+                const response = await profileFetch(url, { headers: { Accept: 'application/json' } });
+                if (!response.ok) throw Error('fetch_failed');
+                data = await response.json();
+                if (!Array.isArray(data?.items)) throw Error('invalid_collection');
+            } catch {
+                data = null;
+            }
+            retry.disabled = false;
+            retry.textContent = 'Повторить';
+            warning.classList.toggle('hidden', !!data);
+            onLoad(data);
+        }
+        retry.onclick = load;
+        load();
+    }
+
     function collectionSaver({ read, apply, send, admin, indicator, status }) {
         let base = [], busy = false, pending = false, timer, dirty = false;
         const retry = document.createElement('button');
@@ -1222,6 +1246,7 @@
     }
 
     window.KrafenUI = {
+        loadCollection,
         collectionSaver,
         onReady,
         getProfile,
