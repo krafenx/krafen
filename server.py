@@ -31,6 +31,7 @@ import sys
 import threading
 import struct
 from bisect import bisect_left
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import time
 import urllib.error
 import urllib.request
@@ -2879,8 +2880,7 @@ def _listenbrainz_error_response(
     )
 
 
-def _fetch_listenbrainz_json(url: str, *, params: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, JSONResponse | None]:
-    res = requests.get(url, params=params, headers=_MUSIC_REQUEST_HEADERS, timeout=10)
+def _listenbrainz_json(res: requests.Response) -> tuple[dict[str, Any] | None, JSONResponse | None]:
     data = _safe_response_json(res)
     if res.ok:
         return data, None
@@ -2911,6 +2911,11 @@ def _fetch_listenbrainz_json(url: str, *, params: dict[str, Any] | None = None) 
     )
 
 
+# One shared refresh and one parallel upstream request, regardless of visitor count.
+_lb_workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix="listenbrainz")
+_lb_refresh = None
+
+
 @app.get("/api/listenbrainz")
 def listenbrainz(request: Request) -> JSONResponse:
     rate_limit(request, "listenbrainz", 60, 60)
@@ -2918,64 +2923,53 @@ def listenbrainz(request: Request) -> JSONResponse:
     if not username:
         return j({"error": "listenbrainz_user_missing"}, 503)
 
+    global _lb_refresh
     with _music_locks["listenbrainz"]:
-        return _load_listenbrainz(username)
+        hit = cached_api_get("listenbrainz")
+        if hit:
+            return j(hit[1], hit[0])
+        if _lb_refresh is None or _lb_refresh.done():
+            _lb_refresh = _lb_workers.submit(_load_listenbrainz, username)
+        refresh = _lb_refresh
+
+    stale = _stale_music_payload(cached_api_get("listenbrainz_stale"))
+    has_track = stale and stale.get("track")
+    if wait([refresh], timeout=0.2 if has_track else 1.2).done:
+        return refresh.result()
+    partial = cached_api_get("listenbrainz")
+    if partial:
+        return j(partial[1], partial[0])
+    if has_track:
+        return j(stale)
+    return j({"pending": True, "track": None, "recent": []}, 202)
 
 
 def _load_listenbrainz(username: str) -> JSONResponse:
-    hit = cached_api_get("listenbrainz")
-    if hit:
-        return j(hit[1], hit[0])
-
-    encoded_user = quote(username, safe="")
+    base = f"{LISTENBRAINZ_API_BASE}/1/user/{quote(username, safe='')}"
     try:
-        np_data, np_err = _fetch_listenbrainz_json(f"{LISTENBRAINZ_API_BASE}/1/user/{encoded_user}/playing-now")
+        options = {"headers": _MUSIC_REQUEST_HEADERS, "timeout": (3, 25)}
+        now = _lb_workers.submit(requests.get, base + "/playing-now", **options)
+        # Respect immediate rate limits and missing users before asking for history.
+        if wait([now], timeout=0.25).done and not now.result().ok:
+            return _listenbrainz_json(now.result())[1]
+        history = _lb_workers.submit(requests.get, base + "/listens", params={"count": 8}, **options)
+        done, pending = wait([now, history], return_when=FIRST_COMPLETED)
+        if pending:
+            first = next(iter(done))
+            if not first.exception() and first.result().ok:
+                raw = _safe_response_json(first.result())
+                partial = _listenbrainz_payload(username, raw if first is now else {}, raw if first is history else {})
+                if partial["track"]:
+                    cached_api_set("listenbrainz", 5, 200, partial)
+                    cached_api_set("listenbrainz_stale", _MUSIC_STALE_TTL_SEC, 200, partial)
+        wait([now, history])
+        np_data, np_err = _listenbrainz_json(now.result())
         if np_err is not None:
             return np_err
-        listens_data, listens_err = _fetch_listenbrainz_json(
-            f"{LISTENBRAINZ_API_BASE}/1/user/{encoded_user}/listens",
-            params={"count": 8},
-        )
+        listens_data, listens_err = _listenbrainz_json(history.result())
         if listens_err is not None:
             return listens_err
-
-        np_payload = np_data.get("payload") if isinstance(np_data, dict) and isinstance(np_data.get("payload"), dict) else {}
-        np_items = np_payload.get("listens") if isinstance(np_payload.get("listens"), list) else []
-        np_active = bool(np_payload.get("playing_now")) or bool(np_items)
-        playing_track = (
-            _parse_listenbrainz_listen(np_items[0], username=username, now_playing=True)
-            if np_active and np_items
-            else None
-        )
-
-        listens_payload = (
-            listens_data.get("payload")
-            if isinstance(listens_data, dict) and isinstance(listens_data.get("payload"), dict)
-            else {}
-        )
-        raw_listens = listens_payload.get("listens") if isinstance(listens_payload.get("listens"), list) else []
-        parsed_listens = [
-            t
-            for t in (_parse_listenbrainz_listen(item, username=username, now_playing=False) for item in raw_listens[:8])
-            if t
-        ]
-
-        if playing_track:
-            track = playing_track
-            history = [
-                t
-                for t in parsed_listens
-                if (t.get("name"), t.get("artist")) != (track.get("name"), track.get("artist"))
-            ][:6]
-        else:
-            track = parsed_listens[0] if parsed_listens else None
-            history = parsed_listens[1:7] if len(parsed_listens) > 1 else []
-
-        payload = {"track": track, "recent": history}
-        for item in [track, *history]:
-            if (item and not item.get("image") and item.get("artist")
-                    and not re.match(r"https://open\.spotify\.com/(?:intl-[a-z]{2}/)?track/[a-zA-Z0-9]{22}(?:[/?#]|$)", item.get("url") or "")):
-                item["image"] = "/api/music-art/" + _cover_identity(item)
+        payload = _listenbrainz_payload(username, np_data, listens_data)
         cached_api_set("listenbrainz", 5.0, 200, payload)
         cached_api_set("listenbrainz_stale", _MUSIC_STALE_TTL_SEC, 200, payload)
         return j(payload)
@@ -2987,6 +2981,47 @@ def _load_listenbrainz(username: str) -> JSONResponse:
             detail=f"{type(exc).__name__}: {detail}",
             allow_stale=True,
         )
+
+
+def _listenbrainz_payload(username: str, np_data: dict, listens_data: dict) -> dict:
+    np_payload = np_data.get("payload") if isinstance(np_data, dict) and isinstance(np_data.get("payload"), dict) else {}
+    np_items = np_payload.get("listens") if isinstance(np_payload.get("listens"), list) else []
+    np_active = bool(np_payload.get("playing_now")) or bool(np_items)
+    playing_track = (
+        _parse_listenbrainz_listen(np_items[0], username=username, now_playing=True)
+        if np_active and np_items
+        else None
+    )
+
+    listens_payload = (
+        listens_data.get("payload")
+        if isinstance(listens_data, dict) and isinstance(listens_data.get("payload"), dict)
+        else {}
+    )
+    raw_listens = listens_payload.get("listens") if isinstance(listens_payload.get("listens"), list) else []
+    parsed_listens = [
+        t
+        for t in (_parse_listenbrainz_listen(item, username=username, now_playing=False) for item in raw_listens[:8])
+        if t
+    ]
+
+    if playing_track:
+        track = playing_track
+        history = [
+            t
+            for t in parsed_listens
+            if (t.get("name"), t.get("artist")) != (track.get("name"), track.get("artist"))
+        ][:6]
+    else:
+        track = parsed_listens[0] if parsed_listens else None
+        history = parsed_listens[1:7] if len(parsed_listens) > 1 else []
+
+    payload = {"track": track, "recent": history}
+    for item in [track, *history]:
+        if (item and not item.get("image") and item.get("artist")
+                and not re.match(r"https://open\.spotify\.com/(?:intl-[a-z]{2}/)?track/[a-zA-Z0-9]{22}(?:[/?#]|$)", item.get("url") or "")):
+            item["image"] = "/api/music-art/" + _cover_identity(item)
+    return payload
 
 
 def spotify_basic_auth() -> str:

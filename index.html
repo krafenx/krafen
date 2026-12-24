@@ -698,6 +698,18 @@
                 img.src = urls.shift();
             }
 
+            async function musicData(provider, timeout) {
+                try {
+                    const res = await timedFetch('/api/' + provider, {
+                        headers: { Accept: 'application/json' }, cache: 'no-store',
+                        signal: AbortSignal.timeout(timeout)
+                    });
+                    return res.ok ? await res.json() : null;
+                } catch {
+                    return null;
+                }
+            }
+
             async function fetchMusic() {
                 const artContainer = document.getElementById('music-art-container');
                 const trackName = document.getElementById('track-name');
@@ -710,28 +722,34 @@
                 musicFetchInProgress = true;
 
                 try {
-                    const signal = AbortSignal.timeout(12000);
                     let source = 'Spotify';
-                    let res = document.documentElement.dataset.spotifyPlayback === 'off' ? null : await timedFetch('/api/spotify', { headers: { Accept: 'application/json' }, cache: 'no-store', signal });
-                    let data = res?.ok ? await res.json() : null;
-                    if (data?.disabled) document.documentElement.dataset.spotifyPlayback = "off";
+                    let data = document.documentElement.dataset.spotifyPlayback === 'off'
+                        ? null : await musicData('spotify', 1800);
+                    if (data?.disabled) document.documentElement.dataset.spotifyPlayback = 'off';
                     if (!data?.track) {
                         if (document.hidden) return;
-                        res = await timedFetch('/api/listenbrainz', { headers: { Accept: 'application/json' }, cache: 'no-store', signal });
-                        const lbData = res.ok ? await res.json() : null;
-                        if (lbData?.track) {
-                            source = 'ListenBrainz';
-                            data = lbData;
-                        } else {
+                        source = 'ListenBrainz';
+                        data = await musicData('listenbrainz', 3000);
+                        if (!data?.track) {
                             if (document.hidden) return;
-                            res = await timedFetch('/api/lastfm', { headers: { Accept: 'application/json' }, cache: 'no-store', signal });
-                            if (res.ok) {
+                            const fallback = await musicData('lastfm', 2200);
+                            if (fallback?.track || (fallback && !data?.pending)) {
                                 source = 'Last.fm';
-                                data = await res.json();
-                            } else if (lbData) {
-                                source = 'ListenBrainz';
-                                data = lbData;
-                            } else {
+                                data = fallback;
+                            } else if (data?.pending) {
+                                if (!document.hidden) {
+                                    await new Promise(resolve => setTimeout(resolve, 650));
+                                    data = await musicData('listenbrainz', 3000);
+                                }
+                                if (data?.pending) {
+                                    if (playbackStatus.classList.contains('muted') && !artContainer.dataset.imgSrc) {
+                                        sourceEl.textContent = source;
+                                        trackArtist.textContent = 'Обновляем историю прослушиваний…';
+                                    }
+                                    return;
+                                }
+                                if (!data) throw new Error('music_unavailable');
+                            } else if (!data) {
                                 throw new Error('music_unavailable');
                             }
                         }
@@ -789,7 +807,7 @@
                     renderMusicHistory(Array.isArray(data?.recent) ? data.recent : []);
                 } catch {
                     trackName.textContent = 'Музыкальный статус скрыт';
-                    trackArtist.textContent = 'Spotify / Last.fm не подключены';
+                    trackArtist.textContent = 'Музыкальные сервисы временно недоступны';
                     playbackStatus.className = 'status-badge muted';
                     playbackStatus.innerHTML = '<span class="dot"></span>офлайн';
                     timelineEl.hidden = true;

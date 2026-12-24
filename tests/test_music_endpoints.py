@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import sys
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -323,6 +324,49 @@ class MusicEndpointsTests(unittest.TestCase):
         self.assertEqual(r_401.status_code, 502)
         self.assertEqual(json.loads(r_401.body)["error"], "spotify_reauthorization_required")
         self.assertIn("[spotify] http_401:", buf2.getvalue())
+
+    def test_slow_listenbrainz_shares_refresh_and_serves_cached_track(self):
+        release = threading.Event()
+        paths = []
+
+        def slow(url, **kwargs):
+            paths.append(url.rsplit("/", 1)[-1])
+            release.wait(6)
+            items = [{"track_metadata": {"track_name": "Fresh"}}] if url.endswith("/playing-now") else []
+            return _FakeResponse(200, {"payload": {"listens": items}})
+
+        request = _fake_request("/api/listenbrainz")
+        with mock.patch.object(server, "LISTENBRAINZ_USER", "test"), mock.patch.object(server.requests, "get", slow):
+            try:
+                self.assertEqual(server.listenbrainz(request).status_code, 202)
+                server.cached_api_set("listenbrainz_stale", 900, 200, {"track": {"name": "Old", "nowPlaying": True}})
+                result = json.loads(server.listenbrainz(request).body)
+                self.assertTrue(result["stale"])
+                self.assertFalse(result["track"]["nowPlaying"])
+                self.assertEqual(result["track"]["name"], "Old")
+            finally:
+                release.set()
+                server._lb_refresh.result(timeout=3)
+            self.assertEqual(json.loads(server.listenbrainz(request).body)["track"]["name"], "Fresh")
+            self.assertCountEqual(paths, ["playing-now", "listens"])
+
+    def test_listenbrainz_track_does_not_wait_for_history(self):
+        release = threading.Event()
+
+        def slow_history(url, **kwargs):
+            if url.endswith("/listens"):
+                release.wait(6)
+                return _FakeResponse(200, {"payload": {"listens": []}})
+            return _FakeResponse(200, {"payload": {"listens": [{"track_metadata": {"track_name": "Live"}}]}})
+
+        with mock.patch.object(server, "LISTENBRAINZ_USER", "test"), mock.patch.object(server.requests, "get", slow_history):
+            try:
+                result = json.loads(server.listenbrainz(_fake_request("/api/listenbrainz")).body)
+                self.assertEqual(result["track"]["name"], "Live")
+                self.assertFalse(server._lb_refresh.done())
+            finally:
+                release.set()
+                server._lb_refresh.result(timeout=3)
 
     def test_listenbrainz_missing_user_returns_503(self) -> None:
         with mock.patch.object(server, "LISTENBRAINZ_USER", ""):
