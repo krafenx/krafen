@@ -1,0 +1,33 @@
+name: Refresh Kino IDs
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: kino-ids
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Update from Wikidata
+        run: |
+          for attempt in 1 2 3; do
+            python3 scripts/update_kino_ids.py && exit 0
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            sleep 60
+          done
+      - name: Publish changed index
+        run: |
+          git diff --quiet -- data/kino_ids.bin && exit 0
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Refresh Kino IDs from Wikidata" -- data/kino_ids.bin
+          git push origin HEAD:main

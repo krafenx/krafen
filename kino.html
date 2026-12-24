@@ -134,7 +134,6 @@
         const statuses = { planned: 'Планирую', watching: 'Смотрю', watched: 'Просмотрено', dropped: 'Брошено' };
         const saving = new Set();
         let saved = new Map();
-        const searches = new Map();
         let pending;
         let activeKey = '';
         let timer;
@@ -279,11 +278,6 @@
         function scheduleSearch() {
             resetSearch();
             const query = input.value.trim();
-            const cached = searches.get(query.toLowerCase());
-            if (cached && Date.now() < cached.expires) {
-                displayResults(cached.data);
-                return;
-            }
             if (query.length >= 2 && query.length <= 100 && !/^(?:https?:|www\.|kinopoisk\.ru)/i.test(query)) {
                 timer = setTimeout(search, query.length === 2 ? 400 : 220);
             }
@@ -323,11 +317,6 @@
                 error.textContent = 'Введи от 2 до 100 символов.';
                 return;
             }
-            const cached = searches.get(key);
-            if (cached && Date.now() < cached.expires) {
-                displayResults(cached.data);
-                return;
-            }
             activeKey = key;
             pending = new AbortController();
             const controller = pending;
@@ -344,8 +333,6 @@
                 if (!response.ok) throw new Error();
                 const data = await response.json();
                 if (signal.aborted) return;
-                if (searches.size >= 24) searches.delete(searches.keys().next().value);
-                searches.set(key, { data, expires: Date.now() + 300000 });
                 displayResults(data);
             } catch {
                 if (controller !== pending || (signal.aborted && signal.reason !== 'timeout')) return;

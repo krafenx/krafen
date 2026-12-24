@@ -30,7 +30,6 @@ import sys
 import threading
 import struct
 from bisect import bisect_left
-from functools import lru_cache
 import time
 import urllib.error
 import urllib.request
@@ -2155,12 +2154,33 @@ def search_tmdb(query: str, item_type: str) -> JSONResponse:
 _KINO_RECORD = struct.Struct(">II")
 
 
-@lru_cache(maxsize=1)
-def _kino_index() -> bytes:
-    data = (ROOT / "data" / "kino_ids.bin").read_bytes()
-    if not data or len(data) % _KINO_RECORD.size:
-        raise ValueError("invalid kino index")
-    return data
+_kino_index_lock = threading.Lock()
+_kino_snapshot = None
+
+
+def _kino_index() -> tuple[int, bytes]:
+    """Keep the last good snapshot while the release updater replaces the file."""
+    global _kino_snapshot
+    path = ROOT / "data" / "kino_ids.bin"
+    with _kino_index_lock:
+        try:
+            stat = path.stat()
+            stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            if _kino_snapshot is None or stamp != _kino_snapshot[0]:
+                data = path.read_bytes()
+                if not data or len(data) % _KINO_RECORD.size:
+                    raise ValueError("invalid kino index size")
+                previous = 1
+                for key, kp in _KINO_RECORD.iter_unpack(data):
+                    if key <= previous or not kp:
+                        raise ValueError("invalid kino index record")
+                    previous = key
+                revision = 1 if _kino_snapshot is None else _kino_snapshot[1] + 1
+                _kino_snapshot = (stamp, revision, data)
+        except (OSError, ValueError):
+            if _kino_snapshot is None:
+                raise
+        return _kino_snapshot[1], _kino_snapshot[2]
 
 
 def _kino_id(index: bytes, item_id: str) -> str | None:
@@ -2186,7 +2206,11 @@ def kino_search(request: Request, q: str = "") -> JSONResponse:
     query = " ".join(text(q, 100).split())
     if len(query) < 2:
         return j({"results": []})
-    key = "kino:" + query.casefold()
+    try:
+        revision, index = _kino_index()
+    except (OSError, ValueError):
+        return j({"error": "catalog_unavailable"}, 503)
+    key = f"kino:{revision}:" + query.casefold()
     cached = cached_api_get(key)
     if cached:
         return j(cached[1])
@@ -2194,18 +2218,14 @@ def kino_search(request: Request, q: str = "") -> JSONResponse:
         cached = cached_api_get(key)
         if cached:
             return j(cached[1])
-        return _kino_lookup(query, key)
+        return _kino_lookup(query, key, index)
 
 
-def _kino_lookup(query: str, key: str) -> JSONResponse:
+def _kino_lookup(query: str, key: str, index: bytes) -> JSONResponse:
     response = search_tmdb(query, "multi")
     if response.status_code != 200:
         return response
     items = json.loads(response.body)["results"]
-    try:
-        index = _kino_index()
-    except (OSError, ValueError):
-        return j({"error": "catalog_unavailable"}, 503)
     results = []
     for item in items:
         kp = _kino_id(index, item["id"])
