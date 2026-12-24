@@ -181,6 +181,10 @@
             background: linear-gradient(90deg, var(--crimson), var(--crimson-bright));
         }
         #bd-statuses .bd-name { white-space: normal; overflow-wrap: anywhere; }
+        .music-errors { border-top: 1px solid rgba(255,255,255,.1); margin-top: 14px; font-size: 13px; }
+        .music-errors summary { padding: 12px 0; cursor: pointer; color: var(--silver-bright); }
+        .music-errors summary strong { float: right; font-family: var(--font-mono); }
+        #legacy-errors { margin-top: 8px; font-size: 12px; line-height: 1.5; color: var(--silver); }
         .geo-details { font-size: 13px; color: var(--silver); }
         .geo-details summary { padding: 14px 0; cursor: pointer; }
         .geo-details summary:hover, .geo-details[open] summary { color: var(--silver-bright); }
@@ -536,6 +540,11 @@
                         <div class="glass no-lift bd-card">
                             <div class="bd-title"><span>Ответы HTTP</span></div>
                             <div class="bd-list" id="bd-statuses"></div>
+                            <details class="music-errors">
+                                <summary>Музыка · 5xx <strong id="music-total">—</strong></summary>
+                                <div class="bd-list" id="music-sources"></div>
+                            </details>
+                            <p id="legacy-errors" hidden></p>
                         </div>
                     </div>
                     <details class="geo-details" hidden>
@@ -1381,6 +1390,16 @@
                     { label: '5xx · Ошибки сервера', views: pr.status_5xx || 0, pct: ((pr.status_5xx || 0) * 100 / stTotal) },
                 ];
                 renderBreakdownList('bd-statuses', statusRows);
+                const music = pr.music_5xx || {};
+                const services = {spotify: 'Spotify', lastfm: 'Last.fm', listenbrainz: 'ListenBrainz', covers: 'Обложки'};
+                const musicTotal = Object.keys(services).reduce((sum, name) => sum + (music[name] || 0), 0);
+                document.getElementById('music-total').textContent = fmtInt(musicTotal);
+                document.getElementById('music-sources').innerHTML = Object.entries(services)
+                    .map(([name, label]) => `<div class="bd-row-top"><span>${label}</span><strong class="bd-num">${fmtInt(music[name] || 0)}</strong></div>`)
+                    .join('');
+                const legacy = document.getElementById('legacy-errors');
+                legacy.hidden = !pr.legacy_5xx;
+                legacy.textContent = `До разделения — ${fmtInt(pr.legacy_5xx)} ошибок 5xx. В расчёты выше они не входят.`;
 
                 // Вкладка 2: Коллекции
                 const wl = cols.watchlist || {};

@@ -16,6 +16,21 @@ from krafen_app.integrations.geoip import COUNTRY_LABELS
 from krafen_app.repositories.analytics_repository import AnalyticsRepository
 from krafen_app.security.url_safety import text
 
+# Offsets after the original 13 daily counters, in flush_aggregates order.
+_MUSIC_COUNTERS = {"spotify": 13, "lastfm": 14, "listenbrainz": 15, "covers": 16}
+
+
+def _error_counter(path: str) -> int:
+    route = path.rstrip("/")
+    if route in ("/api/spotify/auth", "/api/spotify/callback"):
+        return _MUSIC_COUNTERS["spotify"]
+    if route.startswith(("/api/music-cover/", "/api/music-art/")):
+        return _MUSIC_COUNTERS["covers"]
+    if route in ("/api/spotify", "/api/lastfm", "/api/listenbrainz"):
+        return _MUSIC_COUNTERS[route.rsplit("/", 1)[1]]
+    return 9  # General 5xx
+
+
 TRACKED_PAGES: dict[str, tuple[str, str]] = {
     "/": ("/", "Главная"),
     "/index.html": ("/", "Главная"),
@@ -258,7 +273,7 @@ class AnalyticsService:
         day = time.strftime("%Y-%m-%d", time.localtime(now))
         hbucket = int(now // 3600)
         with self.buf_lock:
-            d = self.buf_daily.setdefault(day, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0])
+            d = self.buf_daily.setdefault(day, [0] * (13 + len(_MUSIC_COUNTERS)))
             d[5] += byte_count
             hb = self.buf_hourly.setdefault(hbucket, [0, 0, 0, 0])
             hb[3] += byte_count
@@ -372,7 +387,7 @@ class AnalyticsService:
                 cc = "DIRECT"
 
         with self.buf_lock:
-            d = self.buf_daily.setdefault(day, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0])
+            d = self.buf_daily.setdefault(day, [0] * (13 + len(_MUSIC_COUNTERS)))
             hb = self.buf_hourly.setdefault(hbucket, [0, 0, 0, 0])
 
             d[5] += max(0, resp_bytes)
@@ -389,7 +404,7 @@ class AnalyticsService:
                 if status_code in (401, 403, 413, 429):
                     d[10] += 1
             elif status_code >= 500:
-                d[9] += 1
+                d[_error_counter(path)] += 1
 
             if is_bot:
                 d[2] += 1
@@ -817,6 +832,10 @@ class AnalyticsService:
                     "status_3xx": int(period_sum.get("s3xx") or 0),
                     "status_4xx": int(period_sum.get("s4xx") or 0),
                     "status_5xx": int(period_sum.get("s5xx") or 0),
+                    "legacy_5xx": int(period_sum.get("legacy_5xx") or 0),
+                    "music_5xx": {
+                        name: int(period_sum.get(f"{name}_5xx") or 0) for name in _MUSIC_COUNTERS
+                    },
                 },
                 "all_time": {
                     "views": int(all_sum.get("views") or 0),

@@ -52,6 +52,36 @@ def _fake_request(
 
 
 class P1AnalyticsSliceTests(unittest.TestCase):
+    def test_music_errors_are_separate_from_site_and_historical_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "analytics.db"
+            with contextlib.closing(sqlite3.connect(path)) as conn:
+                conn.execute("CREATE TABLE daily_traffic (day TEXT PRIMARY KEY, status_5xx INTEGER DEFAULT 0)")
+                conn.execute("INSERT INTO daily_traffic VALUES ('2025-11-25', 7009)")
+                conn.commit()
+            repo = AnalyticsRepository(path)
+            repo.init_schema()
+            repo.init_schema()
+            with contextlib.closing(sqlite3.connect(path)) as conn:
+                self.assertEqual(conn.execute("SELECT legacy_5xx, status_5xx FROM daily_traffic").fetchone(), (7009, 0))
+
+            repo = AnalyticsRepository(Path(tmp) / "events.db")
+            repo.init_schema()
+            now = [time.time()]
+            svc = AnalyticsService(repo, secret_key_provider=lambda: "test", now_fn=lambda: now[0])
+            for route in ("spotify", "spotify/callback", "lastfm", "listenbrainz", "music-art/a", "music-cover/b", "kino/search"):
+                svc.record_request_telemetry(_fake_request("/api/" + route), 502, 1, 10)
+            self.assertTrue(svc.flush_buffer())
+            svc.record_request_telemetry(_fake_request("/api/spotify"), 503, 1, 10)
+            svc.record_request_telemetry(_fake_request("/api/spotify"), 429, 1, 10)
+            period = svc.get_analytics_summary()["kpis"]["period"]
+            self.assertEqual(period["music_5xx"], {"spotify": 3, "lastfm": 1, "listenbrainz": 1, "covers": 2})
+            self.assertEqual(period["status_5xx"], 1)
+            self.assertEqual(period["status_4xx"], 1)
+            self.assertEqual(period["api_hits"], 9)
+            now[0] += 8 * 86400
+            self.assertEqual(sum(svc.get_analytics_summary(span_days=7)["kpis"]["period"]["music_5xx"].values()), 0)
+
     def test_analytics_repository_schema_roundtrip_and_no_sqlite_row(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "analytics.db"
@@ -74,7 +104,7 @@ class P1AnalyticsSliceTests(unittest.TestCase):
             self.assertIn("admin_audit_log", tables)
 
             repo.flush_aggregates(
-                daily={"2026-11-25": [3, 1, 0, 1, 0, 512, 3, 0, 0, 0, 0, 30.0, 4]},
+                daily={"2026-11-25": [3, 1, 0, 1, 0, 512, 3, 0, 0, 0, 0, 30.0, 4, 0, 0, 0, 0]},
                 hourly={498000: [3, 1, 1, 512]},
                 visitors={("2026-11-25", "vhash-1"): [100, 200, 3]},
                 hourly_visitors=[(498000, "vhash-1")],
@@ -122,7 +152,7 @@ class P1AnalyticsSliceTests(unittest.TestCase):
             # 1. Ошибка транзакции на уровне репозитория не оставляет частичных записей (ROLLBACK)
             with self.assertRaises(Exception):
                 repo.flush_aggregates(
-                    daily={"2026-11-25": [5, 0, 0, 0, 0, 100, 5, 0, 0, 0, 0, 10.0, 5]},
+                    daily={"2026-11-25": [5, 0, 0, 0, 0, 100, 5, 0, 0, 0, 0, 10.0, 5, 0, 0, 0, 0]},
                     hourly={"bad": [1, 0, 0, 10]},  # type: ignore[dict-item]
                     visitors={("2026-11-25", "vh"): "broken"},  # type: ignore[dict-item]
                     hourly_visitors=[],

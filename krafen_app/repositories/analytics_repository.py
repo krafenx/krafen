@@ -124,6 +124,14 @@ class AnalyticsRepository:
         """Создаёт таблицы `analytics.db`, сохраняя существующую схему и данные."""
         with self._lock, self._connect() as conn:
             conn.executescript(ANALYTICS_SCHEMA_SQL)
+            # Historical 5xx totals have no route information. Preserve them separately.
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(daily_traffic)")}
+                if "legacy_5xx" not in columns:
+                    conn.execute("ALTER TABLE daily_traffic RENAME COLUMN status_5xx TO legacy_5xx")
+                    for name in ("status_5xx", "spotify_5xx", "lastfm_5xx", "listenbrainz_5xx", "covers_5xx"):
+                        conn.execute(f"ALTER TABLE daily_traffic ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
 
     def flush_aggregates(
         self,
@@ -164,8 +172,9 @@ class AnalyticsRepository:
                         """
                         INSERT INTO daily_traffic (
                             day, views, api_hits, bot_hits, vod_plays, vod_downloads, bytes_sent,
-                            status_2xx, status_3xx, status_4xx, status_5xx, blocked_hits, latency_sum_ms, req_count
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            status_2xx, status_3xx, status_4xx, status_5xx, blocked_hits, latency_sum_ms, req_count,
+                            spotify_5xx, lastfm_5xx, listenbrainz_5xx, covers_5xx
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(day) DO UPDATE SET
                             views = views + excluded.views,
                             api_hits = api_hits + excluded.api_hits,
@@ -177,6 +186,10 @@ class AnalyticsRepository:
                             status_3xx = status_3xx + excluded.status_3xx,
                             status_4xx = status_4xx + excluded.status_4xx,
                             status_5xx = status_5xx + excluded.status_5xx,
+                            spotify_5xx = spotify_5xx + excluded.spotify_5xx,
+                            lastfm_5xx = lastfm_5xx + excluded.lastfm_5xx,
+                            listenbrainz_5xx = listenbrainz_5xx + excluded.listenbrainz_5xx,
+                            covers_5xx = covers_5xx + excluded.covers_5xx,
                             blocked_hits = blocked_hits + excluded.blocked_hits,
                             latency_sum_ms = latency_sum_ms + excluded.latency_sum_ms,
                             req_count = req_count + excluded.req_count
@@ -351,6 +364,11 @@ class AnalyticsRepository:
                     COALESCE(SUM(status_3xx), 0) AS s3xx,
                     COALESCE(SUM(status_4xx), 0) AS s4xx,
                     COALESCE(SUM(status_5xx), 0) AS s5xx,
+                    SUM(legacy_5xx) AS legacy_5xx,
+                    SUM(spotify_5xx) AS spotify_5xx,
+                    SUM(lastfm_5xx) AS lastfm_5xx,
+                    SUM(listenbrainz_5xx) AS listenbrainz_5xx,
+                    SUM(covers_5xx) AS covers_5xx,
                     COALESCE(SUM(blocked_hits), 0) AS blocked_hits,
                     COALESCE(SUM(latency_sum_ms), 0.0) AS lat_sum,
                     COALESCE(SUM(req_count), 0) AS req_cnt
