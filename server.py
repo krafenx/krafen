@@ -2659,7 +2659,7 @@ def _load_lastfm() -> JSONResponse:
         parsed_tracks = [t for t in (_parse_lastfm_track_item(x) for x in items_raw[:8]) if t and t.get("name")]
         track = parsed_tracks[0] if parsed_tracks else None
         history = parsed_tracks[1:7] if len(parsed_tracks) > 1 else []
-        payload = {"track": track, "recent": history}
+        payload = _music_payload(track, history)
         cached_api_set("lastfm", 5.0, 200, payload)
         cached_api_set("lastfm_stale", _MUSIC_STALE_TTL_SEC, 200, payload)
         return j(payload)
@@ -2735,6 +2735,61 @@ def _cover_identity(track: dict[str, Any]) -> str:
     return hashlib.sha256("\0".join(fields).encode()).hexdigest()[:32]
 
 
+def _music_payload(track, history):
+    if not cached_api_get("yandex_art_pause"):
+        for item in [track, *history]:
+            if item and item.get("artist") and item.get("name"):
+                item["yandexArt"] = "/api/music-art/" + _cover_identity(item) + "?yandex=true"
+    return {"track": track, "recent": history}
+
+
+def _yandex_art(track: dict[str, Any]) -> str | None:
+    if cached_api_get("yandex_art_pause"):
+        return None
+    try:
+        response = requests.get(
+            "https://api.music.yandex.net/search",
+            params={"text": f"{track['artist']} {track['name']}", "type": "track", "page": 0},
+            timeout=(0.6, 1.2), allow_redirects=False,
+        )
+        if response.status_code != 200:
+            cached_api_set("yandex_art_pause", 600, response.status_code, {"reason": f"http-{response.status_code}"})
+            return None
+        result = _safe_response_json(response).get("result")
+    except (requests.RequestException, ValueError):
+        cached_api_set("yandex_art_pause", 60, 503, {"reason": "request-error"})
+        return None
+    tracks = result.get("tracks") if isinstance(result, dict) else None
+    rows = tracks.get("results") if isinstance(tracks, dict) else None
+
+    def norm(value):
+        return " ".join(re.findall(r"\w+", str(value or "").casefold()))
+
+    artist, title, album = (norm(track.get(k)) for k in ("artist", "name", "album"))
+    if not artist or not title:
+        return None
+    fallback = None
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or norm(row.get("title")) != title:
+            continue
+        artists = row.get("artists")
+        if not isinstance(artists, list):
+            continue
+        names = [norm(a.get("name")) for a in artists if isinstance(a, dict)]
+        if artist not in names and artist != " ".join(names):
+            continue
+        albums = row.get("albums")
+        for release in (albums if isinstance(albums, list) else []) + [row]:
+            uri = release.get("coverUri") if isinstance(release, dict) else None
+            if not isinstance(uri, str) or not re.fullmatch(r"avatars\.yandex\.net/get-music-content/[-\w/]+/%%", uri):
+                continue
+            url = "https://" + uri.replace("%%", "400x400")
+            if not album or (release is not row and norm(release.get("title")) == album):
+                return url
+            fallback = fallback or url
+    return fallback
+
+
 def _catalog_art(track: dict[str, Any]) -> str | None:
     def norm(value):
         return " ".join(re.findall(r"\w+", str(value or "").casefold()))
@@ -2792,30 +2847,39 @@ def _catalog_art(track: dict[str, Any]) -> str | None:
 
 
 @app.get("/api/music-art/{identity}")
-def music_art(identity: str, request: Request) -> Response:
-    """Only look up titles already published in the current ListenBrainz feed."""
+def music_art(identity: str, request: Request, yandex: bool = False) -> Response:
+    """Only look up titles already published in the current music feeds."""
     rate_limit(request, "music_art", 90, 60)
     if not re.fullmatch(r"[a-f0-9]{32}", identity):
         return Response(status_code=404)
-    key = "music_art:" + identity
+    key = ("yandex_art:" if yandex else "music_art:") + identity
     with _cover_locks[hash(key) % len(_cover_locks)]:
         hit = cached_api_get(key)
         if hit:
             image = hit[1].get("image")
         else:
-            feed = cached_api_get("listenbrainz_stale")
-            data = feed[1] if feed else {}
-            track = next((t for t in [data.get("track"), *(data.get("recent") or [])]
-                          if t and _cover_identity(t) == identity), None)
+            feeds = ("listenbrainz_stale", "spotify_stale", "lastfm_stale") if yandex else ("listenbrainz_stale",)
+            track = None
+            for source in feeds:
+                feed = cached_api_get(source)
+                data = feed[1] if feed else {}
+                track = next((t for t in [data.get("track"), *(data.get("recent") or [])]
+                              if t and _cover_identity(t) == identity), None)
+                if track:
+                    break
             if not track:
                 return Response(status_code=404)
             try:
-                image = _catalog_art(track)
+                image = _yandex_art(track) if yandex else _catalog_art(track)
             except (requests.RequestException, ValueError):
                 image = None
             cached_api_set(key, 21600 if image else 180, 200 if image else 404, {"image": image})
     if not image:
-        return Response(status_code=404, headers={"Cache-Control": "no-store"})
+        headers = {"Cache-Control": "no-store"}
+        if yandex:
+            pause = cached_api_get("yandex_art_pause")
+            headers["X-Yandex-Art"] = pause[1]["reason"] if pause else "no-match"
+        return Response(status_code=404, headers=headers)
     return RedirectResponse(image, status_code=302, headers={"Cache-Control": "public, max-age=3600"})
 
 
@@ -3016,7 +3080,7 @@ def _listenbrainz_payload(username: str, np_data: dict, listens_data: dict) -> d
         track = parsed_listens[0] if parsed_listens else None
         history = parsed_listens[1:7] if len(parsed_listens) > 1 else []
 
-    payload = {"track": track, "recent": history}
+    payload = _music_payload(track, history)
     for item in [track, *history]:
         if (item and not item.get("image") and item.get("artist")
                 and not re.match(r"https://open\.spotify\.com/(?:intl-[a-z]{2}/)?track/[a-zA-Z0-9]{22}(?:[/?#]|$)", item.get("url") or "")):
@@ -3260,7 +3324,7 @@ def _load_spotify() -> JSONResponse:
             if recent_tracks:
                 track_top = recent_tracks[0]
                 history = recent_tracks[1:7]
-                payload = {"track": track_top, "recent": history}
+                payload = _music_payload(track_top, history)
                 cached_api_set("spotify", 3.0, 200, payload)
                 cached_api_set("spotify_stale", _MUSIC_STALE_TTL_SEC, 200, payload)
                 return j(payload)
@@ -3322,7 +3386,7 @@ def _load_spotify() -> JSONResponse:
             for t in recent_tracks
             if not track or (t.get("name"), t.get("artist")) != (track.get("name"), track.get("artist"))
         ][:6]
-        payload = {"track": track, "recent": history}
+        payload = _music_payload(track, history)
         cached_api_set("spotify", 3.0, 200, payload)
         cached_api_set("spotify_stale", _MUSIC_STALE_TTL_SEC, 200, payload)
         return j(payload)

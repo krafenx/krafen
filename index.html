@@ -661,7 +661,7 @@
 
             function showArtwork(container, track, blur = null) {
                 const direct = window.KrafenUI.safeHttpUrl(track.image);
-                const sources = [window.KrafenUI.proxyImgUrl(direct)];
+                const sources = [track.yandexArt, window.KrafenUI.proxyImgUrl(direct)];
                 if (direct && direct.startsWith('https://')) sources.push(direct);
                 const match = /^https:\/\/open\.spotify\.com\/(?:intl-[a-z]{2}\/)?track\/([a-zA-Z0-9]{22})(?:[/?#]|$)/.exec(track.url || '');
                 if (match) sources.push('/api/music-cover/' + match[1]);

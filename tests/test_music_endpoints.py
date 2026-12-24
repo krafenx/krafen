@@ -96,6 +96,38 @@ class MusicEndpointsTests(unittest.TestCase):
             get.assert_called_once()
         self.assertEqual(server.cached_api_get("spotify_stale")[1]["track"], track)
 
+    def test_yandex_first_without_auth_and_cached(self):
+        track = {"name": "Song", "artist": "Artist", "image": "https://example.org/art"}
+        data = server._music_payload(track, [])
+        key = server._cover_identity(track)
+        self.assertEqual(data["track"]["yandexArt"], "/api/music-art/" + key + "?yandex=true")
+        server.cached_api_set("spotify_stale", 900, 200, data)
+        uri = "avatars.yandex.net/get-music-content/123/abc/%%"
+        row = {"title": "Song", "artists": [{"name": "Artist"}], "albums": [{"coverUri": uri}]}
+        rows = [dict(row, artists=[{"name": "Wrong"}], coverUri=uri), dict(row, albums=[], coverUri="evil.example/%%"), row]
+        response = _FakeResponse(200, {"result": {"tracks": {"results": rows}}})
+        with mock.patch.object(server.requests, "get", return_value=response) as get:
+            for _ in range(2):
+                result = server.music_art(key, _fake_request(), yandex=True)
+                self.assertEqual(result.headers["location"], "https://" + uri.replace("%%", "400x400"))
+            get.assert_called_once()
+            self.assertNotIn("headers", get.call_args.kwargs)
+            self.assertNotIn("auth", get.call_args.kwargs)
+
+    def test_yandex_unavailable_preserves_fallback(self):
+        track = {"name": "Song", "artist": "Artist", "image": "https://example.org/art"}
+        for failure in (_FakeResponse(451), requests.Timeout()):
+            server._api_cache.clear()
+            server.cached_api_set("listenbrainz_stale", 900, 200, {"track": track})
+            with mock.patch.object(server.requests, "get", side_effect=[failure]) as get:
+                key = server._cover_identity(track)
+                response = server.music_art(key, _fake_request(), yandex=True)
+                self.assertEqual(response.status_code, 404)
+                self.assertEqual(response.headers["X-Yandex-Art"], "request-error" if isinstance(failure, requests.Timeout) else "http-451")
+                self.assertIsNone(server._yandex_art(track))
+                self.assertEqual(server._music_payload(track, [])["track"], track)
+                get.assert_called_once()
+
     def test_cover_without_provider_id(self):
         track = {"name": "Song (Remix)", "artist": "Artist", "album": "Song"}
         identity = server._cover_identity(track)
