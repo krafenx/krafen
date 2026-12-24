@@ -20,6 +20,7 @@ import contextlib
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import secrets
@@ -1143,8 +1144,39 @@ def init_infrastructure(*, sync_env: bool = True) -> None:
     init_storage(force=False)
 
 
+def _spotify_access_filter(record: logging.LogRecord) -> bool:
+    # Uvicorn passes client, method, path with query, HTTP version and status.
+    args = record.args
+    if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+        path, sep, _ = args[2].partition("?")
+        if sep and path.rstrip("/").endswith("/api/spotify/callback"):
+            record.args = (*args[:2], path + "?[REDACTED]", *args[3:])
+    return True
+
+
+def _mask_spotify_logs(directory: Path) -> None:
+    # Overwrite only query bytes, preserving offsets for active appenders.
+    query = re.compile(rb'/api/spotify/callback/?\?([^\s"]+)')
+    for name in ("server.log", "server.log.old"):
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            with path.open("r+b") as log:
+                for match in query.finditer(log.read()):
+                    value = match[1]
+                    if value == b"[REDACTED]" or not value.strip(b"*"):
+                        continue
+                    log.seek(match.start(1))
+                    log.write(b"*" * len(value))
+        except OSError:
+            logging.getLogger("uvicorn.error").warning("Could not redact Spotify callbacks in %s", name)
+
+
 @contextlib.asynccontextmanager
 async def _app_lifespan(_app: FastAPI):
+    logging.getLogger("uvicorn.access").addFilter(_spotify_access_filter)
+    await asyncio.to_thread(_mask_spotify_logs, DATA_DIR)
     await asyncio.to_thread(_maybe_run_startup_auto_update)
     await asyncio.to_thread(init_infrastructure)
     await asyncio.to_thread(_ipinfo_get_reader)
