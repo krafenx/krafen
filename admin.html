@@ -180,7 +180,11 @@
             display: block; height: 100%; border-radius: inherit;
             background: linear-gradient(90deg, var(--crimson), var(--crimson-bright));
         }
-        .geo-status { margin-top: 14px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.08); font-size: 12px; color: var(--silver); display: grid; gap: 6px; }
+        #bd-statuses .bd-name { white-space: normal; overflow-wrap: anywhere; }
+        .geo-details { font-size: 13px; color: var(--silver); }
+        .geo-details summary { padding: 14px 0; cursor: pointer; }
+        .geo-details summary:hover, .geo-details[open] summary { color: var(--silver-bright); }
+        .geo-status { display: grid; gap: 7px; padding-bottom: 16px; }
         .geo-row { line-height: 1.45; word-break: break-word; }
         .geo-st.ok { color: #86efac; }
         .geo-st.bad { color: #fca5a5; }
@@ -528,13 +532,16 @@
                         <div class="glass no-lift bd-card">
                             <div class="bd-title"><span>География</span></div>
                             <div class="bd-list" id="bd-countries"></div>
-                            <div class="geo-status" id="geo-status"></div>
                         </div>
                         <div class="glass no-lift bd-card">
-                            <div class="bd-title"><span>Коды HTTP и онлайн</span></div>
+                            <div class="bd-title"><span>Ответы HTTP</span></div>
                             <div class="bd-list" id="bd-statuses"></div>
                         </div>
                     </div>
+                    <details class="geo-details" hidden>
+                        <summary>Диагностика геолокации</summary>
+                        <div class="geo-status" id="geo-status"></div>
+                    </details>
                 </div>
 
                 <!-- ==================== ВКЛАДКА 2: КОЛЛЕКЦИИ И VOD ==================== -->
@@ -1196,6 +1203,7 @@
             function renderGeoStatus(geo) {
                 const el = document.getElementById('geo-status');
                 if (!el) return;
+                el.parentElement.hidden = !geo;
                 if (!geo) { el.innerHTML = ''; return; }
                 const yn = (ok, yes, no) => `<span class="geo-st ${ok ? 'ok' : 'bad'}">${ok ? yes : no}</span>`;
                 const ts = (t) => t ? new Date(t * 1000).toLocaleString('ru-RU') : '—';
@@ -1367,10 +1375,10 @@
 
                 const stTotal = Math.max(1, totalReqs);
                 const statusRows = [
-                    { label: '2xx Успешные ответы', views: pr.status_2xx || 0, pct: ((pr.status_2xx || 0) * 100 / stTotal) },
-                    { label: '3xx Кэш 304 / Редирект', views: pr.status_3xx || 0, pct: ((pr.status_3xx || 0) * 100 / stTotal) },
-                    { label: '4xx Ошибки клиента / Защита', views: pr.status_4xx || 0, pct: ((pr.status_4xx || 0) * 100 / stTotal) },
-                    { label: '5xx Ошибки апстрима / Сервера', views: pr.status_5xx || 0, pct: ((pr.status_5xx || 0) * 100 / stTotal) },
+                    { label: '2xx · Успешные', views: pr.status_2xx || 0, pct: ((pr.status_2xx || 0) * 100 / stTotal) },
+                    { label: '3xx · Редиректы и 304', views: pr.status_3xx || 0, pct: ((pr.status_3xx || 0) * 100 / stTotal) },
+                    { label: '4xx · Ошибки клиента', views: pr.status_4xx || 0, pct: ((pr.status_4xx || 0) * 100 / stTotal) },
+                    { label: '5xx · Ошибки сервера', views: pr.status_5xx || 0, pct: ((pr.status_5xx || 0) * 100 / stTotal) },
                 ];
                 renderBreakdownList('bd-statuses', statusRows);
 
