@@ -458,6 +458,28 @@ def write_collection_items(
     return deduped
 
 
+def replace_collection(conn: sqlite3.Connection, name: str, cleaned: list[dict[str, Any]], owner: str,
+                       ts: int) -> tuple[int, list[dict[str, Any]]]:
+    """Caller owns the write transaction."""
+    row = conn.execute(
+        "SELECT revision FROM collection_meta WHERE owner = ? AND name = ?",
+        (owner, name),
+    ).fetchone()
+    next_rev = (max(0, int(row["revision"] or 0)) if row else 0) + 1
+    stored = write_collection_items(conn, name, cleaned, owner)
+    conn.execute(
+        """
+        INSERT INTO collection_meta (owner, name, revision, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(owner, name) DO UPDATE SET
+            revision = excluded.revision,
+            updated_at = excluded.updated_at
+        """,
+        (owner, name, next_rev, ts),
+    )
+    return next_rev, stored
+
+
 class CollectionsRepository:
     """Инкапсулирует SQL-операции над коллекциями и их метаданными в `krafen.db`."""
 
@@ -649,22 +671,7 @@ class CollectionsRepository:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 for name, cleaned in collections_items.items():
-                    row = conn.execute(
-                        "SELECT revision FROM collection_meta WHERE owner = ? AND name = ?",
-                        (owner, name),
-                    ).fetchone()
-                    next_rev = (max(0, int(row["revision"] or 0)) if row else 0) + 1
-                    stored = write_collection_items(conn, name, cleaned, owner)
-                    conn.execute(
-                        """
-                        INSERT INTO collection_meta (owner, name, revision, updated_at)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT(owner, name) DO UPDATE SET
-                            revision = excluded.revision,
-                            updated_at = excluded.updated_at
-                        """,
-                        (owner, name, next_rev, ts),
-                    )
+                    next_rev, stored = replace_collection(conn, name, cleaned, owner, ts)
                     restored[name] = (next_rev, list(stored))
                 conn.execute("COMMIT")
                 return restored

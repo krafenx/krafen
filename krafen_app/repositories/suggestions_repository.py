@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from krafen_app.repositories.collections_repository import replace_collection, select_collection_items
 from krafen_app.repositories.db import db_lock, resolve_db_path, sqlite_connect
 
 
@@ -92,17 +93,25 @@ class SuggestionsRepository:
             row = conn.execute("SELECT * FROM suggestions WHERE id = ?", (int(sug_id),)).fetchone()
             return dict(row) if row is not None else None
 
-    def resolve(self, sug_id: int, new_status: str) -> dict[str, Any] | None:
+    def resolve(
+        self, sug_id: int, new_status: str, *, owner: str = "", collection: str = "",
+        prepare: Callable[[list[dict[str, Any]]], dict[str, Any] | None] | None = None,
+    ) -> dict[str, Any] | None:
         """Атомарно переводит предложение в `accepted` или `rejected` и возвращает запись."""
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row = conn.execute("SELECT * FROM suggestions WHERE id = ?", (int(sug_id),)).fetchone()
-                if row is None:
+                if row is None or row["status"] != "pending":
                     with contextlib.suppress(sqlite3.Error):
                         conn.execute("ROLLBACK")
                     return None
                 sug = dict(row)
+                if prepare is not None:
+                    items = select_collection_items(conn, collection, owner)
+                    item = prepare(items)
+                    if item is not None:
+                        replace_collection(conn, collection, [item, *items], owner, int(time.time()))
                 conn.execute(
                     "UPDATE suggestions SET status = ? WHERE id = ?",
                     (new_status, int(sug_id)),

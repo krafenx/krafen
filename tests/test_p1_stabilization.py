@@ -127,6 +127,66 @@ class P1StabilizationTests(unittest.TestCase):
             t.join()
         self.assertEqual(errors, [])
 
+    def test_import_limits_formats_and_conflict(self):
+        collections, search = mock.Mock(), mock.Mock()
+        service = ListImportService(collections_service=collections, media_search=search)
+        collections.read_list.return_value = {"items": [], "revision": 1}
+        collections.update_list_atomic.return_value = (False, {"revision": 2})
+        def run(raw):
+            return service.import_list({"target": "watchlist", "raw": raw}, owner="krafen")
+
+        csv_header = "title,type,status,rating,year\n"
+        for raw in ("A\n" * 251, csv_header + "A,movie,watched,1,1990\n" * 251,
+                    json.dumps([{"title": "A"}] * 251),
+                    "<xml>" + "<anime><series_title>A</series_title></anime>" * 251 + "</xml>"):
+            self.assertEqual(run(raw)[1]["error"], "import_limit")
+        collections.read_list.assert_not_called()
+        for failure in (None, TimeoutError()):
+            search.find_first.reset_mock()
+            search.find_first.side_effect = failure
+            search.find_first.return_value = None
+            self.assertEqual(run("\n".join(f"Title {i}" for i in range(250))),
+                             (409, {"error": "revision_conflict", "revision": 2}, ""))
+            self.assertEqual(search.find_first.call_count, 15)
+
+        search.find_first.reset_mock()
+        with mock.patch("krafen_app.services.list_import_service.SEARCH_BUDGET", 0):
+            self.assertEqual(run("Movie")[0], 409)
+            search.find_first.assert_not_called()
+        collections.update_list_atomic.side_effect = lambda name, rev, items, **kw: (True, {"items": items})
+        csv_data = csv_header + "Dune,movie,watched,9,1984\nDune,movie,planned,0,2021"
+        self.assertEqual(run(csv_data)[1]["added"], 2)
+        collections.read_list.return_value["items"] = collections.update_list_atomic.call_args.args[2]
+        self.assertEqual(run(csv_data)[1]["skipped"], 2)
+
+    def test_suggestion_rollback_and_repeat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "krafen.db"
+            repo = CollectionsRepository(db)
+            repo.init_schema_and_seed(data_dir=root, seed_sql_path=root / "seed.sql", normalizers=NORMALIZERS)
+            service = CollectionsService(repo)
+            suggestions = SuggestionsRepository(db)
+            mod = SuggestionsService(suggestions, collections_service=service)
+            mod.create_public_suggestion({"kind": "game", "title": "Hades", "ext_id": "igdb_123"})
+            sid = mod.list_pending()[0]["id"]
+            def accept():
+                return mod.resolve_suggestion({"id": sid, "action": "accept"}, owner="danonsha")[0]
+            self.assertFalse(service.read_list("gamelist", owner="danonsha")["items"])
+            with mock.patch.dict(LIST_SPECS["gamelist"], max_items=0):
+                self.assertEqual(accept(), 422)
+            with contextlib.closing(sqlite3.connect(db)) as conn:
+                conn.execute("CREATE TRIGGER reject_status BEFORE UPDATE ON suggestions BEGIN SELECT RAISE(ABORT,'test'); END")
+                with self.assertRaises(sqlite3.IntegrityError):
+                    accept()
+                conn.execute("DROP TRIGGER reject_status")
+            self.assertEqual(suggestions.get_by_id(sid)["status"], "pending")
+            self.assertEqual(repo.get_state("gamelist", "danonsha")["revision"], 0)
+            self.assertEqual(accept(), 200)
+            self.assertEqual(accept(), 409)
+            self.assertEqual(len(service.read_list("gamelist", owner="danonsha")["items"]), 1)
+            self.assertEqual(repo.get_state("gamelist", "krafen")["items"], [])
+
     def test_suggestions_service_and_list_import_service_with_ports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp) / "data"

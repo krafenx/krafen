@@ -199,6 +199,19 @@ NORMALIZERS = {
 }
 
 
+def same_media(first: dict, second: dict) -> bool:
+    """An ID match wins. Without a year, retain title-only matching for plain lists."""
+    if first.get("id") and first["id"] == second.get("id"):
+        return True
+    def title(row):
+        return " ".join(str(row.get("title") or "").casefold().split())
+
+    years = {first.get("year"), second.get("year")} - {None, "", "-"}
+    return (len(years) <= 1 and title(first) == title(second)
+            and (first.get("title_only") or second.get("title_only")
+                 or (first.get("type") or "game") == (second.get("type") or "game")))
+
+
 class InvalidCollection(ValueError):
     def __init__(self, reason: str, **details: int):
         super().__init__(reason)

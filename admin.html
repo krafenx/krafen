@@ -583,7 +583,7 @@
                                 </select>
                             </div>
                             <p style="font-size:12px;color:var(--silver);line-height:1.55;margin-bottom:10px;">
-                                Вставьте экспорт <code>Shikimori JSON/XML</code>, <code>Steam JSON</code>, <code>CSV</code> (<code>title,type,status,rating,year</code>) или список названий построчно.
+                                Вставьте экспорт <code>Shikimori JSON/XML</code>, <code>Steam JSON</code>, <code>CSV</code> (<code>title,type,status,rating,year</code>) или список названий построчно. До 250 записей за раз.
                             </p>
                             <textarea id="import-raw" class="kf-input" rows="4" style="resize:vertical;font-family:var(--font-mono);font-size:11px;margin-bottom:10px;" placeholder="Название 1&#10;Название 2"></textarea>
                             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
@@ -2188,7 +2188,11 @@
                             toast(btn.dataset.sugAct === 'accept' ? 'Добавлено в планы' : 'Заявка отклонена', '#86efac');
                             loadOverview(true);
                         } else {
-                            toast('Не удалось обработать заявку', '#fca5a5');
+                            const error = await res.json().catch(() => ({}));
+                            const message = error.reason === 'capacity' ? 'Список заполнен. Заявка осталась в очереди.'
+                                : res.status === 409 ? 'Заявка уже обработана' : 'Не удалось обработать заявку';
+                            toast(message, '#fca5a5');
+                            if (res.status === 409) loadOverview(true);
                         }
                     } finally {
                         btn.disabled = false;
@@ -2240,10 +2244,15 @@
                         } else {
                             const msg = data.error === 'capacity'
                                 ? `Нужно мест: ${data.requested}, свободно: ${data.remaining}. Список не изменён.`
+                                : data.error === 'revision_conflict' ? 'Список изменился. Текст сохранён, повторите импорт для проверки дублей.'
+                                : data.error === 'import_limit' ? `Разделите файл на части по ${data.limit} записей или меньше.`
+                                : data.error === 'invalid_items' ? 'Проверьте идентификаторы записей. Список не изменён.'
                                 : 'Формат не распознан или список пуст';
                             if (resEl) resEl.textContent = msg;
                             toast(msg, '#fca5a5');
                         }
+                    } catch {
+                        toast('Нет ответа сервера. Проверьте список перед повтором.', '#fca5a5');
                     } finally {
                         importRunBtn.disabled = false;
                         importRunBtn.textContent = 'Импортировать';

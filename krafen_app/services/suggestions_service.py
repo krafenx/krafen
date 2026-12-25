@@ -8,13 +8,13 @@ from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
 
-from krafen_app.config import VALID_TYPES
+from krafen_app.config import LIST_SPECS, VALID_TYPES
 from krafen_app.repositories.suggestions_repository import SuggestionsRepository
 from krafen_app.security.url_safety import clean_url, text
 from krafen_app.services.collections_service import (
     CollectionsService,
-    normalize_gamelist_item,
-    normalize_watchlist_item,
+    InvalidCollection,
+    same_media,
     safe_int,
 )
 
@@ -112,56 +112,40 @@ class SuggestionsService:
             return 400, {"error": "invalid_request"}, ""
 
         new_status = "accepted" if action == "accept" else "rejected"
-        sug = self._repo.resolve(sug_id, new_status)
+        sug = self._repo.get_by_id(sug_id)
         if sug is None:
             return 404, {"error": "not_found"}, ""
+        target = "gamelist" if sug["kind"] == "game" else "watchlist"
+        add = action == "accept" and sug["kind"] in {"game", "movie"}
 
-        if action == "accept" and sug["kind"] in {"game", "movie"}:
-            target_col = "gamelist" if sug["kind"] == "game" else "watchlist"
-            state = self._collections.read_list(target_col, use_cache=False, owner=owner)
-            items = list(state.get("items") or [])
-            norm_title = re.sub(r"\s+", " ", str(sug["title"] or "").strip().lower())
-            exists = any(
-                re.sub(r"\s+", " ", str(x.get("title") or "").strip().lower()) == norm_title
-                for x in items
+        def prepare(items):
+            now_ms = int(self._now_fn() * 1000)
+            raw = {
+                "id": sug.get("ext_id") or f"sug_{sug_id}_{now_ms}",
+                "title": sug["title"], "titleRu": sug.get("title_ru"),
+                "year": sug.get("year") or "-",
+                "type": sug.get("media_type") if sug.get("media_type") in VALID_TYPES else "movie",
+                "status": "wishlist" if target == "gamelist" else "planned",
+                "cover": sug.get("image"), "poster": sug.get("image"),
+                "review": f"Предложено: {sug.get('author') or 'зритель'}. {sug.get('note') or ''}".strip(),
+                "addedAt": now_ms, "updatedAt": now_ms,
+            }
+            item, = self._collections.normalize_items(target, [raw])
+            if any(same_media(item, old) for old in items):
+                return None
+            if len(items) >= LIST_SPECS[target]["max_items"]:
+                raise InvalidCollection("capacity")
+            return item
+
+        try:
+            resolved = self._repo.resolve(
+                sug_id, new_status, owner=owner, collection=target, prepare=prepare if add else None,
             )
-            if not exists:
-                now_ms = int(self._now_fn() * 1000)
-                if target_col == "gamelist":
-                    new_item = normalize_gamelist_item(
-                        {
-                            "id": sug.get("ext_id") or f"sug_{sug_id}_{now_ms}",
-                            "title": sug["title"],
-                            "year": sug.get("year") or "-",
-                            "status": "wishlist",
-                            "rating": 0,
-                            "review": f"Предложено: {sug.get('author') or 'зритель'}. {sug.get('note') or ''}".strip(),
-                            "cover": sug.get("image") or None,
-                            "genres": [],
-                            "platforms": [],
-                            "addedAt": now_ms,
-                            "updatedAt": now_ms,
-                        }
-                    )
-                else:
-                    new_item = normalize_watchlist_item(
-                        {
-                            "id": sug.get("ext_id") or f"sug_{sug_id}_{now_ms}",
-                            "title": sug["title"],
-                            "titleRu": sug.get("title_ru") or None,
-                            "year": sug.get("year") or "-",
-                            "type": sug.get("media_type") if sug.get("media_type") in VALID_TYPES else "movie",
-                            "status": "planned",
-                            "poster": sug.get("image") or None,
-                            "rating": 0,
-                            "review": f"Предложено: {sug.get('author') or 'зритель'}. {sug.get('note') or ''}".strip(),
-                            "addedAt": now_ms,
-                            "updatedAt": now_ms,
-                        }
-                    )
-                if new_item:
-                    items.insert(0, new_item)
-                    self._collections.update_list_atomic(target_col, int(state["revision"]), items, owner=owner)
-
+        except InvalidCollection as exc:
+            return 422, exc.payload, ""
+        if not resolved:
+            return 409, {"error": "already_resolved"}, ""
+        if add:
+            self._collections.invalidate_cache(owner)
         detail = f"#{sug_id} {action}: {sug.get('title')}"
         return 200, {"ok": True}, detail
