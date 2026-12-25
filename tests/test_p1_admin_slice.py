@@ -234,7 +234,22 @@ class P1AdminSliceTests(unittest.TestCase):
                 owner="krafen",
             )
 
+            col_svc.save_raw_list(
+                "watchlist", 0,
+                [{"id": "second", "title": "Second", "type": "series", "status": "planned"}],
+                owner="danonsha",
+            )
             raw_zip = backup_svc.build_full_server_backup_zip()
+            restored_root = Path(tmp) / "restored"
+            backup_svc.restore_from_zip(raw_zip, target_root=restored_root)
+            restored_repo = CollectionsRepository(restored_root / "data/krafen.db")
+            for profile in ("krafen", "danonsha"):
+                for name in LIST_SPECS:
+                    self.assertEqual(restored_repo.get_state(name, profile), col_repo.get_state(name, profile))
+            for db in ("krafen.db", "analytics.db"):
+                with contextlib.closing(sqlite3.connect(restored_root / "data" / db)) as conn:
+                    self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
             entries = backup_svc.validate_backup_zip(raw_zip)
             self.assertIn("krafen_app/config.py", entries)
             self.assertIn("data/krafen.db", entries)
