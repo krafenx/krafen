@@ -312,6 +312,15 @@ class P1SecuritySliceTests(unittest.TestCase):
         self.assertTrue(is_allowed_proxy_img_url("https://image.tmdb.org/t/p/w342/abc.jpg"))
         self.assertFalse(is_allowed_proxy_img_url("https://evil.example/abc.jpg"))
 
+    def test_push_dns_mixed_and_unavailable(self):
+        endpoint = "https://fcm.googleapis.com/fcm/send/test"
+        with patch("krafen_app.security.url_safety.socket.getaddrinfo") as dns:
+            dns.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443))
+                                for ip in ("142.250.74.14", "127.0.0.1")]
+            self.assertIsNone(is_safe_push_endpoint(endpoint))
+            dns.side_effect = socket.gaierror()
+            self.assertIsNone(is_safe_push_endpoint(endpoint))
+
     def test_notifications_mock_alerts_cooldown_5xx_and_secret_masking(self) -> None:
         sent_calls: list[tuple[str, str, str]] = []
         now_box = [1000.0]

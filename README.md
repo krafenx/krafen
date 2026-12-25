@@ -161,6 +161,8 @@ python restore_backup.py "D:\Backups\krafen.zip" "D:\Restore\krafen-check"
 
 ### Тесты
 
+При каждом pull request и push в `main` задача `Site checks` проверяет зависимости, Python, PWA и интерфейс в Chromium. Она не требует секретов сайта. Для повтора в чистой копии с Python 3.14 и Node 24 выполните команды из [.github/workflows/checks.yml](.github/workflows/checks.yml). Прямые зависимости Python для CI закреплены в `requirements-ci.txt`.
+
 ```bash
 npm install jsdom
 node tests/pages.test.js http://127.0.0.1:8080 <пароль>            # основной профиль

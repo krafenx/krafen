@@ -4,6 +4,7 @@
 Требуются зависимости сервера и httpx для FastAPI TestClient.
 """
 import os
+import socket
 import sys
 import tempfile
 import unittest
@@ -311,18 +312,20 @@ class SeoTests(unittest.TestCase):
 
         # Жизненный цикл подписки: subscribe -> status -> unsubscribe
         test_ep = "https://fcm.googleapis.com/fcm/send/test-sub-token-123"
-        sub_ok = self.client.post(
-            "/api/push/subscribe",
-            headers=same_orig,
-            json={"subscription": {"endpoint": test_ep, "keys": {"p256dh": "testkey1", "auth": "testauth1"}}, "channel": "danonsha"},
-        )
-        self.assertEqual(sub_ok.status_code, 200)
-        st_on = self.client.post("/api/push/status", json={"endpoint": test_ep, "channel": "danonsha"})
-        self.assertTrue(st_on.json().get("subscribed"))
-        unsub_ok = self.client.post("/api/push/unsubscribe", headers=same_orig, json={"endpoint": test_ep, "channel": "danonsha"})
-        self.assertEqual(unsub_ok.status_code, 200)
-        st_off = self.client.post("/api/push/status", json={"endpoint": test_ep, "channel": "danonsha"})
-        self.assertFalse(st_off.json().get("subscribed"))
+        public = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("142.250.74.14", 443))]
+        with unittest.mock.patch("krafen_app.security.url_safety.socket.getaddrinfo", return_value=public):
+            sub_ok = self.client.post(
+                "/api/push/subscribe",
+                headers=same_orig,
+                json={"subscription": {"endpoint": test_ep, "keys": {"p256dh": "testkey1", "auth": "testauth1"}}, "channel": "danonsha"},
+            )
+            self.assertEqual(sub_ok.status_code, 200)
+            st_on = self.client.post("/api/push/status", json={"endpoint": test_ep, "channel": "danonsha"})
+            self.assertTrue(st_on.json().get("subscribed"))
+            unsub_ok = self.client.post("/api/push/unsubscribe", headers=same_orig, json={"endpoint": test_ep, "channel": "danonsha"})
+            self.assertEqual(unsub_ok.status_code, 200)
+            st_off = self.client.post("/api/push/status", json={"endpoint": test_ep, "channel": "danonsha"})
+            self.assertFalse(st_off.json().get("subscribed"))
 
         # Проверка PWA-манифеста, иконок и Service Worker
         man_resp = self.client.get("/manifest.webmanifest")

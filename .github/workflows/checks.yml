@@ -1,0 +1,45 @@
+name: Site checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      ENV_SYNC: "0"
+      AUTO_UPDATE: "0"
+      KRAFEN_AUTO_UPDATE: "0"
+      TWITCH_PUSH_POLL: "0"
+      OG_FETCH_REMOTE: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install and verify dependencies
+        run: |
+          python -m pip install -r requirements.txt -r requirements-ci.txt
+          python -m pip check
+          npm install --no-save --ignore-scripts --no-package-lock playwright@1.62.0
+          npx --no-install playwright install --with-deps chromium
+      - name: Python tests with isolated storage
+        run: |
+          export DATA_DIR="$(mktemp -d)"
+          export RECORD_DIR="$(mktemp -d)"
+          python -B -m unittest discover -s tests
+      - name: PWA and UI in Chromium
+        run: |
+          node tests/pwa-regression.cjs
+          node tests/ui-regression.cjs
