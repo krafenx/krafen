@@ -935,10 +935,10 @@
     }
 
     function initCommandPalette() {
-        if (window.__kfCmdkLoaded || document.querySelector('script[src="/cmdk.js?v=14"]')) return;
+        if (window.__kfCmdkLoaded || document.querySelector('script[src="/cmdk.js?v=15"]')) return;
         const s = document.createElement('script');
         s.setAttribute('data-cfasync', 'false');
-        s.src = '/cmdk.js?v=14';
+        s.src = '/cmdk.js?v=15';
         s.defer = true;
         const nonceEl = document.querySelector('script[nonce]');
         if (nonceEl && nonceEl.nonce) s.nonce = nonceEl.nonce;
@@ -1205,6 +1205,14 @@
                     const res = await send(snapshot);
                     if (res.status === 401) { admin.setAdmin(false); throw Error('login'); }
                     const data = await res.json();
+                    if (res.status === 422 && data.error === 'invalid_items') {
+                        const reason = data.reason === 'capacity' ? `Лимит записей — ${data.limit}`
+                            : data.reason === 'duplicate_id' ? `Повтор ID в записи №${data.index + 1}`
+                            : `Проверьте запись №${data.index + 1}`;
+                        status('error', `Не сохранено. ${reason}`);
+                        retry.hidden = false;
+                        return;
+                    }
                     if (!Number.isInteger(data.revision)) throw Error('revision');
                     if (res.status === 409 && Array.isArray(data.items)) {
                         if (++conflicts > 3) throw Error("conflict");

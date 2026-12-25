@@ -12,12 +12,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 from krafen_app.config import LIST_SPECS
 from krafen_app.repositories.collections_repository import CollectionsRepository
 from krafen_app.repositories.db import sqlite_connect
 from krafen_app.repositories.kv_repository import KVRepository
-from krafen_app.services.collections_service import CollectionsService, NORMALIZERS
+from krafen_app.services.collections_service import CollectionsService, InvalidCollection, NORMALIZERS
+from krafen_app.services.list_import_service import ListImportService
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -89,6 +91,52 @@ class P1CollectionsSliceTests(unittest.TestCase):
             self.assertEqual(conflict_state["revision"], 1)
             self.assertEqual(len(conflict_state["items"]), 1)
 
+    def test_reject_lossy_saves_and_mixed_restore_before_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = CollectionsRepository(root / "test.db")
+            repo.init_schema_and_seed(data_dir=root, seed_sql_path=root / "seed.sql", normalizers=NORMALIZERS)
+            svc = CollectionsService(repo)
+            for owner in ("krafen", "danonsha"):
+                for name, fields in {
+                    "watchlist": dict(type="movie", status="planned"),
+                    "gamelist": dict(status="playing"),
+                    "setup": dict(group="pc", category="cpu"),
+                    "wishlist": dict(category="other", status="want"),
+                }.items():
+                    row = dict(id="abc", title="Title", **fields)
+                    ok, state = svc.save_raw_list(name, 0, [row], owner)
+                    self.assertTrue(ok)
+                    for bad in ([row, {}], [row, dict(row, id=" abc ")], [row] * (LIST_SPECS[name]["max_items"] + 1)):
+                        with self.assertRaises(InvalidCollection):
+                            svc.save_raw_list(name, 1, bad, owner)
+                        self.assertEqual(repo.get_state(name, owner), state)
+                        self.assertEqual(svc.read_list(name, owner=owner), state)
+                for bad_entry in ({"items": [row, {}]}, {"items": "bad"}, None):
+                    self.assertFalse(svc.restore_backup({"watchlist": [], "wishlist": bad_entry}, owner)[0])
+                    for name in ("watchlist", "wishlist"):
+                        self.assertEqual(repo.get_state(name, owner)["revision"], 1)
+                        self.assertEqual(len(svc.read_list(name, owner=owner)["items"]), 1)
+                self.assertTrue(svc.save_raw_list("watchlist", 1, [], owner)[0])
+                self.assertEqual(repo.get_state("watchlist", owner)["items"], [])
+
+    def test_import_never_evicts_existing_items(self):
+        for size, raw, expected in ((499, "New", 200), (499, "A\nB", 422), (500, "New", 422)):
+            items = [dict(id=str(n), title=str(n)) for n in range(size)]
+            svc, search = Mock(), Mock()
+            svc.read_list.return_value = {"items": items, "revision": 3}
+            svc.update_list_atomic.side_effect = lambda name, rev, rows, **kw: (True, {"items": rows, "revision": 4})
+            search.find_first.return_value = None
+            service = ListImportService(collections_service=svc, media_search=search)
+            code, result, _ = service.import_list({"target": "watchlist", "raw": raw}, owner="krafen")
+            self.assertEqual(code, expected)
+            if code == 422:
+                self.assertEqual(result["remaining"], 500 - size)
+                search.find_first.assert_not_called()
+                svc.update_list_atomic.assert_not_called()
+            else:
+                self.assertEqual(svc.update_list_atomic.call_args.args[2][1:], items)
+
     def test_collections_service_normalization_cache_and_invalidation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -115,7 +163,6 @@ class P1CollectionsSliceTests(unittest.TestCase):
                         "link": "javascript:alert(1)",
                         "tags": ["  OLED ", "oled", "Gaming"],
                     },
-                    {"id": "", "title": "Invalid"},
                 ],
                 owner="krafen",
             )
@@ -184,6 +231,9 @@ try:
             ],
         },
     )
+    invalid = client.put("/api/watchlist", headers=same_orig, json={"revision": cur_rev + 1, "items": [{}]})
+    assert invalid.status_code == 422 and invalid.json()["index"] == 0
+    assert client.get("/api/watchlist").json()["revision"] == cur_rev + 1
     conflict_put = client.put("/api/watchlist", headers=same_orig, json={"revision": cur_rev, "items": []})
     print(json.dumps({
         "gets": gets,

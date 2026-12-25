@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from krafen_app.services.collections_service import CollectionsService
+from krafen_app.services.collections_service import CollectionsService, InvalidCollection
 
 
 def create_collections_router(
@@ -72,7 +72,10 @@ def create_collections_router(
                         400,
                     )
 
-                ok, next_state = service.save_raw_list(col_name, revision, raw_items, owner=profile)
+                try:
+                    ok, next_state = service.save_raw_list(col_name, revision, raw_items, owner=profile)
+                except InvalidCollection as error:
+                    return json_response(error.payload, 422)
                 if not ok:
                     return json_response(
                         {

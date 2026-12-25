@@ -214,13 +214,22 @@ class ListImportService:
         enriched_cnt = 0
         now_ms = int(self._now_fn() * 1000)
 
-        for idx, row in enumerate(parsed):
+        candidates = []
+        for row in parsed:
             t_clean = text(row.get("title"), 180)
             t_norm = re.sub(r"\s+", " ", t_clean.lower())
             if not t_clean or t_norm in seen_titles:
                 skipped += 1
                 continue
             seen_titles.add(t_norm)
+            candidates.append(row)
+
+        remaining = max(0, self._list_specs[target]["max_items"] - len(existing_items))
+        if len(candidates) > remaining:
+            return 422, {"error": "capacity", "remaining": remaining, "requested": len(candidates)}, ""
+
+        for idx, row in enumerate(candidates):
+            t_clean = text(row.get("title"), 180)
             poster = row.get("poster")
             year_v = row.get("year") or "-"
             title_ru = row.get("titleRu")
@@ -273,7 +282,7 @@ class ListImportService:
                 added_items.append(norm_item)
 
         if added_items:
-            merged = (added_items + existing_items)[: self._list_specs[target]["max_items"]]
+            merged = added_items + existing_items
             self._collections.update_list_atomic(target, int(state["revision"]), merged, owner=owner)
 
         detail = f"{owner}/{target}: +{len(added_items)}, skip {skipped}"

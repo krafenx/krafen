@@ -90,7 +90,7 @@ from krafen_app.services import vod_service as _vod_svc_mod
 from krafen_app.services.admin_service import AdminService
 from krafen_app.services.analytics_service import AnalyticsService, VodTrafficRecorder
 from krafen_app.services.backup_service import BackupService
-from krafen_app.services.collections_service import CollectionsService
+from krafen_app.services.collections_service import CollectionsService, InvalidCollection
 from krafen_app.services.gdrive_service import GDriveService
 from krafen_app.services.list_import_service import ListImportService
 from krafen_app.services.suggestions_service import SuggestionsService
@@ -1929,7 +1929,10 @@ def make_put_list(name: str):
         if not isinstance(raw_items, list):
             state = read_list(name, use_cache=False, owner=profile)
             return j({"error": "items_required", "items": state["items"], "revision": state["revision"]}, 400)
-        ok, next_state = _collections_service.save_raw_list(name, revision, raw_items, owner=profile)
+        try:
+            ok, next_state = _collections_service.save_raw_list(name, revision, raw_items, owner=profile)
+        except InvalidCollection as error:
+            return j(error.payload, 422)
         if not ok:
             return j({"error": "revision_conflict", "items": next_state["items"], "revision": next_state["revision"]}, 409)
         log_admin_event(request, f"save_{name}", "ok", f"items={len(next_state['items'])}, rev={next_state['revision']}, {profile}")

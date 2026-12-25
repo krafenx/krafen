@@ -199,6 +199,12 @@ NORMALIZERS = {
 }
 
 
+class InvalidCollection(ValueError):
+    def __init__(self, reason: str, **details: int):
+        super().__init__(reason)
+        self.payload = {"error": "invalid_items", "reason": reason, **details}
+
+
 class CollectionsService:
     """Бизнес-логика чтения, нормализации, валидации и кэширования коллекций."""
 
@@ -219,8 +225,22 @@ class CollectionsService:
     def normalize_items(self, name: str, raw_items: list[Any]) -> list[dict[str, Any]]:
         spec = self._specs[name]
         normalizer = NORMALIZERS[spec["normalizer"]]
-        normalized = [normalizer(item) for item in raw_items]
-        return [item for item in normalized if item][: spec["max_items"]]
+        if len(raw_items) > spec["max_items"]:
+            raise InvalidCollection("capacity", limit=spec["max_items"])
+        seen = set()
+        normalized = []
+        for index, raw in enumerate(raw_items):
+            try:
+                item = normalizer(raw)
+            except (TypeError, ValueError, OverflowError):
+                item = None
+            if not item or len(str(raw.get("id")).strip()) > 120:
+                raise InvalidCollection("invalid_item", index=index)
+            if item["id"] in seen:
+                raise InvalidCollection("duplicate_id", index=index)
+            seen.add(item["id"])
+            normalized.append(item)
+        return normalized
 
     def _publish(self, key: str, state: CollectionState, generation: int) -> None:
         with self._cache_lock:
@@ -293,12 +313,11 @@ class CollectionsService:
                 else (entry if isinstance(entry, list) else None)
             )
             if not isinstance(raw_items, list):
-                continue
-            cleaned = self.normalize_items(name, raw_items)
-            # Непустой бэкап, из которого не выжила ни одна запись, не должен стирать коллекцию.
-            if raw_items and not cleaned:
                 return False, name, {}
-            to_restore[name] = cleaned
+            try:
+                to_restore[name] = self.normalize_items(name, raw_items)
+            except InvalidCollection:
+                return False, name, {}
 
         restored = self._repo.restore_collections_atomic(to_restore, owner=owner)
         now = time.time()

@@ -16,8 +16,8 @@
     <link rel="preload" href="/fonts/manrope-cyrillic-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="preload" href="/fonts/cormorant-infant-cyrillic-400-normal.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="preload" href="/fonts/manrope-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="stylesheet" href="/fonts.css?v=14">
-    <link rel="stylesheet" href="/style.css?v=14">
+    <link rel="stylesheet" href="/fonts.css?v=15">
+    <link rel="stylesheet" href="/style.css?v=15">
     <style nonce="__CSP_NONCE__">
         /* ---------- Вход в защищённый контур ---------- */
         .auth-gate {
@@ -368,7 +368,7 @@
             .vod-mgr-thumb { width: 92px; }
         }
     </style>
-    <script data-cfasync="false" nonce="__CSP_NONCE__" data-krafen-app src="/app.js?v=14" defer></script>
+    <script data-cfasync="false" nonce="__CSP_NONCE__" data-krafen-app src="/app.js?v=15" defer></script>
 </head>
 <body>
     <div id="glow"></div>
@@ -1975,7 +1975,7 @@
                         toast('Коллекции успешно восстановлены из бэкапа', '#86efac');
                         loadOverview(true);
                     } else {
-                        toast('Ошибка импорта резервной копии', '#fca5a5');
+                        toast(data.error === 'invalid_items' ? `Проверьте раздел ${data.collection}. Списки не изменены.` : 'Ошибка импорта резервной копии', '#fca5a5');
                     }
                 } catch {
                     toast('Не удалось прочитать JSON-файл', '#fca5a5');
@@ -2238,8 +2238,11 @@
                             importRawEl.value = '';
                             loadOverview(true);
                         } else {
-                            if (resEl) resEl.textContent = 'Формат не распознан или список пуст';
-                            toast('Не удалось импортировать список', '#fca5a5');
+                            const msg = data.error === 'capacity'
+                                ? `Нужно мест: ${data.requested}, свободно: ${data.remaining}. Список не изменён.`
+                                : 'Формат не распознан или список пуст';
+                            if (resEl) resEl.textContent = msg;
+                            toast(msg, '#fca5a5');
                         }
                     } finally {
                         importRunBtn.disabled = false;

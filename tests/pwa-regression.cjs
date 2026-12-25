@@ -12,7 +12,7 @@ const { once } = require('node:events');
             return res.end(fs.readFileSync('sw.js'));
         }
         res.setHeader('Content-Type','text/html');
-        res.end('version 14 ' + req.url);
+        res.end('version 15 ' + req.url);
     });
     try {
         server.listen(0,'127.0.0.1');
@@ -27,8 +27,8 @@ const { once } = require('node:events');
             await navigator.serviceWorker.register('/sw.js');
         });
         await page.waitForFunction(() => !!navigator.serviceWorker.controller);
-        assert.deepEqual(await page.evaluate(() => caches.keys()), ['other','krafen-v14']);
-        assert.equal(await page.evaluate(async () => !!await caches.match('/setup.js?v=14')), false);
+        assert.deepEqual(await page.evaluate(() => caches.keys()), ['other','krafen-v15']);
+        assert.equal(await page.evaluate(async () => !!await caches.match('/setup.js?v=15')), false);
         await page.goto(new URL('/wrapped?year=all', page.url()).href);
         await page.waitForFunction(async () => !!await caches.match('/wrapped'));
         for (const font of ['manrope-latin-wght','manrope-cyrillic-wght','cormorant-infant-cyrillic-400']) {
@@ -36,11 +36,11 @@ const { once } = require('node:events');
         }
         await page.context().setOffline(true);
         await page.goto(new URL('/wrapped?profile=danonsha&year=2025', page.url()).href);
-        assert.match(await page.textContent('body'), /version 14 .*wrapped/);
+        assert.match(await page.textContent('body'), /version 15 .*wrapped/);
         await page.reload();
-        assert.equal(await page.evaluate(async () => (await fetch('/app.js?v=14')).text()), 'version 14 /app.js?v=14');
+        assert.equal(await page.evaluate(async () => (await fetch('/app.js?v=15')).text()), 'version 15 /app.js?v=15');
         assert.equal(await page.evaluate(async () => {
-            await (await caches.open('krafen-v14')).delete('/favicon.png');
+            await (await caches.open('krafen-v15')).delete('/favicon.png');
             return (await fetch('/favicon.png')).status;
         }),503);
         for (const path of ['/api/watchlist','/vods/movie']) {
