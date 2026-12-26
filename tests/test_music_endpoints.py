@@ -122,7 +122,8 @@ class MusicEndpointsTests(unittest.TestCase):
             with mock.patch.object(server.requests, "get", side_effect=[failure]) as get:
                 key = server._cover_identity(track)
                 response = server.music_art(key, _fake_request(), yandex=True)
-                self.assertEqual(response.status_code, 404)
+                self.assertEqual(response.status_code, 404 if isinstance(failure, requests.Timeout) else 204)
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
                 self.assertEqual(response.headers["X-Yandex-Art"], "request-error" if isinstance(failure, requests.Timeout) else "http-451")
                 self.assertIsNone(server._yandex_art(track))
                 self.assertEqual(server._music_payload(track, [])["track"], track)
@@ -132,18 +133,29 @@ class MusicEndpointsTests(unittest.TestCase):
         track = {"artist": "Artist", "name": "Song"}
         key = server._cover_identity(track)
         empty = _FakeResponse(200, {"result": {"tracks": {"results": []}}})
-        for failure, metric in ((_FakeResponse(451), "yandex_451"), (requests.Timeout(), "yandex_timeouts")):
-            server._api_cache.clear()
-            server.cached_api_set("listenbrainz_stale", 900, 200, {"track": track})
+        for failure, metric, status, seconds in (
+            (_FakeResponse(451), "yandex_restricted", 204, 21600),
+            (_FakeResponse(503), "yandex_errors", 404, 60),
+            (requests.Timeout(), "yandex_timeouts", 404, 60),
+        ):
+            now = [0]
             with (
+                self.subTest(metric=metric),
+                mock.patch.object(server, "_api_cache", server.ApiCache(now_fn=lambda: now[0])),
                 mock.patch.object(server.requests, "get", side_effect=[failure, empty]) as get,
                 mock.patch.object(server._analytics_service, "record_artwork") as events,
             ):
-                for _ in range(2):
-                    self.assertEqual(server.music_art(key, _fake_request(), True).status_code, 404)
+                server.cached_api_set("listenbrainz_stale", seconds + 10, 200, {"track": track})
+                for elapsed in (0, seconds - 1):
+                    now[0] = elapsed
+                    self.assertEqual(server.music_art(key, _fake_request(), True).status_code, status)
+                    self.assertNotIn("yandexArt", server._music_payload(dict(track), [])["track"])
+                get.assert_called_once()
                 self.assertEqual(events.call_args.kwargs[metric], 1)
+                self.assertEqual(events.call_args.kwargs.get("yandex_errors", 0), int(status != 204))
                 self.assertIsNone(server.cached_api_get("yandex_art:" + key))
-                server._api_cache.invalidate("yandex_art_pause")
+                now[0] = seconds
+                self.assertIn("yandexArt", server._music_payload(dict(track), [])["track"])
                 for _ in range(2):
                     self.assertEqual(server.music_art(key, _fake_request(), True).headers["X-Yandex-Art"], "no-match")
                 self.assertEqual(get.call_count, 2)

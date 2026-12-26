@@ -661,23 +661,26 @@
 
             function showArtwork(container, track, blur = null) {
                 const direct = window.KrafenUI.safeHttpUrl(track.image);
-                const sources = [track.yandexArt, window.KrafenUI.proxyImgUrl(direct)];
+                const sources = [window.KrafenUI.proxyImgUrl(direct)];
                 if (direct && direct.startsWith('https://')) sources.push(direct);
                 const match = /^https:\/\/open\.spotify\.com\/(?:intl-[a-z]{2}\/)?track\/([a-zA-Z0-9]{22})(?:[/?#]|$)/.exec(track.url || '');
                 if (match) sources.push('/api/music-cover/' + match[1]);
                 const urls = [...new Set(sources.filter(Boolean))];
-                const key = JSON.stringify(urls);
+                const trackKey = JSON.stringify([track.artist, track.name, track.album, urls]);
+                const key = trackKey + (track.yandexArt || '');
                 if (container.dataset.imgSrc === key && Date.now() < (Number(container.dataset.retryAt) || Infinity)) return;
-                // The next poll omits Yandex during cooldown. Keep the fallback already in use.
-                if (!track.yandexArt && container.dataset.fallbackKey === key && container.querySelector('img')) {
-                    container.dataset.imgSrc = key;
-                    return;
-                }
+                const current = container.dataset.trackKey === trackKey && container.querySelector('img');
+                container.dataset.trackKey = trackKey;
                 container.dataset.imgSrc = key;
-                delete container.dataset.fallbackKey;
                 delete container.dataset.retryAt;
-                if (blur) blur.style.backgroundImage = 'none';
-                container.textContent = '♪';
+                // Keep the displayed image across cooldowns. Retry Yandex in the background.
+                if (current && (!track.yandexArt || current.getAttribute('src') === track.yandexArt)) return;
+                const probing = current && current.naturalWidth > 0;
+                if (track.yandexArt) urls.unshift(track.yandexArt);
+                if (!probing) {
+                    if (blur) blur.style.backgroundImage = 'none';
+                    container.textContent = '♪';
+                }
                 const started = performance.now();
                 let fallback = false;
                 function report(source) {
@@ -694,13 +697,18 @@
                 const img = new Image();
                 img.alt = '';
                 img.decoding = 'async';
-                if (!blur) img.loading = 'lazy';
+                if (!blur && !probing) img.loading = 'lazy';
                 img.style.opacity = '0';
                 img.referrerPolicy = 'no-referrer';
                 img.onload = () => {
+                    if (probing) {
+                        if (container.dataset.imgSrc !== key || current.parentNode !== container) return;
+                        current.replaceWith(img);
+                    }
                     if (!img.isConnected || img.parentNode !== container) return;
                     img.style.opacity = '1';
                     if (blur) blur.style.backgroundImage = 'url(' + JSON.stringify(img.src) + ')';
+                    if (probing) return; // Only the first display of this track counts.
                     const path = new URL(img.src).pathname;
                     report(img.getAttribute('src') === track.yandexArt ? 'yandex'
                         : path.startsWith('/api/music-cover/') ? 'spotify'
@@ -709,9 +717,6 @@
                 img.onerror = () => {
                     if (!img.isConnected || img.parentNode !== container) return;
                     if (urls.length) {
-                        if (img.getAttribute('src') === track.yandexArt) {
-                            container.dataset.fallbackKey = JSON.stringify(urls);
-                        }
                         fallback = true;
                         img.src = urls.shift();
                         return;
@@ -720,7 +725,7 @@
                     report('missing');
                     container.dataset.retryAt = String(Date.now() + 60000);
                 };
-                container.replaceChildren(img);
+                if (!probing) container.replaceChildren(img);
                 img.src = urls.shift();
             }
 

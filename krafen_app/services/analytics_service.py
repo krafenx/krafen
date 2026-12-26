@@ -719,6 +719,13 @@ class AnalyticsService:
         page_rows = aggs["page_rows"]
         ref_rows = aggs["ref_rows"]
         dev_rows = aggs["dev_rows"]
+        artwork = dict(aggs.get("artwork", {}))
+        # Older rows counted 451 both separately and as an error. Correct only that overlap.
+        legacy_451 = artwork.get("yandex_451", 0)
+        if legacy_451:
+            artwork["yandex_errors"] = max(0, artwork.get("yandex_errors", 0) - legacy_451)
+        if "yandex_restricted" in artwork:
+            artwork["yandex_451"] = legacy_451 + artwork.pop("yandex_restricted")
 
         hourly_24h: list[dict[str, Any]] = []
         for hb in range(start_hbucket, cur_hbucket + 1):
@@ -847,7 +854,7 @@ class AnalyticsService:
                     "status_4xx": int(period_sum.get("s4xx") or 0),
                     "status_5xx": int(period_sum.get("s5xx") or 0),
                     "legacy_5xx": int(period_sum.get("legacy_5xx") or 0),
-                    "artwork": aggs.get("artwork", {}),
+                    "artwork": artwork,
                     "music_5xx": {
                         name: int(period_sum.get(f"{name}_5xx") or 0) for name in _MUSIC_COUNTERS
                     },

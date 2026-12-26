@@ -181,7 +181,9 @@
             background: linear-gradient(90deg, var(--crimson), var(--crimson-bright));
         }
         #bd-statuses .bd-name { white-space: normal; overflow-wrap: anywhere; }
-        .music-errors { border-top: 1px solid rgba(255,255,255,.1); margin-top: 14px; font-size: 13px; }
+        .http-card .bd-list { gap: 8px; }
+        #artwork-stats > strong { margin-top: 4px; }
+        .music-errors { border-top: 1px solid rgba(255,255,255,.1); margin-top: 10px; font-size: 13px; }
         .music-errors summary { padding: 12px 0; cursor: pointer; color: var(--silver-bright); }
         .music-errors summary strong { float: right; font-family: var(--font-mono); }
         #legacy-errors { margin-top: 8px; font-size: 12px; line-height: 1.5; color: var(--silver); }
@@ -363,6 +365,18 @@
         }
         @media (max-width: 680px) {
             .kpi-grid, .breakdown-grid { grid-template-columns: 1fr; }
+            .http-card {
+                padding: 14px 16px;
+                line-height: 1.35;
+                scroll-margin-block: 64px calc(76px + env(safe-area-inset-bottom));
+            }
+            .http-card .bd-title { margin-bottom: 6px; }
+            .http-card .bd-list { gap: 4px; }
+            .http-card .bd-row { gap: 3px; }
+            .http-card .music-errors { margin-top: 6px; }
+            .http-card .music-errors + .music-errors { margin-top: 0; }
+            .http-card summary { padding: 10px 0; }
+            .http-card #legacy-errors { margin: 6px 0 0; line-height: 1.35; }
             .vod-mgr-row { grid-template-columns: 92px minmax(0, 1fr); }
             .vod-mgr-actions { grid-column: 1 / -1; justify-content: flex-start; }
             .vod-mgr-thumb { width: 92px; }
@@ -537,7 +551,7 @@
                             <div class="bd-title"><span>География</span></div>
                             <div class="bd-list" id="bd-countries"></div>
                         </div>
-                        <div class="glass no-lift bd-card">
+                        <div class="glass no-lift bd-card http-card">
                             <div class="bd-title"><span>Ответы HTTP</span></div>
                             <div class="bd-list" id="bd-statuses"></div>
                             <details class="music-errors">
@@ -1278,6 +1292,14 @@
             }
 
             /* ---------- Отрисовка всех секций панели ---------- */
+            document.getElementById('artwork-details').addEventListener('toggle', ({target}) => {
+                if (target.open && matchMedia('(max-width: 680px)').matches) {
+                    requestAnimationFrame(() => {
+                        if (target.open) target.closest('.http-card').scrollIntoView({block: 'end', behavior: 'instant'});
+                    });
+                }
+            });
+
             function renderArtwork(a) {
                 const shown = a.shown || 0;
                 const attempts = shown + (a.missing || 0);
@@ -1301,12 +1323,13 @@
                     '<strong>Поиск на сервере</strong>',
                     row('Яндекс · найдено', ratio(a.yandex_hits, a.yandex_lookups)),
                     row('Нет совпадения', fmtInt(a.yandex_misses || 0)),
-                    row('Ошибки Яндекса', fmtInt(a.yandex_errors || 0)),
-                    row('Из них HTTP 451', fmtInt(a.yandex_451 || 0)),
+                    row('Технические ошибки Яндекса', fmtInt(a.yandex_errors || 0)),
                     row('Из них тайм-ауты', fmtInt(a.yandex_timeouts || 0)),
                     row('Spotify · найдено', ratio(a.spotify_hits, a.spotify_lookups)),
                     row('Каталоги · найдено', ratio((a.itunes_hits || 0) + (a.deezer_hits || 0), a.catalog_lookups)),
                     row('iTunes / Deezer', fmtInt(a.itunes_hits || 0) + ' / ' + fmtInt(a.deezer_hits || 0)),
+                    '<strong>Правовые ограничения</strong>',
+                    row('Яндекс · HTTP 451', fmtInt(a.yandex_451 || 0)),
                 ].join('');
             }
 
@@ -1436,7 +1459,7 @@
                 renderArtwork(pr.artwork || {});
                 const legacy = document.getElementById('legacy-errors');
                 legacy.hidden = !pr.legacy_5xx;
-                legacy.textContent = `До разделения — ${fmtInt(pr.legacy_5xx)} ошибок 5xx. В расчёты выше они не входят.`;
+                legacy.textContent = `5xx до разделения — ${fmtInt(pr.legacy_5xx)} (вне расчёта)`;
 
                 // Вкладка 2: Коллекции
                 const wl = cols.watchlist || {};

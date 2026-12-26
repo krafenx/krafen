@@ -178,7 +178,8 @@ class P1AnalyticsSliceTests(unittest.TestCase):
             req = _fake_request("/watchlist", headers={"user-agent": "Mozilla/5.0 Chrome/126.0"})
             svc.record_request_telemetry(req, 200, 12.5, 2048)
             svc.record_vod_stream_bytes("vod-retry", 1024)
-            svc.record_artwork(yandex_errors=1, yandex_451=1)
+            svc.record_artwork(yandex_errors=2, yandex_451=1)  # legacy: one technical failure, one restriction
+            svc.record_artwork(yandex_restricted=2)
 
             orig_flush = repo.flush_aggregates
 
@@ -196,7 +197,7 @@ class P1AnalyticsSliceTests(unittest.TestCase):
             vods = repo.read_vod_stats()
             self.assertEqual(vods["vod-retry"]["bytes_streamed"], 1024)
             period = svc.get_analytics_summary()["kpis"]["period"]
-            self.assertEqual(period["artwork"], {"yandex_errors": 1, "yandex_451": 1})
+            self.assertEqual(period["artwork"], {"yandex_errors": 1, "yandex_451": 3})
             self.assertEqual(period["status_5xx"], 0)
             self.assertFalse(sum(period["music_5xx"].values()))
             now_box[0] += 15 * 86400
@@ -410,6 +411,19 @@ with TestClient(server.app) as client:
     for bad in (dict(event, ms=-1), dict(event, source="unknown"), dict(event, url="private")):
         assert client.post(metric, json=bad, headers=origin).status_code == 400
     assert client.post(metric, json=event, headers={"Origin": "https://other.invalid"}).status_code == 403
+    from unittest.mock import patch
+    track = {"artist": "Artist", "name": "Song"}
+    art = "/api/music-art/" + server._cover_identity(track) + "?yandex=true"
+    server.cached_api_set("listenbrainz_stale", 900, 200, {"track": track})
+    with patch.object(server.requests, "get") as get, patch.object(server, "handle_http_telemetry") as telemetry:
+        get.return_value.status_code = 451
+        for _ in range(2):
+            r_art = client.get(art)
+            assert r_art.status_code == 204 and r_art.headers["X-Yandex-Art"] == "http-451"
+        get.assert_called_once()
+        telemetry.assert_not_called()
+        assert client.get("/api/music-art/invalid?yandex=true").status_code == 404
+        telemetry.assert_called_once()
     server._vod_traffic_recorder("vod_demo_1", 12345)
     server.flush_analytics_buffer()
 
@@ -421,7 +435,10 @@ with TestClient(server.app) as client:
     )
     r_ov = client.get("/api/admin/overview?days=14")
     ov_json = r_ov.json()
-    assert ov_json["kpis"]["period"]["artwork"] == {"shown": 1, "shown_catalog": 1, "load_ms": 123, "fallback": 1}
+    assert ov_json["kpis"]["period"]["artwork"] == {
+        "shown": 1, "shown_catalog": 1, "load_ms": 123, "fallback": 1,
+        "yandex_lookups": 1, "yandex_451": 1,
+    }
 
     # 3. Очистка аналитики через /api/admin/cache/clear сохраняет audit_log
     r_clr = client.post(

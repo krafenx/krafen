@@ -23,7 +23,10 @@ const assert = require('node:assert/strict');
             metrics.push(r.request().postDataJSON());
             return r.fulfill({status:204});
         });
-        await page.route('**/api/music-art/test?yandex=true', r => r.fulfill({status:404}));
+        let restricted = true;
+        await page.route('**/api/music-art/test?yandex=true', r => r.fulfill(restricted
+            ? {status:204, headers:{'X-Yandex-Art':'http-451','Cache-Control':'no-store'}}
+            : {path:'icon-192.png'}));
         let song = {name:'One',yandexArt:'/api/music-art/test?yandex=true',url:'https://open.spotify.com/track/' + 'A'.repeat(22)};
         await page.route('**/api/spotify', r => r.fulfill({json:{
             track:song, recent:[{name:'Broken',image:'https://site.test/missing-cover'}]
@@ -44,6 +47,19 @@ const assert = require('node:assert/strict');
         await page.waitForFunction(() => !document.querySelector('#music-art-container').dataset.imgSrc.includes('yandex'));
         assert(await oldArt.evaluate(img => img.isConnected), 'cooldown should retain the loaded fallback');
         assert.equal(metrics.length, 1);
+        // Retry after cooldown without clearing or reporting the same fallback twice.
+        song.yandexArt = '/api/music-art/test?yandex=true';
+        await Promise.all([page.waitForResponse('**/api/music-art/test?yandex=true'), repoll()]);
+        await page.evaluate(() => new Promise(requestAnimationFrame));
+        assert(await oldArt.evaluate(img => img.isConnected && img.naturalWidth > 0));
+        delete song.yandexArt;
+        await repoll();
+        await page.waitForFunction(() => !document.querySelector('#music-art-container').dataset.imgSrc.includes('yandex'));
+        restricted = false;
+        song.yandexArt = '/api/music-art/test?yandex=true';
+        await repoll();
+        await page.waitForFunction(() => document.querySelector('#music-blur').style.backgroundImage.includes('yandex'));
+        assert.equal(metrics.length, 1);
         song = {name:'Two',url:'https://open.spotify.com/track/' + 'B'.repeat(22)};
         await repoll();
         await page.waitForFunction(() => document.querySelector('#music-blur').style.backgroundImage.includes('BBBB'));
@@ -55,17 +71,37 @@ const assert = require('node:assert/strict');
         assert.deepEqual(Object.keys(metrics[0]).sort(), ['fallback','ms','source']);
         await page.route('**/api/admin', r => r.fulfill({json:{ok:true}}));
         await page.route('**/api/admin/overview?*', r => r.fulfill({json:{
-            ok:true, span_days:14, kpis:{period:{artwork:{
-                shown:3, shown_catalog:1, shown_direct:2, missing:1, fallback:1, load_ms:750, yandex_lookups:1, yandex_errors:1, yandex_451:1
+            ok:true, span_days:14, kpis:{period:{legacy_5xx:6857,status_2xx:19890,status_4xx:6109,artwork:{
+                shown:3, shown_catalog:1, shown_direct:2, missing:1, fallback:1, load_ms:750, yandex_lookups:2, yandex_errors:0, yandex_451:2
             }}}
         }}));
+        await page.setViewportSize({width:320,height:568});
         await page.goto('https://site.test/admin.html');
         await page.waitForFunction(() => document.querySelector('#artwork-rate').textContent === '75.0%');
         await page.locator('#artwork-details summary').click();
-        assert.match(await page.locator('#artwork-stats').innerText(), /250 мс/);
-        for (const width of [360,1440]) {
-            await page.setViewportSize({width,height:900});
-            assert(await page.locator('#artwork-stats').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+        await page.waitForFunction(() => {
+            const panel = document.querySelector('#artwork-details').getBoundingClientRect();
+            return panel.top >= document.querySelector('.topnav').getBoundingClientRect().bottom
+                && panel.bottom <= document.querySelector('.dock').getBoundingClientRect().top;
+        });
+        const stats = await page.locator('#artwork-stats').innerText();
+        assert.match(stats, /250 мс/);
+        assert.match(stats, /Технические ошибки Яндекса\s+0/);
+        assert.match(stats, /Правовые ограничения\s+Яндекс · HTTP 451\s+2/);
+        await page.evaluate(() => document.fonts.ready);
+        for (const [width,height] of [[320,760],[390,844],[1440,900]]) {
+            await page.setViewportSize({width,height});
+            const card = await page.locator('.http-card').evaluate(el => {
+                el.scrollIntoView({block:'center',behavior:'instant'});
+                const rect = el.getBoundingClientRect();
+                return {
+                    overflow: el.scrollWidth - el.clientWidth,
+                    top: rect.top - document.querySelector('.topnav').getBoundingClientRect().bottom,
+                    bottom: document.querySelector('.dock').getBoundingClientRect().top - rect.bottom
+                };
+            });
+            assert(card.overflow <= 1, 'Horizontal overflow at ' + width);
+            if (width <= 680) assert(card.top >= 0 && card.bottom >= 0, width + ' ' + JSON.stringify(card));
         }
         await page.unroute('**/api/admin');
         await page.unroute('**/api/admin/overview?*');

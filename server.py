@@ -1901,7 +1901,9 @@ async def add_security_headers(request: Request, call_next):
     for key, value in hdrs.items():
         response.headers.setdefault(key, value)
 
-    if request.url.path != "/api/music-art/metrics":
+    # A provider restriction is counted once per lookup, not once per browser fallback.
+    restricted_art = response.status_code == 204 and response.headers.get("X-Yandex-Art") == "http-451"
+    if request.url.path != "/api/music-art/metrics" and not restricted_art:
         handle_http_telemetry(request, response, latency_ms, _analytics_service)
 
     return response
@@ -2789,8 +2791,12 @@ def _yandex_art(track: dict[str, Any]) -> str | None:
         )
         if response.status_code != 200:
             status = response.status_code
-            _analytics_service.record_artwork(yandex_lookups=1, yandex_errors=1, yandex_451=int(status == 451))
-            cached_api_set("yandex_art_pause", 600 if status == 451 else 60, status, {"reason": f"http-{status}"})
+            if status == 451:
+                _analytics_service.record_artwork(yandex_lookups=1, yandex_restricted=1)
+                cached_api_set("yandex_art_pause", 6 * 3600, status, {"reason": "http-451"})
+            else:
+                _analytics_service.record_artwork(yandex_lookups=1, yandex_errors=1)
+                cached_api_set("yandex_art_pause", 60, status, {"reason": f"http-{status}"})
             return None
         result = _safe_response_json(response).get("result")
         if not isinstance(result, dict):
@@ -2932,8 +2938,10 @@ def music_art(identity: str, request: Request, yandex: bool = False) -> Response
     if not image:
         headers = {"Cache-Control": "no-store"}
         if yandex:
-            pause = cached_api_get("yandex_art_pause")
+            pause = None if hit else cached_api_get("yandex_art_pause")
             headers["X-Yandex-Art"] = pause[1]["reason"] if pause else "no-match"
+            if pause and pause[0] == 451:
+                return Response(status_code=204, headers=headers)
         return Response(status_code=404, headers=headers)
     return RedirectResponse(image, status_code=302, headers={"Cache-Control": "public, max-age=3600"})
 
