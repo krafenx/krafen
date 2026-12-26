@@ -668,7 +668,13 @@
                 const urls = [...new Set(sources.filter(Boolean))];
                 const key = JSON.stringify(urls);
                 if (container.dataset.imgSrc === key && Date.now() < (Number(container.dataset.retryAt) || Infinity)) return;
+                // The next poll omits Yandex during cooldown. Keep the fallback already in use.
+                if (!track.yandexArt && container.dataset.fallbackKey === key && container.querySelector('img')) {
+                    container.dataset.imgSrc = key;
+                    return;
+                }
                 container.dataset.imgSrc = key;
+                delete container.dataset.fallbackKey;
                 delete container.dataset.retryAt;
                 if (blur) blur.style.backgroundImage = 'none';
                 container.textContent = '♪';
@@ -703,6 +709,9 @@
                 img.onerror = () => {
                     if (!img.isConnected || img.parentNode !== container) return;
                     if (urls.length) {
+                        if (img.getAttribute('src') === track.yandexArt) {
+                            container.dataset.fallbackKey = JSON.stringify(urls);
+                        }
                         fallback = true;
                         img.src = urls.shift();
                         return;
