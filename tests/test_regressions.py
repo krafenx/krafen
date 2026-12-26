@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -56,6 +57,36 @@ class RegressionTests(unittest.TestCase):
             recorder.main()
             live.assert_not_called()
             heartbeat.assert_not_called()
+
+    def test_uploads_retry_only_unconfirmed_destinations(self):
+        from recorder import recorder as rec
+        for first_cloud, first_tg in ((True, False), (False, True), (False, False)):
+            with (
+                self.subTest(cloud=first_cloud, tg=first_tg),
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(rec, "RECORD_DIR", Path(tmp)),
+                mock.patch.object(rec, "_effective_rclone_remote", return_value="mock:"),
+                mock.patch.object(rec, "tg_configured", return_value=True),
+                mock.patch.object(rec, "notify_vps_vod_ready") as notify,
+                mock.patch.object(rec, "upload_to_cloud", side_effect=[first_cloud, True]) as cloud,
+                mock.patch.object(rec, "upload_to_telegram", side_effect=[first_tg, True]) as tg,
+            ):
+                folder = Path(tmp) / "session"
+                folder.mkdir()
+                video = folder / "video.mp4"
+                video.write_bytes(b"fixture")
+                ready = folder / "meta.json"
+                ready.write_text('{"telegram_pending":true,"cloud_pending":true}')
+                rec.sync_pending_uploads()
+                state = json.loads(ready.read_text())
+                self.assertEqual(state["telegram_pending"], not first_tg)
+                self.assertEqual(state["cloud_pending"], not first_cloud)
+                self.assertTrue(video.is_file())
+                rec.sync_pending_uploads()
+                self.assertEqual(cloud.call_count, 1 if first_cloud else 2)
+                self.assertEqual(tg.call_count, 1 if first_tg else 2)
+                self.assertFalse(folder.exists())
+                notify.assert_called_once()
 
     def test_failed_upload_and_rotation_preserve_recording(self):
         from recorder import recorder as rec

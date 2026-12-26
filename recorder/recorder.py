@@ -525,7 +525,7 @@ def _format_size(num_bytes: int) -> str:
 
 
 def upload_to_cloud(folder: Path) -> bool:
-    """Copy, verify and only then retire the local recording."""
+    """Confirm delivery only. The queue owns local retention."""
     remote = _effective_rclone_remote()
     if not remote:
         return False
@@ -559,17 +559,7 @@ def upload_to_cloud(folder: Path) -> bool:
             if verify.returncode:
                 log(f"cloud: проверка не прошла, сохраняю {folder.name}")
                 return False
-            vod_title = folder.name
-            meta_p = folder / "meta.json"
-            if meta_p.is_file():
-                try:
-                    vod_title = str(json.loads(meta_p.read_text(encoding="utf-8")).get("title") or folder.name)
-                except Exception:
-                    pass
-            if folder.exists():
-                shutil.rmtree(folder)
-            log(f"cloud: {folder.name} загружена в Google Drive, локальная копия удалена")
-            notify_vps_vod_ready(folder.name, vod_title)
+            log(f"cloud: {folder.name} загружена и проверена")
             return True
         err_tail = (res.stderr or res.stdout or "").strip()[-400:]
         log(f"cloud: ошибка rclone (код {res.returncode}): {err_tail}")
@@ -607,13 +597,34 @@ def _finish_job(folder: Path) -> None:
     if not ready.is_file() or _stop_event.is_set():
         return
     meta = json.loads(ready.read_text(encoding="utf-8"))
-    if meta.get("telegram_pending"):
-        if not tg_configured() or not upload_to_telegram(folder, meta):
-            return
-        meta["telegram_pending"] = False
-        _write_job(ready, meta)
-    if _effective_rclone_remote() and not _stop_event.is_set():
-        upload_to_cloud(folder)
+    if not video.is_file() or not video.stat().st_size:
+        log(f"Очередь: отсутствует видео {folder.name}, папка сохранена")
+        return
+
+    # Legacy jobs have no confirmation. Never infer delivery just from a missing pending flag.
+    stat = video.stat()
+    version = [stat.st_size, stat.st_mtime_ns]
+    if _effective_rclone_remote() and meta.get("cloud_verified") != version:
+        if not meta.get("cloud_pending"):
+            meta["cloud_pending"] = True
+            _write_job(ready, meta)
+        if upload_to_cloud(folder):
+            meta["cloud_pending"] = False
+            meta["cloud_verified"] = version
+            _write_job(ready, meta)
+            notify_vps_vod_ready(folder.name, str(meta.get("title") or folder.name))
+
+    if meta.get("telegram_pending") and tg_configured() and not _stop_event.is_set():
+        if upload_to_telegram(folder, meta):
+            meta["telegram_pending"] = False
+            _write_job(ready, meta)
+
+    if meta.get("cloud_verified") != version or meta.get("cloud_pending") or meta.get("telegram_pending"):
+        return
+    current = video.stat()
+    if [current.st_size, current.st_mtime_ns] == version:
+        shutil.rmtree(folder)
+        log(f"Очередь: все выгрузки {folder.name} подтверждены, локальная копия удалена")
 
 
 def sync_pending_uploads() -> None:
@@ -785,10 +796,11 @@ def upload_to_telegram(folder: Path, meta: dict) -> bool:
                     split_parts = split_video(video, TG_SIZE_LIMIT)
                     parts = split_parts
                 else:
-                    log("telegram: видео больше лимита, а ffmpeg не найден — пропускаю видео")
-                    parts = []
+                    raise RuntimeError("видео больше лимита, а ffmpeg не найден")
 
             try:
+                if not parts or any(not part.stat().st_size for part in parts):
+                    raise RuntimeError("нет готовых частей видео")
                 total = len(parts)
                 for i, part in enumerate(parts, 1):
                     cap = f"часть {i}/{total}" if total > 1 else None
