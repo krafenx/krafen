@@ -74,6 +74,13 @@ CREATE TABLE IF NOT EXISTS device_stats (
     PRIMARY KEY (day, kind, name)
 );
 
+CREATE TABLE IF NOT EXISTS artwork_stats (
+    day TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    total INTEGER NOT NULL,
+    PRIMARY KEY (day, metric)
+);
+
 CREATE TABLE IF NOT EXISTS vod_analytics (
     vod_id TEXT PRIMARY KEY,
     plays INTEGER NOT NULL DEFAULT 0,
@@ -101,6 +108,7 @@ ANALYTICS_DATA_TABLES = (
     "page_stats",
     "referrer_stats",
     "device_stats",
+    "artwork_stats",
     "vod_analytics",
 )
 
@@ -144,6 +152,7 @@ class AnalyticsRepository:
         referrers: dict[tuple[str, str], int],
         devices: dict[tuple[str, str, str], int],
         vods: dict[str, list[int]],
+        artwork: dict[tuple[str, str], int] | None = None,
         prune_hourly_before: int | None = None,
         prune_hourly_visitors_before: int | None = None,
         prune_daily_visitors_before: str | None = None,
@@ -157,6 +166,7 @@ class AnalyticsRepository:
             and not pages
             and not referrers
             and not devices
+            and not artwork
             and not vods
             and prune_hourly_before is None
             and prune_hourly_visitors_before is None
@@ -254,6 +264,13 @@ class AnalyticsRepository:
                         ON CONFLICT(day, kind, name) DO UPDATE SET views = views + excluded.views
                         """,
                         (day, kind, name, cnt),
+                    )
+
+                if artwork:
+                    conn.executemany(
+                        """INSERT INTO artwork_stats(day,metric,total) VALUES (?,?,?)
+                           ON CONFLICT(day,metric) DO UPDATE SET total=total+excluded.total""",
+                        [(day, key, value) for (day, key), value in artwork.items()],
                     )
 
                 for vod_id, vvals in vods.items():
@@ -465,6 +482,10 @@ class AnalyticsRepository:
                 "page_rows": page_rows,
                 "ref_rows": ref_rows,
                 "dev_rows": dev_rows,
+                "artwork": {r["metric"]: int(r["total"]) for r in aconn.execute(
+                    "SELECT metric, SUM(total) AS total FROM artwork_stats WHERE day >= ? GROUP BY metric",
+                    (start_ymd,),
+                )},
                 "vod_stat_map": vod_stat_map,
                 "audit_rows": audit_rows,
             }

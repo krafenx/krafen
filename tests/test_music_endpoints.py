@@ -128,6 +128,28 @@ class MusicEndpointsTests(unittest.TestCase):
                 self.assertEqual(server._music_payload(track, [])["track"], track)
                 get.assert_called_once()
 
+    def test_yandex_retries_after_cooldown_but_caches_actual_miss(self):
+        track = {"artist": "Artist", "name": "Song"}
+        key = server._cover_identity(track)
+        empty = _FakeResponse(200, {"result": {"tracks": {"results": []}}})
+        for failure, metric in ((_FakeResponse(451), "yandex_451"), (requests.Timeout(), "yandex_timeouts")):
+            server._api_cache.clear()
+            server.cached_api_set("listenbrainz_stale", 900, 200, {"track": track})
+            with (
+                mock.patch.object(server.requests, "get", side_effect=[failure, empty]) as get,
+                mock.patch.object(server._analytics_service, "record_artwork") as events,
+            ):
+                for _ in range(2):
+                    self.assertEqual(server.music_art(key, _fake_request(), True).status_code, 404)
+                self.assertEqual(events.call_args.kwargs[metric], 1)
+                self.assertIsNone(server.cached_api_get("yandex_art:" + key))
+                server._api_cache.invalidate("yandex_art_pause")
+                for _ in range(2):
+                    self.assertEqual(server.music_art(key, _fake_request(), True).headers["X-Yandex-Art"], "no-match")
+                self.assertEqual(get.call_count, 2)
+                self.assertEqual(events.call_count, 2)
+                self.assertEqual(events.call_args.kwargs["yandex_misses"], 1)
+
     def test_cover_without_provider_id(self):
         track = {"name": "Song (Remix)", "artist": "Artist", "album": "Song"}
         identity = server._cover_identity(track)

@@ -544,6 +544,10 @@
                                 <summary>Музыка · 5xx <strong id="music-total">—</strong></summary>
                                 <div class="bd-list" id="music-sources"></div>
                             </details>
+                            <details class="music-errors" id="artwork-details">
+                                <summary>Обложки <strong id="artwork-rate">—</strong></summary>
+                                <div id="artwork-stats" class="bd-list"></div>
+                            </details>
                             <p id="legacy-errors" hidden></p>
                         </div>
                     </div>
@@ -1274,6 +1278,38 @@
             }
 
             /* ---------- Отрисовка всех секций панели ---------- */
+            function renderArtwork(a) {
+                const shown = a.shown || 0;
+                const attempts = shown + (a.missing || 0);
+                document.getElementById('artwork-rate').textContent = attempts
+                    ? `${(100 * shown / attempts).toFixed(1)}%` : '—';
+                const box = document.getElementById('artwork-stats');
+                if (!attempts && !a.yandex_lookups && !a.catalog_lookups && !a.spotify_lookups) {
+                    box.textContent = 'За этот период данных нет';
+                    return;
+                }
+                const row = (label, value) =>
+                    `<div class="bd-row-top"><span>${label}</span><span class="bd-num"><strong>${value}</strong></span></div>`;
+                const ratio = (hits, total) => total ? `${fmtInt(hits || 0)} / ${fmtInt(total)}` : '—';
+                box.innerHTML = [
+                    row('Показано в виджете', ratio(shown, attempts)),
+                    row('Средняя загрузка', shown ? fmtInt(Math.round(a.load_ms / shown)) + ' мс' : '—'),
+                    row('Через резерв', fmtInt(a.fallback || 0)),
+                    row('Яндекс / Spotify', fmtInt(a.shown_yandex || 0) + ' / ' + fmtInt(a.shown_spotify || 0)),
+                    row('Каталог / из трека', fmtInt(a.shown_catalog || 0) + ' / ' + fmtInt(a.shown_direct || 0)),
+                    row('Без обложки', fmtInt(a.missing || 0)),
+                    '<strong>Поиск на сервере</strong>',
+                    row('Яндекс · найдено', ratio(a.yandex_hits, a.yandex_lookups)),
+                    row('Нет совпадения', fmtInt(a.yandex_misses || 0)),
+                    row('Ошибки Яндекса', fmtInt(a.yandex_errors || 0)),
+                    row('Из них HTTP 451', fmtInt(a.yandex_451 || 0)),
+                    row('Из них тайм-ауты', fmtInt(a.yandex_timeouts || 0)),
+                    row('Spotify · найдено', ratio(a.spotify_hits, a.spotify_lookups)),
+                    row('Каталоги · найдено', ratio((a.itunes_hits || 0) + (a.deezer_hits || 0), a.catalog_lookups)),
+                    row('iTunes / Deezer', fmtInt(a.itunes_hits || 0) + ' / ' + fmtInt(a.deezer_hits || 0)),
+                ].join('');
+            }
+
             function renderOverview(data) {
                 lastOverview = data;
                 const rt = data.realtime || {};
@@ -1397,6 +1433,7 @@
                 document.getElementById('music-sources').innerHTML = Object.entries(services)
                     .map(([name, label]) => `<div class="bd-row-top"><span>${label}</span><strong class="bd-num">${fmtInt(music[name] || 0)}</strong></div>`)
                     .join('');
+                renderArtwork(pr.artwork || {});
                 const legacy = document.getElementById('legacy-errors');
                 legacy.hidden = !pr.legacy_5xx;
                 legacy.textContent = `До разделения — ${fmtInt(pr.legacy_5xx)} ошибок 5xx. В расчёты выше они не входят.`;

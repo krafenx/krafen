@@ -13,12 +13,18 @@ const assert = require('node:assert/strict');
             const url = new URL(route.request().url());
             if (url.origin !== 'https://site.test') return route.abort();
             const file = url.pathname.slice(1);
-            if (/^(danonsha\/)?(index|setup|wishlist|gamelist|watchlist|wrapped|danonsha|tasks)\.html$|^(app|cmdk|setup|wishlist|gamelist|watchlist)\.js$|^(style|fonts)\.css$|^fonts\/[\w-]+\.woff2$/.test(file))
+            if (/^(danonsha\/)?(index|setup|wishlist|gamelist|watchlist|wrapped|danonsha|tasks|admin)\.html$|^(app|cmdk|setup|wishlist|gamelist|watchlist)\.js$|^(style|fonts)\.css$|^fonts\/[\w-]+\.woff2$/.test(file))
                 return route.fulfill({path:file});
             return route.fulfill({json:{items:[], revision:1}});
         });
         // Artwork should survive repeated polling and late events from old tracks.
-        let song = {name:'One',url:'https://open.spotify.com/track/' + 'A'.repeat(22)};
+        const metrics = [];
+        await page.route('**/api/music-art/metrics', r => {
+            metrics.push(r.request().postDataJSON());
+            return r.fulfill({status:204});
+        });
+        await page.route('**/api/music-art/test?yandex=true', r => r.fulfill({status:404}));
+        let song = {name:'One',yandexArt:'/api/music-art/test?yandex=true',url:'https://open.spotify.com/track/' + 'A'.repeat(22)};
         await page.route('**/api/spotify', r => r.fulfill({json:{
             track:song, recent:[{name:'Broken',image:'https://site.test/missing-cover'}]
         }}));
@@ -39,6 +45,28 @@ const assert = require('node:assert/strict');
         await oldArt.evaluate(img => img.dispatchEvent(new Event('error')));
         assert(await page.locator('#music-art-container img').evaluate(img => img.naturalWidth > 0));
         await page.unroute('**/api/spotify');
+        assert.equal(metrics[0].fallback, true);
+        assert.equal(metrics[0].source, 'spotify');
+        assert.deepEqual(Object.keys(metrics[0]).sort(), ['fallback','ms','source']);
+        await page.route('**/api/admin', r => r.fulfill({json:{ok:true}}));
+        await page.route('**/api/admin/overview?*', r => r.fulfill({json:{
+            ok:true, span_days:14, kpis:{period:{artwork:{
+                shown:3, shown_catalog:1, shown_direct:2, missing:1, fallback:1, load_ms:750, yandex_lookups:1, yandex_errors:1, yandex_451:1
+            }}}
+        }}));
+        await page.goto('https://site.test/admin.html');
+        await page.waitForFunction(() => document.querySelector('#artwork-rate').textContent === '75.0%');
+        await page.locator('#artwork-details summary').click();
+        assert.match(await page.locator('#artwork-stats').innerText(), /250 мс/);
+        for (const width of [360,1440]) {
+            await page.setViewportSize({width,height:900});
+            assert(await page.locator('#artwork-stats').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+        }
+        await page.unroute('**/api/admin');
+        await page.unroute('**/api/admin/overview?*');
+        await page.unroute('**/api/music-art/metrics');
+        await page.unroute('**/api/music-art/test?yandex=true');
+        console.log('Passed artwork telemetry and responsive admin panel');
         console.log('Passed music covers and history fallback');
         // A delayed font must not resize the brand after the first frame.
         await page.setViewportSize({width:390,height:844});

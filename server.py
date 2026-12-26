@@ -1799,6 +1799,8 @@ _COLLECTION_PUT_PATHS = frozenset(f"/api/{_name}" for _name in LIST_SPECS)
 
 
 def _max_body_bytes_for_path(path: str) -> int:
+    if path == "/api/music-art/metrics":
+        return 256
     if path in ("/api/admin/restore", "/api/admin/import-list"):
         return _MAX_BODY_RESTORE
     if path.startswith("/api/admin"):
@@ -1899,7 +1901,8 @@ async def add_security_headers(request: Request, call_next):
     for key, value in hdrs.items():
         response.headers.setdefault(key, value)
 
-    handle_http_telemetry(request, response, latency_ms, _analytics_service)
+    if request.url.path != "/api/music-art/metrics":
+        handle_http_telemetry(request, response, latency_ms, _analytics_service)
 
     return response
 
@@ -2707,6 +2710,21 @@ def _recent_spotify_track(track_id: str) -> bool:
 _cover_locks = [threading.Lock() for _ in range(16)]
 
 
+@app.post("/api/music-art/metrics")
+def report_artwork(request: Request, body: dict[str, Any]) -> Response:
+    require_same_origin(request)
+    rate_limit(request, "artwork_metrics", 60, 60)
+    source, ms, fallback = body.get("source"), body.get("ms"), body.get("fallback")
+    if (set(body) != {"source", "ms", "fallback"} or type(ms) is not int or not 0 <= ms <= 60000
+            or source not in ("yandex", "direct", "catalog", "spotify", "missing") or type(fallback) is not bool):
+        return Response(status_code=400)
+    if source == "missing":
+        _analytics_service.record_artwork(missing=1)
+    else:
+        _analytics_service.record_artwork(**{"shown_" + source: 1}, shown=1, load_ms=ms, fallback=int(fallback))
+    return Response(status_code=204)
+
+
 @app.get("/api/music-cover/{track_id}")
 def music_cover(track_id: str, request: Request) -> Response:
     """Resolve missing artwork lazily, without blocking the music status poll."""
@@ -2737,6 +2755,7 @@ def music_cover(track_id: str, request: Request) -> Response:
                         image = thumb
             except (requests.RequestException, ValueError):
                 pass
+            _analytics_service.record_artwork(spotify_lookups=1, spotify_hits=int(bool(image)))
             cached_api_set(key, 21600 if image else 60, 200 if image else 404, {"image": image})
     if not image:
         return Response(status_code=404, headers={"Cache-Control": "no-store"})
@@ -2749,9 +2768,12 @@ def _cover_identity(track: dict[str, Any]) -> str:
 
 
 def _music_payload(track, history):
-    if not cached_api_get("yandex_art_pause"):
-        for item in [track, *history]:
-            if item and item.get("artist") and item.get("name"):
+    paused = cached_api_get("yandex_art_pause")
+    for item in [track, *history]:
+        if item and item.get("artist") and item.get("name"):
+            if paused:
+                item.pop("yandexArt", None)
+            else:
                 item["yandexArt"] = "/api/music-art/" + _cover_identity(item) + "?yandex=true"
     return {"track": track, "recent": history}
 
@@ -2766,14 +2788,27 @@ def _yandex_art(track: dict[str, Any]) -> str | None:
             timeout=(0.6, 1.2), allow_redirects=False,
         )
         if response.status_code != 200:
-            cached_api_set("yandex_art_pause", 600, response.status_code, {"reason": f"http-{response.status_code}"})
+            status = response.status_code
+            _analytics_service.record_artwork(yandex_lookups=1, yandex_errors=1, yandex_451=int(status == 451))
+            cached_api_set("yandex_art_pause", 600 if status == 451 else 60, status, {"reason": f"http-{status}"})
             return None
         result = _safe_response_json(response).get("result")
-    except (requests.RequestException, ValueError):
+        if not isinstance(result, dict):
+            raise ValueError("invalid result")
+        tracks = result.get("tracks") or {}
+        rows = tracks.get("results", []) if isinstance(tracks, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError("invalid tracks")
+    except (requests.RequestException, ValueError) as exc:
+        _analytics_service.record_artwork(yandex_lookups=1, yandex_errors=1, yandex_timeouts=int(isinstance(exc, requests.Timeout)))
         cached_api_set("yandex_art_pause", 60, 503, {"reason": "request-error"})
         return None
-    tracks = result.get("tracks") if isinstance(result, dict) else None
-    rows = tracks.get("results") if isinstance(tracks, dict) else None
+    image = _match_yandex_art(track, rows)
+    _analytics_service.record_artwork(yandex_lookups=1, yandex_hits=int(bool(image)), yandex_misses=int(not image))
+    return image
+
+
+def _match_yandex_art(track: dict[str, Any], rows: list) -> str | None:
 
     def norm(value):
         return " ".join(re.findall(r"\w+", str(value or "").casefold()))
@@ -2782,7 +2817,7 @@ def _yandex_art(track: dict[str, Any]) -> str | None:
     if not artist or not title:
         return None
     fallback = None
-    for row in rows if isinstance(rows, list) else []:
+    for row in rows:
         if not isinstance(row, dict) or norm(row.get("title")) != title:
             continue
         artists = row.get("artists")
@@ -2886,7 +2921,14 @@ def music_art(identity: str, request: Request, yandex: bool = False) -> Response
                 image = _yandex_art(track) if yandex else _catalog_art(track)
             except (requests.RequestException, ValueError):
                 image = None
-            cached_api_set(key, 21600 if image else 180, 200 if image else 404, {"image": image})
+            if not yandex:
+                _analytics_service.record_artwork(
+                    catalog_lookups=1, itunes_hits=int("mzstatic.com/" in (image or "")),
+                    deezer_hits=int("dzcdn.net/" in (image or "")),
+                )
+            # A provider outage has its own cooldown. Do not retain a miss after recovery.
+            if image or not (yandex and cached_api_get("yandex_art_pause")):
+                cached_api_set(key, 21600 if image else 180, 200 if image else 404, {"image": image})
     if not image:
         headers = {"Cache-Control": "no-store"}
         if yandex:

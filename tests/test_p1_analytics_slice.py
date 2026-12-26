@@ -178,6 +178,7 @@ class P1AnalyticsSliceTests(unittest.TestCase):
             req = _fake_request("/watchlist", headers={"user-agent": "Mozilla/5.0 Chrome/126.0"})
             svc.record_request_telemetry(req, 200, 12.5, 2048)
             svc.record_vod_stream_bytes("vod-retry", 1024)
+            svc.record_artwork(yandex_errors=1, yandex_451=1)
 
             orig_flush = repo.flush_aggregates
 
@@ -194,6 +195,12 @@ class P1AnalyticsSliceTests(unittest.TestCase):
             self.assertFalse(svc.buf_daily)
             vods = repo.read_vod_stats()
             self.assertEqual(vods["vod-retry"]["bytes_streamed"], 1024)
+            period = svc.get_analytics_summary()["kpis"]["period"]
+            self.assertEqual(period["artwork"], {"yandex_errors": 1, "yandex_451": 1})
+            self.assertEqual(period["status_5xx"], 0)
+            self.assertFalse(sum(period["music_5xx"].values()))
+            now_box[0] += 15 * 86400
+            self.assertEqual(svc.get_analytics_summary()["kpis"]["period"]["artwork"], {})
 
     def test_concurrent_writes_and_concurrent_flush_preserve_all_events(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -396,6 +403,13 @@ with TestClient(server.app) as client:
     # 1. Публичные просмотры и VOD-телеметрия
     r_watch = client.get("/watchlist", headers={"user-agent": "Mozilla/5.0 Chrome/126.0"})
     r_health = client.get("/api/health")
+    metric = "/api/music-art/metrics"
+    origin = {"Origin": "http://testserver"}
+    event = {"source": "catalog", "ms": 123, "fallback": True}
+    assert client.post(metric, json=event, headers=origin).status_code == 204
+    for bad in (dict(event, ms=-1), dict(event, source="unknown"), dict(event, url="private")):
+        assert client.post(metric, json=bad, headers=origin).status_code == 400
+    assert client.post(metric, json=event, headers={"Origin": "https://other.invalid"}).status_code == 403
     server._vod_traffic_recorder("vod_demo_1", 12345)
     server.flush_analytics_buffer()
 
@@ -407,6 +421,7 @@ with TestClient(server.app) as client:
     )
     r_ov = client.get("/api/admin/overview?days=14")
     ov_json = r_ov.json()
+    assert ov_json["kpis"]["period"]["artwork"] == {"shown": 1, "shown_catalog": 1, "load_ms": 123, "fallback": 1}
 
     # 3. Очистка аналитики через /api/admin/cache/clear сохраняет audit_log
     r_clr = client.post(
@@ -416,6 +431,7 @@ with TestClient(server.app) as client:
     )
     r_ov2 = client.get("/api/admin/overview?days=14")
     ov2_json = r_ov2.json()
+    assert ov2_json["kpis"]["period"]["artwork"] == {}
 
 print(json.dumps({
     "watch_status": r_watch.status_code,

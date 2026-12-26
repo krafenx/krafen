@@ -248,6 +248,7 @@ class AnalyticsService:
         self.buf_hourly_visitors: set[tuple[int, str]] = set()
         self.buf_pages: dict[tuple[str, str], int] = {}
         self.buf_referrers: dict[tuple[str, str], int] = {}
+        self.buf_artwork: dict[tuple[str, str], int] = {}
         self.buf_devices: dict[tuple[str, str, str], int] = {}
         self.buf_vods: dict[str, list[int]] = {}
         self.active_visitors: dict[str, tuple[float, str]] = {}
@@ -265,6 +266,13 @@ class AnalyticsService:
 
     def init_storage(self) -> None:
         self._repository.init_schema()
+
+    def record_artwork(self, **counts: int) -> None:
+        day = time.strftime("%Y-%m-%d", time.localtime(self._now_fn()))
+        with self.buf_lock:
+            for metric, count in counts.items():
+                key = (day, metric)
+                self.buf_artwork[key] = self.buf_artwork.get(key, 0) + count
 
     def record_vod_stream_bytes(self, vod_id: str, byte_count: int) -> None:
         if byte_count <= 0 or not vod_id:
@@ -538,6 +546,7 @@ class AnalyticsService:
                     and not self.buf_pages
                     and not self.buf_referrers
                     and not self.buf_devices
+                    and not self.buf_artwork
                     and not self.buf_vods
                 ):
                     return True
@@ -553,6 +562,7 @@ class AnalyticsService:
                 self.buf_pages.clear()
                 snap_refs = dict(self.buf_referrers)
                 self.buf_referrers.clear()
+                snap_artwork, self.buf_artwork = self.buf_artwork, {}
                 snap_devs = dict(self.buf_devices)
                 self.buf_devices.clear()
                 snap_vods = {k: list(v) for k, v in self.buf_vods.items()}
@@ -580,6 +590,7 @@ class AnalyticsService:
                     pages=snap_pages,
                     referrers=snap_refs,
                     devices=snap_devs,
+                    artwork=snap_artwork,
                     vods=snap_vods,
                     prune_hourly_before=prune_hourly_before,
                     prune_hourly_visitors_before=prune_hourly_visitors_before,
@@ -589,6 +600,8 @@ class AnalyticsService:
             except Exception:
                 self.last_prune_ts = prev_prune_ts
                 with self.buf_lock:
+                    for key, count in snap_artwork.items():
+                        self.buf_artwork[key] = self.buf_artwork.get(key, 0) + count
                     self._merge_snapshot_back_locked(
                         snap_daily=snap_daily,
                         snap_hourly=snap_hourly,
@@ -626,6 +639,7 @@ class AnalyticsService:
                 self.buf_pages.clear()
                 self.buf_referrers.clear()
                 self.buf_devices.clear()
+                self.buf_artwork.clear()
                 self.buf_vods.clear()
                 self.active_visitors.clear()
                 self.recent_vod_events.clear()
@@ -833,6 +847,7 @@ class AnalyticsService:
                     "status_4xx": int(period_sum.get("s4xx") or 0),
                     "status_5xx": int(period_sum.get("s5xx") or 0),
                     "legacy_5xx": int(period_sum.get("legacy_5xx") or 0),
+                    "artwork": aggs.get("artwork", {}),
                     "music_5xx": {
                         name: int(period_sum.get(f"{name}_5xx") or 0) for name in _MUSIC_COUNTERS
                     },

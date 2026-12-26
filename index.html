@@ -672,7 +672,18 @@
                 delete container.dataset.retryAt;
                 if (blur) blur.style.backgroundImage = 'none';
                 container.textContent = '♪';
-                if (!urls.length) return;
+                const started = performance.now();
+                let fallback = false;
+                function report(source) {
+                    if (!blur || navigator.doNotTrack === '1' || navigator.globalPrivacyControl) return;
+                    const ms = Math.min(60000, Math.round(performance.now() - started));
+                    fetch('/api/music-art/metrics', {
+                        method: 'POST', credentials: 'omit', referrerPolicy: 'strict-origin',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({source, ms, fallback})
+                    }).catch(() => {});
+                }
+                if (!urls.length) return report('missing');
 
                 const img = new Image();
                 img.alt = '';
@@ -684,14 +695,20 @@
                     if (!img.isConnected || img.parentNode !== container) return;
                     img.style.opacity = '1';
                     if (blur) blur.style.backgroundImage = 'url(' + JSON.stringify(img.src) + ')';
+                    const path = new URL(img.src).pathname;
+                    report(img.getAttribute('src') === track.yandexArt ? 'yandex'
+                        : path.startsWith('/api/music-cover/') ? 'spotify'
+                        : path.startsWith('/api/music-art/') ? 'catalog' : 'direct');
                 };
                 img.onerror = () => {
                     if (!img.isConnected || img.parentNode !== container) return;
                     if (urls.length) {
+                        fallback = true;
                         img.src = urls.shift();
                         return;
                     }
                     container.textContent = '♪';
+                    report('missing');
                     container.dataset.retryAt = String(Date.now() + 60000);
                 };
                 container.replaceChildren(img);
