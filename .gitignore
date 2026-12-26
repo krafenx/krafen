@@ -42,6 +42,8 @@ data/*.log*
 data/*.pid
 data/tokens.json
 data/.update_sha
+data/.update_files.json
+data/.update_pending.zip
 data/vod_thumbs/
 data/vod_chats/
 data/img_cache/

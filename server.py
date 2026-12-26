@@ -52,6 +52,11 @@ from fastapi.responses import (
 )
 
 import krafen_app.config as config
+from krafen_app.services.release_service import install, needs_restart, plan_removals, recover_startup
+
+_SETTINGS: config.Settings = config.load_settings(config.ROOT, config.ENV_FILE_PATH)
+recover_startup(__name__, config.ROOT, _SETTINGS.update_sha_path)
+
 from krafen_app.core.cache import ApiCache
 from krafen_app.core.notifications import NotificationService
 from krafen_app.integrations import gdrive as _gdrive_mod
@@ -133,7 +138,6 @@ MSK_TZ = config.MSK_TZ
 DEFAULT_PROFILE = config.DEFAULT_PROFILE
 PROFILES = config.PROFILES
 
-_SETTINGS: config.Settings = config.load_settings(ROOT, ENV_FILE_PATH)
 _DOTENV_VALUES: dict[str, str] = {}
 DATA_DIR: Path = _SETTINGS.data_dir
 DB_PATH: Path = _SETTINGS.db_path
@@ -367,6 +371,10 @@ def _is_protected_update_path(rel_posix: str, target: Path) -> bool:
     if not parts or ".." in parts:
         return True
     top = parts[0]
+    if any(p.startswith(".update_") for p in parts) or top in {"etc", "output", "node_modules"}:
+        return True
+    if rel_posix in {"allocations.json", "rclone.conf", "node_fqdn.txt", ".bash_history"}:
+        return True
     if top in _UPDATE_SKIP_TOP_DIRS:
         return True
     if len(parts) == 1 and (top == ".env" or (top.startswith(".env.") and top != ".env.example")):
@@ -519,8 +527,8 @@ def perform_github_update(*, force: bool = False, allow_zip_fallback_on_api_erro
             return {"ok": False, "error": f"github_api_{api_err}", "updated": [], "server_changed": False}
 
         try:
-            from krafen_app.services.release_service import install, needs_restart
             changes = {}
+            hashes = {}
             raw_zip = _download_github_zip(remote_sha)
             updated_files: list[str] = []
             server_changed = False
@@ -545,21 +553,19 @@ def perform_github_update(*, force: bool = False, allow_zip_fallback_on_api_erro
                     if not rel_posix:
                         continue
 
-                    target = (ROOT / rel_posix).resolve()
-                    try:
-                        target.relative_to(ROOT)
-                    except ValueError:
+                    target = ROOT / rel_posix
+                    if not target.is_relative_to(ROOT) or target.resolve() != target or ":" in rel_posix:
                         continue
 
                     if _is_protected_update_path(rel_posix, target):
                         continue
 
                     new_bytes = zf.read(info)
+                    hashes[rel_posix] = hashlib.sha256(new_bytes).hexdigest()
                     if target.is_file():
                         try:
                             old_hash = hashlib.sha256(target.read_bytes()).hexdigest()
-                            new_hash = hashlib.sha256(new_bytes).hexdigest()
-                            if old_hash == new_hash:
+                            if old_hash == hashes[rel_posix]:
                                 continue
                         except OSError:
                             pass
@@ -567,7 +573,10 @@ def perform_github_update(*, force: bool = False, allow_zip_fallback_on_api_erro
                     changes[target] = new_bytes
                     updated_files.append(rel_posix)
 
-            install(changes, UPDATE_SHA_PATH, remote_sha)
+            if not {"server.py", "index.html", "krafen_app/services/release_service.py"} <= hashes.keys():
+                raise ValueError("incomplete_release")
+            updated_files.extend(plan_removals(ROOT, UPDATE_SHA_PATH, hashes, changes))
+            install(changes, UPDATE_SHA_PATH, remote_sha, root=ROOT)
             server_changed = needs_restart(updated_files)
 
             sha_label = f" [{AUTO_UPDATE_BRANCH} @ {remote_sha[:7]}]" if remote_sha else f" [{AUTO_UPDATE_BRANCH}]"
@@ -586,6 +595,7 @@ def perform_github_update(*, force: bool = False, allow_zip_fallback_on_api_erro
                 "up_to_date": len(updated_files) == 0,
                 "sha": remote_sha,
                 "updated": updated_files,
+                "updated_files": len(updated_files),
                 "server_changed": server_changed,
             }
         except Exception as exc:
